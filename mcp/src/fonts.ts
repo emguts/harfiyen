@@ -2,7 +2,7 @@
 // bundled as TTF in ../fonts; a font file of the user's can be added to them.
 
 import { copyFileSync, readFileSync, readdirSync, symlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const FONTS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "fonts");
@@ -80,9 +80,18 @@ export function resolveFont(name: string, file?: string, bold?: boolean): Resolv
     : { family: name, bold: bold ?? true, caps: false };
 }
 
-/** A directory libass reads: the bundled fonts plus the user's file, linked into `into`. */
+/** A directory libass reads: the bundled fonts plus the user's file, linked (or copied when symlinks fail, e.g. Windows) into `into`. */
 export function prepareFontsDir(into: string, file?: string): string {
-  for (const f of readdirSync(FONTS_DIR)) if (/\.(ttf|otf)$/i.test(f)) symlinkSync(join(FONTS_DIR, f), join(into, f));
-  if (file) copyFileSync(file, join(into, `user-${Date.now()}${file.slice(file.lastIndexOf("."))}`));
+  for (const f of readdirSync(FONTS_DIR)) {
+    if (!/\.(ttf|otf)$/i.test(f)) continue;
+    const src = join(FONTS_DIR, f);
+    const dst = join(into, f);
+    try {
+      symlinkSync(src, dst);
+    } catch {
+      copyFileSync(src, dst);
+    }
+  }
+  if (file) copyFileSync(file, join(into, `user-${Date.now()}${extname(file)}`));
   return into;
 }

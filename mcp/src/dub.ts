@@ -5,12 +5,14 @@
 
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Word } from "../../src/engine";
+import { isMtLang, MT_LANGS } from "../../src/engine/languages";
 import { buildCues, cueText, importedCues, READING_RULES } from "../../src/lib/cues";
+import { langName } from "../../src/lib/lang";
 import { splitSentences } from "../../src/lib/translation";
 import { dubSlice, type DubClip } from "../../src/tts/dub";
-import { RATE, speaker, type Speaker, type Voice } from "./voices";
+import { RATE, speaker, VOICE_INFO, type Speaker, type Voice } from "./voices";
 import type { Progress } from "./pipeline";
 
 export interface DubLine {
@@ -84,8 +86,20 @@ function trimSilence(x: Float32Array): Float32Array {
   return y;
 }
 
+/** Validates that `lang` (and `model`, when given) is supported for TTS dubbing; throws a clear error otherwise. */
+export function assertDubLang(lang: string, model?: Voice["model"]): void {
+  if (!isMtLang(lang)) {
+    const label = lang === "auto" ? "otomatik dil" : `${langName(lang)} (${lang})`;
+    throw new Error(`Seslendirme ${label} için desteklenmiyor; okunabilen diller: ${MT_LANGS.join(", ")}.`);
+  }
+  if (model && !VOICE_INFO[model].langs.includes(lang)) {
+    throw new Error(`${VOICE_INFO[model].name} yalnızca ${VOICE_INFO[model].langs.join(", ")} dilini destekler; ${langName(lang)} (${lang}) için Supertonic kullanılmalı.`);
+  }
+}
+
 /** At RATE; `speed` above 1 speaks faster. The pitch shift leaves the length as it would be without it. */
 export async function speak(sp: Speaker, text: string, voice: Voice, speed = 1) {
+  assertDubLang(voice.lang, voice.model);
   const ratio = voice.model === "supertonic" ? 1 : 2 ** (voice.pitch / 12);
   return trimSilence(resample(await sp.speak(text, speed / ratio, voice), (ratio * sp.rate) / RATE));
 }
@@ -102,8 +116,16 @@ export async function placeLines(
   progress: Progress,
   minStart = 0,
 ): Promise<{ clips: DubClip[]; overflow: DubOverflow | null }> {
-  progress(0, "ses yükleniyor");
   const voiceOf = typeof voice === "function" ? voice : () => voice;
+  if (typeof voice === "function") {
+    for (let i = 0; i < lines.length; i++) {
+      const v = voice(i);
+      assertDubLang(v.lang, v.model);
+    }
+  } else {
+    assertDubLang(voice.lang, voice.model);
+  }
+  progress(0, "ses yükleniyor");
   // What a line is read with: its model (each loaded once), and the speed limits that model allows.
   const reader = async (line: number) => {
     const v = voiceOf(line);
@@ -277,7 +299,7 @@ export function writeDubWav(path: string, clips: DubClip[], duration: number): n
   head.writeUInt16LE(16, 34);
   head.write("data", 36);
   head.writeUInt32LE(2 * n, 40);
-  mkdirSync(join(path, ".."), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true });
   const fd = openSync(path, "w");
   try {
     writeSync(fd, head);

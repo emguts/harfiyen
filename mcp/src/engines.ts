@@ -1,4 +1,6 @@
-// The models, loaded from disk on first use and kept. onnxruntime-node runs them on the CPU.
+// The models, loaded from disk on first use and kept.
+// Heavy FP16/Q4F16 models (Whisper, Mel-Roformer vocals) use DirectML GPU on Windows by default
+// with automatic CPU fallback (override via HARFIYEN_EP=dml|cpu|auto).
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -6,15 +8,40 @@ import * as ortNode from "onnxruntime-node";
 import { SpeakerEmbedder } from "../../src/diarize";
 import { DuyuEngine, type DuyuConfig } from "../../src/duyu";
 import { Engine, type ModelConfig } from "../../src/engine";
-import type { Ort } from "../../src/engine/models";
+import type { EncoderProvider, Ort } from "../../src/engine/models";
 import type { SpeechEngine } from "../../src/engine/stream";
 import { readBytes, readJson, requireUnit, type ModelId, type MtPair } from "./models";
 import { Formatter, type FormatterConfig } from "../../src/punct/formatter";
 import type { WordPieceVocab } from "../../src/punct/wordpiece";
 import { Translator, type MtConfig, type MtVocab } from "../../src/mt/translator";
+import { VocalModel, type VocalsConfig } from "../../src/separate/vocals";
 import { WhisperEngine, type WhisperConfig } from "../../src/whisper";
 
 const ort = ortNode as unknown as Ort;
+
+export type NodeGpuProvider = "dml" | "cpu";
+
+const epEnv = (process.env.HARFIYEN_EP ?? "auto").trim().toLowerCase();
+let activeGpuEp: NodeGpuProvider =
+  epEnv === "cpu" ? "cpu" : epEnv === "dml" ? "dml" : process.platform === "win32" ? "dml" : "cpu";
+
+/** Active execution provider used for GPU-accelerated models (Whisper & Mel-Roformer vocals). */
+export function gpuExecutionProvider(): NodeGpuProvider {
+  return activeGpuEp;
+}
+
+/** Runs `make` on DirectML when enabled, falling back to CPU automatically in `auto` mode. */
+async function withGpuFallback<T>(label: string, make: (provider: EncoderProvider) => Promise<T>): Promise<T> {
+  if (activeGpuEp !== "dml") return make("cpu");
+  try {
+    return await make("dml" as unknown as EncoderProvider);
+  } catch (err) {
+    if (epEnv === "dml") throw err;
+    activeGpuEp = "cpu";
+    console.error(`[harfiyen-mcp] ${label}: DirectML başlatılamadı, CPU'ya düşülüyor:`, err instanceof Error ? err.message : err);
+    return make("cpu");
+  }
+}
 
 /** Each model is created once, even when two jobs ask at the same time. */
 function once<K, T>(make: (key: K) => Promise<T>) {
@@ -83,18 +110,14 @@ async function loadSpeech(id: ModelId): Promise<SpeechEngine> {
       "cpu",
     );
   }
-  return WhisperEngine.create(
-    ort,
-    {
-      config: readJson<WhisperConfig>(file("model.json")),
-      encoder: readBytes(file(id === "whisper-turbo" ? "encoder_model_fp16.onnx" : "encoder_model_q4f16.onnx")),
-      decoder: readBytes(file("decoder_model_merged_q4f16.onnx")),
-      vocab: readJson<Record<string, number>>(file("vocab.json")),
-      vad: readBytes(file("silero_vad.onnx")),
-    },
-    "cpu",
-    "cpu",
-  );
+  const whisperFiles = {
+    config: readJson<WhisperConfig>(file("model.json")),
+    encoder: readBytes(file(id === "whisper-turbo" ? "encoder_model_fp16.onnx" : "encoder_model_q4f16.onnx")),
+    decoder: readBytes(file("decoder_model_merged_q4f16.onnx")),
+    vocab: readJson<Record<string, number>>(file("vocab.json")),
+    vad: readBytes(file("silero_vad.onnx")),
+  };
+  return withGpuFallback(id, (ep) => WhisperEngine.create(ort, whisperFiles, ep, "cpu"));
 }
 
 export const speechEngine = once(loadSpeech);
@@ -126,3 +149,12 @@ export const speakerEmbedder = once(async (_: "speakers") => {
   const dir = requireUnit("speakers");
   return SpeakerEmbedder.create(ort, readBytes(join(dir, "campplus.onnx")), "cpu");
 });
+
+const loadVocals = once(async (_: "vocals") => {
+  const dir = requireUnit("vocals");
+  const weights = readBytes(join(dir, "mel-roformer.fp16.onnx"));
+  const cfg = readJson<VocalsConfig>(join(dir, "model.json"));
+  return withGpuFallback("vocals", (ep) => VocalModel.create(ort, weights, cfg, ep));
+});
+
+export const vocalModel = (): Promise<VocalModel> => loadVocals("vocals");

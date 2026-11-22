@@ -10,10 +10,12 @@ import type { Word } from "../../src/engine";
 import { DEFAULT_KINETIC, type KineticSettings } from "../../src/render/kinetic";
 import type { LogoLayer } from "../../src/render/logoLayer";
 import type { DubMix } from "../../src/tts/dub";
-import type { Encode, FromRender, ToRender } from "../../src/worker/render.worker";
+import type { BurnExtras, Encode, FromRender, ToRender } from "../../src/worker/render.worker";
 
 export interface BurnJob {
   words: Word[];
+  /** Optional second-language caption track (stacked above primary caption). */
+  secondary?: { words: Word[]; lang: string };
   /** The project's caption settings as the app saved them; missing: the preset's own. */
   settings?: Partial<CaptionSettings>;
   /** Another preset than the project's. */
@@ -30,6 +32,10 @@ export interface BurnJob {
   logo?: { corner: Corner; size: number; opacity: number };
   /** A background photo, fetched from /__photo, in place of the aura. */
   photo?: boolean;
+  /** A centered album cover card, fetched from /__cover, drawn over the aura/background. */
+  cover?: { size: number };
+  /** Single-frame preview mode (PNG/JPEG at output time in seconds). */
+  previewAt?: { time: number; mime: "image/png" | "image/jpeg" };
   /** The dub is fetched from /__dub; `original` is how loud the file's own sound stays under it. */
   dub?: { original: number };
   /** Fetch /__bands (the aura and the kinetic stage move with them) and /__loudness (voice emphasis). */
@@ -201,6 +207,15 @@ window.burn = async (job) => {
   const bgMedia = job.photo ? await loadPhoto("/__photo", 3840) : null;
   const photo: ImageBitmap | null = bgMedia?.bitmap ?? null;
   const photoVideo: Blob | null = bgMedia?.video ?? null;
+  const coverImage: ImageBitmap | null = job.cover ? await rasterise("/__cover", 1440, "Kapak görseli") : null;
+  const extras: BurnExtras | undefined =
+    job.secondary || coverImage || job.previewAt
+      ? {
+          ...(job.secondary && { secondary: job.secondary }),
+          ...(coverImage && job.cover && { cover: { image: coverImage, size: job.cover.size } }),
+          ...(job.previewAt && { previewAt: job.previewAt }),
+        }
+      : undefined;
   const msg: ToRender = {
     type: "burn",
     jobId: 1,
@@ -216,11 +231,12 @@ window.burn = async (job) => {
     logo,
     photo,
     photoVideo,
+    extras,
     encode: job.encode,
     // null: the worker writes to the browser's private disk and hands the file back.
     handle: null,
   };
-  worker.postMessage(msg, [...(logo ? [logo.image] : []), ...(photo ? [photo] : [])]);
+  worker.postMessage(msg, [...(logo ? [logo.image] : []), ...(photo ? [photo] : []), ...(coverImage ? [coverImage] : [])]);
   const result = await done.finally(() => worker.terminate());
   await navigator.storage.getDirectory().then((root) => root.removeEntry(SOURCE)).catch(() => {});
   if (!result.file) throw new Error("Çıktı dosyası gelmedi.");

@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
-import type { DecodingMethod, SpeechLang, Word } from "../../src/engine";
+import type { DecodingMethod, LangChoice, SpeechLang, Word } from "../../src/engine";
 import { readSpeakers } from "../../src/lib/speakers";
 import type { Translation } from "../../src/lib/translation";
 import { isMtLang, SPEECH_LANGS } from "./lang";
@@ -76,6 +76,12 @@ export function readProject(text: string, file: string, source?: string): Omit<T
   const beside = media && typeof media.name === "string" ? join(dirname(file), media.name) : undefined;
   const words = readWords(d.words);
   const modelId = isModelId(d.model) ? d.model : "seda";
+  const lang: LangChoice =
+    d.lang === "auto" ? "auto" : SPEECH_LANGS.some((l) => l.code === d.lang) ? (d.lang as SpeechLang) : "tr";
+  const detectedLang =
+    lang === "auto" && typeof d.detectedLang === "string" && /^[a-z]{2,3}$/.test(d.detectedLang) ? d.detectedLang : undefined;
+  const music = d.music === true || undefined;
+  const vocals = (music && d.vocals === true) || undefined;
   const app: Record<string, unknown> = {};
   for (const k of PASSED) if (d[k] !== undefined) app[k] = d[k];
   return {
@@ -86,7 +92,10 @@ export function readProject(text: string, file: string, source?: string): Omit<T
     model: SPEECH_MODELS[modelId].name,
     modelId,
     method: (d.method as DecodingMethod) ?? undefined,
-    lang: SPEECH_LANGS.some((l) => l.code === d.lang) ? (d.lang as SpeechLang) : "tr",
+    lang,
+    ...(detectedLang && { detectedLang }),
+    ...(music && { music }),
+    ...(vocals && { vocals }),
     words,
     speakers: readSpeakers(d.speakers),
     translation,
@@ -133,6 +142,9 @@ export function writeProject(t: Transcript, wave?: Waveform): string {
     ...(t.imported && { imported: t.imported }),
     method: t.method ?? "beam-lm",
     ...(t.lang !== "tr" && { lang: t.lang }),
+    ...(t.lang === "auto" && t.detectedLang && { detectedLang: t.detectedLang }),
+    ...(t.music && { music: true }),
+    ...(t.music && t.vocals && { vocals: true }),
     duration: t.duration,
     elapsed: num(app.elapsed),
     ...(num(app.stoppedAt) !== null && { stoppedAt: app.stoppedAt }),
@@ -155,7 +167,12 @@ export function writeProject(t: Transcript, wave?: Waveform): string {
       translation: {
         lang: t.translation.lang,
         source: t.translation.source,
-        words: t.translation.words.map((w) => ({ text: w.text, start: r3(w.start), end: r3(w.end) })),
+        words: t.translation.words.map((w) => ({
+          text: w.text,
+          start: r3(w.start),
+          end: r3(w.end),
+          ...(w.cue && { cue: true }),
+        })),
       },
     }),
     ...(speakers && { speakers }),

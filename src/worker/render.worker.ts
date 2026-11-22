@@ -42,9 +42,9 @@ import {
   VideoSample,
   VideoSampleSink,
 } from "mediabunny";
-import { historyAt, levelsAt, paletteById, usesHistory } from "../render/aura";
+import { historyAt, levelsAt, paletteById, usesHistory, type AuraLevels } from "../render/aura";
 import { addUserFont, loadCaptionFont, type UserFont } from "../captions/fonts";
-import { CaptionRenderer } from "../captions/renderer";
+import { CaptionRenderer, type CaptionImage } from "../captions/renderer";
 import { shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
 import type { Word } from "../engine";
 import { bleepPlanes } from "../lib/bleep";
@@ -52,12 +52,21 @@ import { isKept, keptLength, keptParts, toFile, toOutput, type Kept } from "../l
 import { AUDIO_VIDEO, type Encoder, type OutputCodec } from "../lib/videoOutput";
 import type { Placement } from "../lib/crop";
 import { createCompositor } from "../render/compositor";
-import { backdropFor, KineticRenderer } from "../render/kinetic";
+import { backdropFor, DEFAULT_KINETIC, KineticRenderer } from "../render/kinetic";
 import type { LogoLayer } from "../render/logoLayer";
 import { DUB_RATE, dubAt, type DubMix } from "../tts/dub";
 import { clearRenders, openSink, type Sink } from "./sink";
 
 declare const self: DedicatedWorkerGlobalScope;
+
+export interface BurnExtras {
+  /** Optional second-language caption track (stacked above primary caption). */
+  secondary?: { words: Word[]; lang: string };
+  /** Optional centered album cover card drawn over the aura/background. */
+  cover?: { image: ImageBitmap; size: number };
+  /** When set, render a single PNG/JPEG preview frame at this output second instead of encoding the video. */
+  previewAt?: { time: number; mime: "image/png" | "image/jpeg" };
+}
 
 export type ToRender =
   | {
@@ -82,6 +91,8 @@ export type ToRender =
       photo: ImageBitmap | null;
       /** The user's background video file when the background media is a video; null otherwise. */
       photoVideo: Blob | null;
+      /** Optional MCP extras: dual-language secondary captions, album cover card, or single-frame preview. */
+      extras?: BurnExtras;
       encode: Encode;
       /** The file the user picked to save into; null renders to the private disk (or memory). */
       handle: FileSystemFileHandle | null;
@@ -296,6 +307,138 @@ async function textLayer(
   return { captions: null, kinetic: new KineticRenderer(words, k, width, height, loudness, lang, speakers) };
 }
 
+/**
+ * Builds the per-frame overlay function: primary captions/kinetic, plus optional secondary-language
+ * captions and/or centered album cover card composited cleanly onto one OffscreenCanvas.
+ */
+async function overlayLayer(
+  words: Word[],
+  settings: CaptionSettings,
+  width: number,
+  height: number,
+  loudness: Float32Array,
+  lang: string,
+  speakers: string[] | null,
+  picture: "video" | "blur" | null,
+  extras?: BurnExtras,
+): Promise<(at: number, levels: AuraLevels) => CaptionImage | null> {
+  const { captions, kinetic } = await textLayer(words, settings, width, height, loudness, lang, speakers, picture);
+  const secondary =
+    !kinetic && !settings.hidden && extras?.secondary?.words.length
+      ? new CaptionRenderer(
+          extras.secondary.words,
+          {
+            ...settings,
+            preset: settings.preset === "cam" ? "sade" : settings.preset,
+            background: settings.background === "glass" ? "shadow" : settings.background,
+            size: Math.max(0.024, settings.size * 0.78),
+            textColor: "#E5E7EB",
+            voiceEmphasis: false,
+            kinetic: { ...DEFAULT_KINETIC, ...settings.kinetic, on: false },
+          },
+          width,
+          height,
+          new Float32Array(0),
+          extras.secondary.lang,
+          null,
+        )
+      : null;
+  const cover = extras?.cover ?? null;
+  if (!secondary && !cover) {
+    return (at, levels) => (kinetic ? kinetic.frame(at, levels) : (captions?.frame(at) ?? null));
+  }
+  const combined = new OffscreenCanvas(width, height);
+  const ctx = combined.getContext("2d")!;
+  const gap = Math.max(8, Math.round(height * 0.014));
+
+  const drawCover = () => {
+    if (!cover) return;
+    const img = cover.image;
+    const maxSide = Math.round(Math.min(width, height) * Math.min(0.75, Math.max(0.15, cover.size)));
+    const scale = maxSide / Math.max(img.width, img.height);
+    const cw = Math.round(img.width * scale);
+    const ch = Math.round(img.height * scale);
+    const x = Math.round((width - cw) / 2);
+    const cy = settings.hidden ? height * 0.5 : settings.position === "top" ? height * 0.58 : height * 0.4;
+    const y = Math.round(cy - ch / 2);
+    const r = Math.max(8, Math.round(Math.min(cw, ch) * 0.055));
+    const rounded = () => {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + cw, y, x + cw, y + ch, r);
+      ctx.arcTo(x + cw, y + ch, x, y + ch, r);
+      ctx.arcTo(x, y + ch, x, y, r);
+      ctx.arcTo(x, y, x + cw, y, r);
+      ctx.closePath();
+    };
+    ctx.save();
+    ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+    ctx.shadowBlur = Math.round(maxSide * 0.12);
+    ctx.shadowOffsetY = Math.round(maxSide * 0.03);
+    rounded();
+    ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    rounded();
+    ctx.clip();
+    ctx.drawImage(img, x, y, cw, ch);
+    ctx.restore();
+
+    ctx.save();
+    rounded();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.2)";
+    ctx.lineWidth = Math.max(1.5, Math.round(maxSide * 0.004));
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  const blitCaption = (img: CaptionImage, yOverride?: number) => {
+    const cx = img.x + img.w / 2;
+    const cy = (yOverride ?? img.y) + img.h / 2;
+    const w = img.w * img.scale;
+    const h = img.h * img.scale;
+    ctx.drawImage(img.source, cx - w / 2, cy - h / 2, w, h);
+  };
+
+  let lastKey = "";
+  let cached: CaptionImage | null = null;
+  return (at, levels) => {
+    const pri = kinetic ? kinetic.frame(at, levels) : (captions?.frame(at) ?? null);
+    const sec = secondary?.frame(at) ?? null;
+    if (!cover && !pri && !sec) return null;
+    const key = `${cover ? "c" : ""}|${pri?.key ?? ""}|${sec?.key ?? ""}`;
+    if (key === lastKey && cached) return cached;
+    lastKey = key;
+    ctx.clearRect(0, 0, width, height);
+    drawCover();
+    if (sec) {
+      const secY = pri
+        ? settings.position === "top"
+          ? pri.y + pri.h + gap
+          : Math.max(gap, pri.y - sec.h - gap)
+        : sec.y;
+      blitCaption(sec, secY);
+    }
+    if (pri) blitCaption(pri);
+    cached = { source: combined, key, x: 0, y: 0, w: width, h: height, scale: 1, panel: null, frameW: width, frameH: height };
+    return cached;
+  };
+}
+
+async function emitPreview(
+  jobId: number,
+  canvas: OffscreenCanvas,
+  mime: "image/png" | "image/jpeg",
+  started: number,
+) {
+  const blob = await canvas.convertToBlob({ type: mime, quality: 0.92 });
+  const ext = mime === "image/jpeg" ? "jpg" : "png";
+  const file = new File([blob], `preview.${ext}`, { type: mime });
+  post({ type: "done", jobId, file, saved: null, size: blob.size, elapsed: (performance.now() - started) / 1000 });
+}
+
 async function burn(
   jobId: number,
   file: File,
@@ -312,6 +455,7 @@ async function burn(
   encode: Encode,
   sink: Sink,
   handle: FileSystemFileHandle | null,
+  extras?: BurnExtras,
 ) {
   const started = performance.now();
   // The 2D canvas in a worker only sees fonts registered on the worker.
@@ -320,7 +464,7 @@ async function burn(
   const track = await input.getPrimaryVideoTrack();
   // A video used for its sound is drawn as an audio file is.
   if (!track || settings.picture === "hidden")
-    return burnAudio(jobId, input, words, settings, bands, loudness, lang, speakers, dub, logo, photo, photoVideo, encode, sink, handle, started);
+    return burnAudio(jobId, input, words, settings, bands, loudness, lang, speakers, dub, logo, photo, photoVideo, encode, sink, handle, started, extras);
   if (!(await track.canDecode())) throw new Error(`Videonun kodlaması (${track.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
 
   // Rotation is baked into the frames (allowRotationMetadata: false below),
@@ -338,18 +482,58 @@ async function burn(
   compositor.setPlacement(fit);
   compositor.setLogo(logo);
   const picture = shownPicture(settings, true);
-  const { captions, kinetic } = await textLayer(words, settings, width, height, loudness, lang, speakers, picture);
+  const drawOverlay = await overlayLayer(words, settings, width, height, loudness, lang, speakers, picture, extras);
   compositor.setBlur(picture === "blur");
+
+  const t0 = encode.trim?.start ?? 0;
+  const span = { start: t0, end: encode.trim?.end ?? Infinity };
+  const kept = encode.cuts?.length ? keptParts(span, encode.cuts) : null;
+
+  if (extras?.previewAt) {
+    try {
+      const dur = await input.computeDuration();
+      const maxOut = kept ? keptLength(kept) : Math.max(0, Math.min(span.end, dur) - t0);
+      const outTime = Math.min(Math.max(0, extras.previewAt.time), Math.max(0, maxOut - 0.05));
+      const at = kept ? toFile(outTime, kept) : t0 + outTime;
+      const sampleSink = new VideoSampleSink(track);
+      const sample = await sampleSink.getSample(at);
+      if (!sample) throw new Error("Ön izleme karesi çözülemedi.");
+      try {
+        const rawFrame = sample.toVideoFrame();
+        try {
+          if (crop) {
+            const c = new OffscreenCanvas(pictureW, pictureH);
+            c.getContext("2d")!.drawImage(rawFrame, crop.left, crop.top, crop.width, crop.height, 0, 0, pictureW, pictureH);
+            const croppedFrame = new VideoFrame(c, { timestamp: 0 });
+            try {
+              compositor.render(croppedFrame, drawOverlay(at, levelsAt(bands, at)));
+            } finally {
+              croppedFrame.close();
+            }
+          } else {
+            compositor.render(rawFrame, drawOverlay(at, levelsAt(bands, at)));
+          }
+        } finally {
+          rawFrame.close();
+        }
+      } finally {
+        sample.close();
+      }
+      await emitPreview(jobId, canvas, extras.previewAt.mime, started);
+    } finally {
+      await sink.discard();
+      compositor.destroy();
+      input.dispose();
+    }
+    return;
+  }
 
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: sink.fastStart }), target: sink.target });
   // Mono stays mono; anything wider is mixed down to stereo, so the dub is not spread over surround channels.
   const channels = Math.min(2, (await input.getPrimaryAudioTrack())?.numberOfChannels ?? 1);
   let frames = 0;
   // Samples reach process at output time; captions and the dub go by the file's.
-  const t0 = encode.trim?.start ?? 0;
   // With a jump cut, what is kept of the trim (or the file), and the output's sound written so far.
-  const span = { start: t0, end: encode.trim?.end ?? Infinity };
-  const kept = encode.cuts?.length ? keptParts(span, encode.cuts) : null;
   const bleeps = encode.bleeps?.length ? encode.bleeps : null;
   const clock = { frames: 0 };
   const conversion = await Conversion.init({
@@ -374,7 +558,7 @@ async function burn(
         if (kept && !isKept(at, kept)) return null;
         const frame = sample.toVideoFrame();
         try {
-          compositor.render(frame, kinetic ? kinetic.frame(at, levelsAt(bands, at)) : captions!.frame(at));
+          compositor.render(frame, drawOverlay(at, levelsAt(bands, at)));
         } finally {
           frame.close();
         }
@@ -507,6 +691,7 @@ async function burnAudio(
   sink: Sink,
   handle: FileSystemFileHandle | null,
   started: number,
+  extras?: BurnExtras,
 ) {
   const audio = await input.getPrimaryAudioTrack();
   if (!audio) throw new Error("Bu dosyada ses yok.");
@@ -515,7 +700,7 @@ async function burnAudio(
     numberOfChannels: audio.numberOfChannels,
     sampleRate: audio.sampleRate,
   });
-  if (!codec) throw new Error("Bu tarayıcı MP4 için ses kodlayamıyor (AAC veya Opus gerekli).");
+  if (!codec && !extras?.previewAt) throw new Error("Bu tarayıcı MP4 için ses kodlayamıyor (AAC veya Opus gerekli).");
 
   const { width, height } = encode.size ?? AUDIO_VIDEO;
   const { fps } = AUDIO_VIDEO;
@@ -525,7 +710,7 @@ async function burnAudio(
   // The photo in place of the aura, when it is picked.
   const ground = shownPhoto(settings, !!photo);
   compositor.setBlur(ground === "blur");
-  const { captions, kinetic } = await textLayer(words, settings, width, height, loudness, lang, speakers, ground);
+  const drawOverlay = await overlayLayer(words, settings, width, height, loudness, lang, speakers, ground, extras);
   const palette = paletteById(settings.aura).colors;
   // The part written: t0..t1 of the file, written from 0:00, less the cuts.
   const t0 = encode.trim?.start ?? 0;
@@ -535,6 +720,39 @@ async function burnAudio(
   const duration = keptLength(kept);
   const bgVideo = ground && photo && photoVideo ? await openBgVideo(photoVideo) : null;
 
+  if (extras?.previewAt) {
+    try {
+      const time = Math.min(Math.max(0, extras.previewAt.time), Math.max(0, duration - 0.05));
+      const at = toFile(time, kept);
+      const levels = levelsAt(bands, at);
+      const bgFrame = bgVideo ? await bgVideo.frameAt(time) : null;
+      try {
+        compositor.render(
+          ground && photo
+            ? { kind: "photo", image: photo, video: bgFrame }
+            : {
+                kind: "aura",
+                time: at,
+                levels,
+                palette,
+                style: settings.auraStyle ?? "aura",
+                history: usesHistory(settings.auraStyle) ? historyAt((s) => levelsAt(bands, s), at) : undefined,
+              },
+          drawOverlay(at, levels),
+        );
+      } finally {
+        bgFrame?.close();
+      }
+      await emitPreview(jobId, canvas, extras.previewAt.mime, started);
+    } finally {
+      await sink.discard();
+      await bgVideo?.close();
+      compositor.destroy();
+      input.dispose();
+    }
+    return;
+  }
+
   const output = new Output({ format: new Mp4OutputFormat({ fastStart: sink.fastStart }), target: sink.target });
   const video = new CanvasSource(canvas, {
     codec: encode.codec,
@@ -542,7 +760,7 @@ async function burnAudio(
     keyFrameInterval: 2,
     hardwareAcceleration: acceleration(encode),
   });
-  const sound = new AudioSampleSource({ codec, bitrate: QUALITY_HIGH });
+  const sound = new AudioSampleSource({ codec: codec!, bitrate: QUALITY_HIGH });
   output.addVideoTrack(video, { frameRate: fps });
   output.addAudioTrack(sound);
   let stop = false;
@@ -572,7 +790,7 @@ async function burnAudio(
                 style: settings.auraStyle ?? "aura",
                 history: usesHistory(settings.auraStyle) ? historyAt((s) => levelsAt(bands, s), at) : undefined,
               },
-          kinetic ? kinetic.frame(at, levels) : (captions?.frame(at) ?? null),
+          drawOverlay(at, levels),
         );
       } finally {
         bgFrame?.close();
@@ -656,10 +874,12 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
         m.encode,
         sink,
         m.handle,
+        m.extras,
       );
     } finally {
       m.logo?.image.close();
       m.photo?.close();
+      m.extras?.cover?.image.close();
     }
   };
   run()

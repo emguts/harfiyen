@@ -23,6 +23,7 @@ export const CANCELLED = "İptal edildi.";
 
 const jobs = new Map<string, Job>();
 const controllers = new Map<string, AbortController>();
+const completions = new Map<string, Promise<Job>>();
 const activeSignal = new AsyncLocalStorage<AbortSignal>();
 let chain: Promise<unknown> = Promise.resolve();
 let counter = 0;
@@ -72,7 +73,29 @@ export function start(tool: string, work: (report: Report) => Promise<string>, o
     return job;
   });
   chain = done;
+  completions.set(job.id, done);
   return { job, done };
+}
+
+/** Waits up to `seconds` for a job to finish; returns immediately if already terminal or not found. */
+export async function waitFor(id: string, seconds: number): Promise<Job | undefined> {
+  const job = jobs.get(id);
+  if (!job || seconds <= 0 || (job.state !== "running" && job.state !== "queued")) return job;
+  const done = completions.get(id);
+  if (!done) return job;
+  const ms = Math.min(60, Math.max(0, seconds)) * 1000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      done,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return jobs.get(id);
 }
 
 /** Cancels the given job, or the running / latest queued one when `id` is omitted. */

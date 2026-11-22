@@ -1,13 +1,14 @@
 // Harfiyen as an MCP server over stdio. Audio and video stay on this computer, as in the web app.
 
 import { copyFileSync, existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import type { Word } from "../../src/engine";
 import type { MtLang } from "../../src/engine/languages";
-import { alignText } from "../../src/lib/align";
+import { alignText, placeByLines } from "../../src/lib/align";
 import { buildCues, importedCues, SUBTITLE_RULES } from "../../src/lib/cues";
 import {
   DEFAULT_JUMP_CUT,
@@ -40,12 +41,13 @@ import { fontIdOf, lookOf, saveLookToApp } from "./appstyle";
 import { dubBySentence, dubKey, dubLines, dubWavPath, loadDub, placeLines, removeDub, saveDub, speak, timeToDub, wordsFromText, writeDubWav, type DubMeta } from "./dub";
 import { BUNDLED } from "./fonts";
 import { download, plan } from "./download";
+import { gpuExecutionProvider } from "./engines";
 import { installed, isReady, SPEECH_MODELS, UNIT_IDS, UNITS } from "./models";
 import { fitVoice, speaker, VOICE_INFO, type Voice, type VoiceLang, type VoiceModel } from "./voices";
-import { METHODS, planCuts, punctuate, tellSpeakers, transcribe, translate, waveformOf } from "./pipeline";
-import { isMtLang, LANG_NAMES, MT_LANGS, SPEECH_CODES } from "./lang";
+import { alignAudioSpans, METHODS, planCuts, punctuate, tellSpeakers, transcribe, translate, waveformOf, type WhisperId } from "./pipeline";
+import { isMtLang, LANG_CHOICES, langName, MT_LANGS, SPEECH_CODES, transcriptLang } from "./lang";
 import { PROJECT_EXT, readProject, writeProject } from "./project";
-import { probe } from "./audio";
+import { detectCrop, ffmpegOk, probe } from "./audio";
 import * as store from "./transcript";
 import type { Transcript } from "./transcript";
 
@@ -54,11 +56,22 @@ console.log = console.error;
 
 // The package's own version: package.json sits one level up from both src/server.ts and dist/server.js.
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-const server = new McpServer({ name: "harfiyen", version });
+/** Sent once at the start: the usual order of the tools, so the model does not find it out by trial. */
+const INSTRUCTIONS = [
+  "Harfiyen: konuşmayı yazıya döker, düzenler, çevirir, seslendirir ve altyazılı video yazar.",
+  "Akış: status (eksik model varsa download_models, kullanıcı onayıyla) → transcribe / import_subtitles / import_project → transkript kimliğiyle çalış.",
+  "Okuma: get_transcript lines en ucuzudur; [ilk..son] kelime sıraları edit_words, cut_words, bleep_words, retime_words ve set_range'e verilir. Bir şey aramak için find_text, tüm metni çekmekten ucuzdur.",
+  "Kurgu: plan_jump_cut ya da cut_words, gerekirse set_range; seslendirme: translate → dub.",
+  "Video: render_captions önce preview_at ile tek kare (saniyeler sürer), beğenilince tam video. Uzun işlerde background=true ve job_status.",
+  "Her düzenleme undo ile geri alınır; history son düzenlemeleri listeler.",
+].join("\n");
+
+const server = new McpServer({ name: "harfiyen", version }, { instructions: INSTRUCTIONS });
 
 const text = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
 const fail = (e: unknown) => ({ isError: true, content: [{ type: "text" as const, text: e instanceof Error ? e.message : String(e) }] });
-const abs = (p: string) => resolve(p.replace(/^~(?=\/)/, process.env.HOME ?? "~"));
+const abs = (p: string) => resolve(p.replace(/^~(?=[/\\]|$)/, homedir()));
+const effectiveLang = (t: Transcript) => transcriptLang(t.lang, t.detectedLang);
 
 type Extra = { _meta?: { progressToken?: string | number }; signal?: AbortSignal; sendNotification: (n: never) => Promise<void> };
 
@@ -102,8 +115,10 @@ const summary = (t: Transcript) => {
   const bleepCount = t.words.filter((w) => w.bleep).length;
   const bleeps = bleepCount ? ` (${bleepCount} kelime bip'li)` : "";
   const span = t.range ? `  ${clock(t.range.start)}–${clock(t.range.end)}/${clock(t.duration)}` : `  ${clock(t.duration)}`;
+  const langLabel = t.lang === "auto" ? (t.detectedLang ? `auto→${t.detectedLang}` : "auto") : t.lang;
+  const mode = t.music ? (t.vocals ? "  müzik+vokal" : "  müzik") : "";
   return (
-    `${t.id}  ${t.name}  ${words}${cuts}${bleeps}${span}  ${t.lang}${t.model ? `  ${t.model}` : ""}` +
+    `${t.id}  ${t.name}  ${words}${cuts}${bleeps}${span}  ${langLabel}${mode}${t.model ? `  ${t.model}` : ""}` +
     `${t.translation ? (stale(t) ? "  çeviri eski" : "  çeviri var") : ""}${t.speakers ? `  ${t.speakers.names.length} konuşmacı` : ""}`
   );
 };
@@ -150,14 +165,26 @@ function render(t: Transcript, format: "lines" | "text" | "srt" | "vtt" | "json"
     case "text":
       return toText(shown, names);
     case "json":
-      return toJson(shown, { id: t.id, name: t.name, lang: language === "translation" ? t.translation?.lang : t.lang, duration }, names);
+      return toJson(shown, { id: t.id, name: t.name, lang: language === "translation" ? t.translation?.lang : effectiveLang(t), duration }, names);
   }
+}
+
+/** The export JSON (words as objects, indented) as one line with each word an array: a third of the size for the model. */
+function compactJson(json: string): string {
+  const { words, ...meta } = JSON.parse(json) as { words: { text: string; start: number; end: number; speaker?: string }[] };
+  return JSON.stringify({ ...meta, words: words.map((w) => (w.speaker === undefined ? [w.text, w.start, w.end] : [w.text, w.start, w.end, w.speaker])) });
+}
+
+/** The first lines of a transcript after a tool changed it: enough to check the result; the rest is a get_transcript away. */
+const PREVIEW_LINES = 15;
+function preview(lines: string): string {
+  const all = lines.split("\n");
+  return all.length <= PREVIEW_LINES ? lines : `${all.slice(0, PREVIEW_LINES).join("\n")}\n… ${all.length - PREVIEW_LINES} satır daha (get_transcript)`;
 }
 
 const trimmed = (s: string, max: number) => (s.length > max ? `${s.slice(0, max)}\n… (${s.length - max} karakter daha var; max_chars artırılabilir)` : s);
 
 const Format = z.enum(["lines", "text", "srt", "vtt", "json"]);
-const SPEECH_LANGS_HELP = SPEECH_CODES.map((c) => `${c}: ${LANG_NAMES[c]}`).join(", ");
 const MT_CODES = MT_LANGS as unknown as [string, ...string[]];
 const Language = z.enum(["transcript", "translation"]).default("transcript");
 const Background = z.boolean().optional().describe("true: iş arka planda sürer, job_status ile sorulur");
@@ -170,20 +197,23 @@ server.registerTool(
     inputSchema: {},
   },
   async () => {
-    const ok = await probe("/dev/null").then(() => true, (e: Error) => !/çalıştırılamadı/.test(e.message));
+    const [ff, fp] = await Promise.all([
+      ffmpegOk(),
+      probe("/dev/null").then(() => true, (e: Error) => !/çalıştırılamadı/.test(e.message)),
+    ]);
     const m = installed();
     return text(
       JSON.stringify(
         {
-          ffmpeg: ok,
+          ffmpeg: ff && fp,
+          ffprobe: fp,
           chrome: findChrome(),
+          gpu: gpuExecutionProvider(),
           ...m,
           voices: Object.fromEntries((Object.keys(VOICE_INFO) as VoiceModel[]).map((v) => [v, { ...VOICE_INFO[v], installed: isReady(`voice-${v}`) }])),
           fonts: BUNDLED.map((f) => f.family),
           transcripts: store.list().length,
         },
-        null,
-        2,
       ),
     );
   },
@@ -242,12 +272,14 @@ server.registerTool(
   {
     title: "Yazıya dök",
     description:
-      "Bir ses ya da video dosyasını kelime zamanlı yazıya döker. Seda çıktısına noktalama ve büyük harf eklenir, sayılar yazılır. Whisper CPU'da yavaştır (gerçek zamandan uzun sürebilir). Sonuç bir transkript kimliğidir; diğer araçlar onunla çalışır.",
+      "Bir ses ya da video dosyasını kelime zamanlı yazıya döker. Seda çıktısına noktalama ve büyük harf eklenir, sayılar yazılır. Whisper 31+ dilde ve otomatik dil algılamayla (lang='auto'), ayrıca şarkılar için müzik modu (music) ve vokal ayırma (vocals) ile çalışır; CPU'da yavaştır (gerçek zamandan uzun sürebilir). Sonuç bir transkript kimliğidir; diğer araçlar onunla çalışır.",
     inputSchema: {
       file: z.string().describe("Ses ya da video dosyasının yolu"),
-      model: z.enum(["seda", "mihu", "duyu", "whisper-turbo", "whisper-turbo-q4"]).default("seda").describe("seda ve mihu (hızlı, küçük) ile duyu yalnızca Türkçe; Whisper 31 dilde yazıya döker"),
-      lang: z.enum(SPEECH_CODES).default("tr").describe(`Videodaki dil (${SPEECH_LANGS_HELP}); Türkçe dışındakini yalnızca Whisper bilir`),
+      model: z.enum(["seda", "mihu", "duyu", "whisper-turbo", "whisper-turbo-q4"]).default("seda").describe("seda ve mihu (hızlı, küçük) ile duyu yalnızca Türkçe; Whisper 31+ dilde, otomatik dilde ve müzik modunda çalışır"),
+      lang: z.enum(LANG_CHOICES).default("tr").describe("auto ve Türkçe dışı diller yalnız Whisper"),
       accuracy: z.enum(["fast", "balanced", "best"]).default("best").describe("Yalnızca Seda: Hızlı, Dengeli, En doğru"),
+      music: z.boolean().default(false).describe("Müzik modu (yalnızca Whisper): konuşma VAD'ını kapatarak şarkı sözlerini korur"),
+      vocals: z.boolean().default(false).describe("Vokal ayırma (yalnızca Whisper; müzik modunu da açar): Mel-Band RoFormer ile şarkıdaki sesi çalgılardan ayırır"),
       start: z.number().min(0).optional().describe("Başlangıç, saniye"),
       end: z.number().min(0).optional().describe("Bitiş, saniye"),
       punctuate: z.boolean().default(true).describe("Noktalama ve büyük harf (Seda için)"),
@@ -259,7 +291,9 @@ server.registerTool(
   (a, extra) =>
     heavy("transcribe", extra as unknown as Extra, a.background, async (report) => {
       const file = abs(a.file);
-      const { words, duration } = await transcribe({ ...a, file }, report);
+      const music = a.music || a.vocals;
+      const vocals = a.vocals;
+      const { words, duration, detectedLang } = await transcribe({ ...a, file, music, vocals }, report);
       const t = store.create({
         name: a.name ?? basename(file, extname(file)),
         source: file,
@@ -269,10 +303,13 @@ server.registerTool(
         modelId: a.model,
         method: METHODS[a.accuracy],
         lang: a.lang,
+        ...(detectedLang && { detectedLang }),
+        ...(music && { music: true }),
+        ...(music && vocals && { vocals: true }),
         words,
       });
       const lines = render(t, "lines", "transcript");
-      return `${summary(t)}\n\n${trimmed(lines, 4000)}`;
+      return `${summary(t)}\n\n${preview(lines)}`;
     }),
 );
 
@@ -280,11 +317,15 @@ server.registerTool(
   "import_subtitles",
   {
     title: "SRT / VTT aç",
-    description: "Hazır bir SRT ya da VTT dosyasını transkript olarak açar. Satırlar ve zamanlar korunur. İstenirse video için source verilir.",
+    description:
+      "Hazır bir SRT ya da VTT dosyasını transkript olarak açar (satırlar ve zamanlar korunur). " +
+      "into_id verilirse yeni transkript açmak yerine mevcut bir transkripte doğrudan çeviri (as_translation) olarak bağlar.",
     inputSchema: {
       path: z.string(),
       source: z.string().optional().describe("Altyazının ait olduğu video ya da ses dosyası"),
       lang: z.enum(SPEECH_CODES).default("tr"),
+      into_id: z.string().optional().describe("Mevcut bir transkript kimliği: SRT/VTT'yi buna çeviri olarak bağlar"),
+      as_translation: z.enum(MT_CODES).optional().describe("into_id ile kullanıldığında çeviri dili (tr, en, de, fr, es, ru); verilmezse lang kullanılır"),
     },
   },
   async (a) => {
@@ -297,6 +338,16 @@ server.registerTool(
         content = new TextDecoder("windows-1254").decode(bytes);
       }
       const words = parseSubtitles(content);
+      if (a.into_id) {
+        const targetLang = a.as_translation ?? (isMtLang(a.lang) ? a.lang : undefined);
+        if (!targetLang) throw new Error(`as_translation dili desteklenmiyor (${a.lang}); tr, en, de, fr, es, ru olmalı.`);
+        const t = store.load(a.into_id);
+        store.checkpoint(t, `import_subtitles (çeviri ${targetLang})`);
+        t.translation = { lang: targetLang as MtLang, source: sourceKey(t.words), words };
+        store.save(t);
+        return text(`SRT/VTT çeviri olarak eklendi (${targetLang}, ${words.length} kelime).\n${summary(t)}`);
+      }
+      if (a.as_translation) throw new Error("as_translation yalnızca into_id ile birlikte kullanılabilir.");
       const source = a.source ? abs(a.source) : undefined;
       const duration = source ? (await probe(source)).duration : (words.at(-1)?.end ?? 0);
       const t = store.create({ name: basename(a.path, extname(a.path)), source, duration, lang: a.lang, words, imported: basename(a.path) });
@@ -358,16 +409,16 @@ server.registerTool(
   {
     title: "Bölüm seç",
     description:
-      "Transkriptin üzerinde çalışılacak ve dışa aktarılacak bölümünü (kesitini) belirler; yeniden yazıya döküm yapmaz. Saniye olarak (start, end) ya da get_transcript lines / find_text çıktısındaki kelime sırasıyla (first ve last ya da count) verilir. render_captions, dub, plan_jump_cut, tell_speakers ve export_transcript yalnızca bu bölümü işler; clear=true bütün dosyaya döner. undo ile geri alınabilir.",
+      "Çalışılacak bölümü seçer (start/end saniye ya da first/last/count kelime sırası); render_captions, dub, plan_jump_cut, tell_speakers ve export_transcript yalnız onu işler. clear=true bütün dosyaya döner.",
     inputSchema: {
       id: z.string(),
-      start: z.number().min(0).optional().describe("Başlangıç, saniye"),
-      end: z.number().min(0).optional().describe("Bitiş, saniye"),
-      first: z.number().int().min(0).optional().describe("Başlangıç kelimesinin sırası (0'dan)"),
-      last: z.number().int().min(0).optional().describe("Bitiş kelimesinin sırası (dahil)"),
-      count: z.number().int().min(1).optional().describe("first'ten itibaren kaç kelime (last yerine)"),
-      pad: z.number().min(0).default(0.15).describe("Kelime sırası (first) verildiğinde ilk kelimeden önce ve son kelimeden sonra bırakılacak pay, saniye"),
-      clear: z.boolean().default(false).describe("true: bölüm seçimini kaldırır, bütün dosyaya döner"),
+      start: z.number().min(0).optional(),
+      end: z.number().min(0).optional(),
+      first: z.number().int().min(0).optional(),
+      last: z.number().int().min(0).optional(),
+      count: z.number().int().min(1).optional(),
+      pad: z.number().min(0).default(0.15).describe("first ile iki uçta pay, saniye"),
+      clear: z.boolean().default(false),
     },
   },
   async (a) => {
@@ -404,7 +455,7 @@ server.registerTool(
       t.range = next;
       store.save(t);
       const lines = render(t, "lines", "transcript");
-      return text(`${summary(t)}${lines ? `\n\n${trimmed(lines, 4000)}` : ""}`);
+      return text(`${summary(t)}${lines ? `\n\n${preview(lines)}` : ""}`);
     } catch (e) {
       return fail(e);
     }
@@ -428,7 +479,7 @@ server.registerTool(
     heavy("export_project", extra as unknown as Extra, a.background, async (report) => {
       const t = store.load(a.id);
       const out = abs(a.output.endsWith(PROJECT_EXT) ? a.output : a.output + PROJECT_EXT);
-      const wave = a.waveform && t.source && !t.range ? await waveformOf(t.source, t.duration, report) : undefined;
+      const wave = a.waveform && t.source && !t.range ? await waveformOf(t.source, t.duration, report, Boolean(t.vocals)) : undefined;
       mkdirSync(dirname(out), { recursive: true });
       writeFileSync(out, writeProject(t, wave));
       return `Yazıldı: ${out}${wave ? "" : "\nDalga formu eklenmedi; uygulama medya bağlanınca kendisi okur."}`;
@@ -483,12 +534,12 @@ server.registerTool(
   {
     title: "Transkripti oku",
     description:
-      "Transkripti okur. lines: her satırın kelime aralığı ve zamanıyla (edit_words ve set_range bu aralıklarla çalışır); text, srt, vtt, json de olur. Bölüm seçiliyse (set_range) yalnızca o bölümü verir, full=true bütün transkripti verir. language=translation çeviriyi verir.",
+      "Transkripti okur. lines (varsayılan, en ucuzu): satırlar [ilk..son] kelime sırası ve zamanıyla; edit_words, cut_words ve set_range bu sıralarla çalışır. json: words [metin, başlangıç, bitiş, konuşmacı?] dizileri. Bölüm seçiliyse yalnız onu verir (full=true hepsi).",
     inputSchema: {
       id: z.string(),
       format: Format.default("lines"),
       language: Language,
-      full: z.boolean().default(false).describe("true: bölüm seçimi olsa bile bütün transkripti gösterir"),
+      full: z.boolean().default(false),
       max_chars: z.number().int().positive().default(20000),
     },
   },
@@ -496,7 +547,8 @@ server.registerTool(
     try {
       const t = store.load(a.id);
       const warn = a.language === "translation" && stale(t) ? "Not: Transkript çeviriden sonra değişti; çeviri eski. translate ile yenilenir.\n\n" : "";
-      return text(warn + trimmed(render(t, a.format, a.language, a.full), a.max_chars));
+      const out = render(t, a.format, a.language, a.full);
+      return text(warn + trimmed(a.format === "json" ? compactJson(out) : out, a.max_chars));
     } catch (e) {
       return fail(e);
     }
@@ -552,11 +604,11 @@ server.registerTool(
 );
 
 const CutRangeSchema = z.object({
-  first: z.number().int().min(0).optional().describe("Başlangıç kelimesinin sırası (0'dan)"),
-  last: z.number().int().min(0).optional().describe("Bitiş kelimesinin sırası (dahil)"),
-  count: z.number().int().min(1).optional().describe("first'ten itibaren kaç kelime (last yerine)"),
-  start: z.number().min(0).optional().describe("Başlangıç zamanı, saniye (kelime sırası yerine)"),
-  end: z.number().min(0).optional().describe("Bitiş zamanı, saniye"),
+  first: z.number().int().min(0).optional().describe("Kelime sırası (0'dan)"),
+  last: z.number().int().min(0).optional().describe("Dahil"),
+  count: z.number().int().min(1).optional().describe("last yerine"),
+  start: z.number().min(0).optional().describe("Saniye (sıra yerine)"),
+  end: z.number().min(0).optional(),
 });
 
 server.registerTool(
@@ -564,21 +616,18 @@ server.registerTool(
   {
     title: "Metinden kurgu (kelime, bölüm, boşluk ve çoklu klip kes)",
     description:
-      "Transkript üzerinden videoyu keser; kelimeler silinmez, üstü çizili (~kelime~) olarak işaretlenir ve render_captions / export_transcript çalışırken bu kısımlar tek seferde (single-pass) atlanıp kalanlar birleştirilir.\n" +
-      "- mode='keep_only': Videonun farklı yerlerinden birden fazla önemli bölümü seçip tek bir özet klip (ör. 30 sn Reels/Shorts) yapmak için kullanılır. Verilen ranges dışındaki tüm kelimeleri keser ve dış aralığı (range) ilk tutulan kelimeden son tutulan kelimeye daraltır; böylece render_captions tüm parçaları tek bir render geçişinde birleştirir.\n" +
-      "- mode='cut': Verilen ranges içindeki kelimeleri/cümleleri videodan çıkarır.\n" +
-      "- mode='restore': Verilen ranges içindeki kesilmiş kelimeleri geri getirir.\n" +
-      "- mode='reset': El ile yapılan tüm kelime ve boşluk kesimlerini sıfırlar.\n" +
-      "Ayrıca fillers=true ile tüm dolgu sesleri ('ııı', 'eee', 'hmm'), silences=true ile uzun sessizlikler, gap_before ile belirli kelimelerin önündeki sessizlikler tek çağrıda kısaltılabilir. undo ile geri alınır.",
+      "Metinden kurgu. Kelimeler silinmez, kesik işaretlenir (lines'ta ~kelime~); render_captions/export_transcript onları tek geçişte atlar. " +
+      "mode: cut aralıkları çıkarır; keep_only yalnız aralıkları tutar (birden çok bölümden özet klip, ör. Reels); restore geri getirir; reset bütün kesimleri sıfırlar. " +
+      "fillers dolgu seslerini, silences min_gap'ten uzun sessizlikleri, gap_before belirli kelimelerin önündeki sessizliği kısaltır. undo ile geri alınır.",
     inputSchema: {
       id: z.string(),
       mode: z.enum(["cut", "keep_only", "restore", "reset"]).default("cut"),
-      ranges: z.array(CutRangeSchema).optional().describe("Kesilecek veya tutulacak kelime/zaman aralıkları"),
-      fillers: z.boolean().optional().describe("true: tüm dolgu seslerini ('ııı', 'eee', 'hmm') keser; false: geri alır"),
-      silences: z.boolean().optional().describe("true: min_gap'ten uzun tüm sessizlikleri kısaltır; false: geri alır"),
-      min_gap: z.number().min(0.2).default(0.6).describe("silences=true iken kısaltılacak en kısa sessizlik, saniye"),
-      gap_before: z.array(z.number().int().min(0)).optional().describe("Önündeki sessizliği kısaltılacak (mode=restore ise geri alınacak) kelimelerin sıraları"),
-      pad: z.number().min(0).default(0.15).describe("keep_only modunda ilk kelimeden önce ve son kelimeden sonra bırakılacak pay, saniye"),
+      ranges: z.array(CutRangeSchema).optional().describe("first/last/count ya da start/end"),
+      fillers: z.boolean().optional().describe("false geri alır"),
+      silences: z.boolean().optional().describe("false geri alır"),
+      min_gap: z.number().min(0.2).default(0.6).describe("Saniye"),
+      gap_before: z.array(z.number().int().min(0)).optional().describe("Kelime sıraları"),
+      pad: z.number().min(0).default(0.15).describe("keep_only'de iki uçta pay, saniye"),
     },
   },
   async (a) => {
@@ -675,17 +724,14 @@ server.registerTool(
   {
     title: "Kelime bip'le (sansür)",
     description:
-      "Seçilen kelimelerin sesini bip sesiyle değiştirir (konuşma bip'in altında karışmaz, tamamen gider). Kelimeler transkriptte durur, bip'li olarak işaretlenir (get_transcript lines çıktısında ♪kelime♪); render_captions sesi bip'ler, altyazıda da kelimeyi gizler (censor ile yıldız, pikselleştirme, bant, gizle ya da açık). export_transcript çıktıları (srt, vtt, text, json) da maskelenir.\n" +
-      "- mode='add': ranges (kelime sırası ya da zaman) ve/ya da words (kelime metni; bütün transkriptte eşleşenler) bip'lenir.\n" +
-      "- mode='remove': aynı seçimdeki bip'ler kaldırılır.\n" +
-      "- mode='reset': bütün bip'ler kaldırılır.\n" +
-      "Kesik (cut_words) kelimeler zaten videoda yok, bip'lenmez. Bip yalnızca özgün sesi değiştirir; çeviri altyazısında kelimeler eşlenmediği için maskeleme yapılmaz. undo ile geri alınır.",
+      "Kelimelerin sesini bip ile değiştirir; kelimeler kalır, bip'li işaretlenir (lines'ta ♪kelime♪). render_captions sesi bip'ler ve altyazıda gizler (censor); export_transcript da maskeler. " +
+      "mode: add (ranges ve/ya da words), remove, reset. Çeviri altyazısı maskelenmez. undo ile geri alınır.",
     inputSchema: {
       id: z.string(),
       mode: z.enum(["add", "remove", "reset"]).default("add"),
-      ranges: z.array(CutRangeSchema).optional().describe("Bip'lenecek kelime/zaman aralıkları"),
-      words: z.array(z.string()).optional().describe("Bu metinlerle eşleşen her kelime (büyük/küçük harf ve Türkçe harf farkına bakmaz); birden çok kelimelik ifade de olur"),
-      whole_word: z.boolean().default(true).describe("words için yalnızca tam kelime eşleşsin (false: kelimenin içinde geçmesi de yeter)"),
+      ranges: z.array(CutRangeSchema).optional(),
+      words: z.array(z.string()).optional().describe("Bütün transkriptte eşleşen kelime ya da ifadeler (harf büyüklüğüne bakmaz)"),
+      whole_word: z.boolean().default(true),
     },
   },
   async (a) => {
@@ -716,7 +762,7 @@ server.registerTool(
       }
       const missing: string[] = [];
       for (const q of a.words ?? []) {
-        const found = findMatches(t.words, q, a.whole_word, t.lang);
+        const found = findMatches(t.words, q, a.whole_word, effectiveLang(t));
         if (!found.length) missing.push(q);
         for (const m of found) for (let i = m.first; i <= m.last; i++) picked.add(i);
       }
@@ -757,7 +803,7 @@ server.registerTool(
       const tr = a.language === "translation";
       if (tr && !t.translation) throw new Error("Bu transkriptin çevirisi yok.");
       const words = tr ? t.translation!.words : t.words;
-      const lang = tr ? t.translation!.lang : t.lang;
+      const lang = tr ? t.translation!.lang : effectiveLang(t);
       const matches = findMatches(words, a.query, a.whole_word, lang);
       if (!a.dry_run && matches.length) {
         store.checkpoint(t, `find_replace "${a.query}" → "${a.replacement}"${tr ? " (çeviri)" : ""}`);
@@ -786,7 +832,7 @@ server.registerTool(
       const tr = a.language === "translation";
       if (tr && !t.translation) throw new Error("Bu transkriptin çevirisi yok.");
       const words = tr ? t.translation!.words : t.words;
-      const found = findMatches(words, a.query, a.whole_word, tr ? t.translation!.lang : t.lang);
+      const found = findMatches(words, a.query, a.whole_word, tr ? t.translation!.lang : effectiveLang(t));
       const lines = found.slice(0, a.limit).map((m) => {
         const around = words.slice(Math.max(0, m.first - 3), m.last + 4).map((w) => w.text).join(" ");
         return `[${m.first}..${m.last}] ${clock(words[m.first].start)}  …${around}…`;
@@ -819,24 +865,89 @@ server.registerTool(
   },
 );
 
+/** Summarizes unmatched (interpolated) words from alignText so callers can inspect them in one step. */
+function unmatchedReport(words: Word[], anchored: boolean[]): string {
+  const misses: { line: number; time: string; words: string[] }[] = [];
+  let lineNo = 1;
+  let cur: { line: number; time: string; words: string[] } | null = null;
+  let totalMisses = 0;
+  for (let i = 0; i < words.length; i++) {
+    if (i > 0 && words[i].cue) {
+      lineNo++;
+      cur = null;
+    }
+    if (!anchored[i]) {
+      totalMisses++;
+      if (!cur || cur.line !== lineNo) {
+        cur = { line: lineNo, time: clock(words[i].start), words: [] };
+        misses.push(cur);
+      }
+      cur.words.push(words[i].text);
+    }
+  }
+  if (!totalMisses) return "";
+  const shown = misses.slice(0, 15).map((m) => `  - ${m.time} (satır ${m.line}): ${m.words.map((w) => `"${w}"`).join(", ")}`);
+  const extra = misses.length > 15 ? `\n  … (+${misses.length - 15} satır daha)` : "";
+  return `\nTahmin edilen (eşleşmeyen) kelimeler (${totalMisses}):\n${shown.join("\n")}${extra}`;
+}
+
 server.registerTool(
   "align_text",
   {
     title: "Metni sese hizala",
     description:
-      "Elindeki doğru metni (şarkı sözü, konuşma metni) transkriptin zamanlarına hizalar. Kelimeler metinden, zamanlar dökümden gelir. Yeni bir transkript açar; eskisi değişmez.",
+      "Doğru metni (şarkı sözü, konuşma metni, satır satır çeviri) transkriptin zamanlarına yerleştirir. " +
+      "align: kelimeleri dökümle hizalar, yeni transkript açar (refine=true Whisper ile seste ince ayar yapar). lines: her satırı mevcut altyazı satırına bire bir koyar (satır sayısı eşit olmalı); as_translation ile çeviri olarak kaydeder.",
     inputSchema: {
       id: z.string(),
       text: z.string(),
-      lines: z.boolean().default(false).describe("Her metin satırı ayrı bir altyazı satırı olsun (şarkı sözü, şiir)"),
+      mode: z.enum(["align", "lines"]).default("align"),
+      lines: z.boolean().optional().describe("Her metin satırı bir altyazı satırı (align'da varsayılan false)"),
+      as_translation: z.enum(MT_CODES).optional().describe("Yalnız lines modunda"),
+      refine: z.boolean().default(false).describe("Yalnız align modunda"),
+      model: z.enum(["whisper-turbo", "whisper-turbo-q4"]).optional().describe("refine için"),
+      vocals: z.boolean().optional().describe("refine için vokal ayırma"),
+      background: Background,
     },
   },
-  async (a) => {
+  async (a, extra) => {
     try {
-      const t = store.load(a.id);
-      const timed = alignText(t.words, a.text, { lines: a.lines });
-      const out = store.create({ ...t, name: `${t.name} (hizalı)`, words: timed.words, speakers: undefined, translation: undefined });
-      return text(`${summary(out)}\n${timed.anchored.filter(Boolean).length}/${timed.words.length} kelime dökümle eşleşti.`);
+      if (a.as_translation && a.mode !== "lines") {
+        throw new Error("as_translation yalnızca mode='lines' ile kullanılabilir.");
+      }
+      if (a.as_translation && a.refine) {
+        throw new Error("as_translation ile refine birlikte kullanılamaz.");
+      }
+      if (a.mode === "lines" && a.refine) {
+        throw new Error("refine yalnızca mode='align' ile kullanılabilir.");
+      }
+      if (a.mode === "lines") {
+        const t = store.load(a.id);
+        const keepLines = a.lines ?? true;
+        const placed = placeByLines(t.words, a.text, { lines: keepLines });
+        if (a.as_translation) {
+          store.checkpoint(t, `align_text (çeviri ${a.as_translation})`);
+          t.translation = { lang: a.as_translation as MtLang, source: sourceKey(t.words), words: placed };
+          store.save(t);
+          return text(`Çeviri yerleştirildi (${a.as_translation}, ${placed.length} kelime).\n${summary(t)}`);
+        }
+        const out = store.create({ ...t, name: `${t.name} (hizalı)`, words: placed, speakers: undefined, translation: undefined });
+        return text(`${summary(out)}\n${placed.length} kelime mevcut satırların zamanlarına bire bir yerleştirildi.`);
+      }
+      const keepLines = a.lines ?? false;
+      if (!a.refine) {
+        const t = store.load(a.id);
+        const timed = alignText(t.words, a.text, { lines: keepLines });
+        const out = store.create({ ...t, name: `${t.name} (hizalı)`, words: timed.words, speakers: undefined, translation: undefined });
+        return text(`${summary(out)}\n${timed.anchored.filter(Boolean).length}/${timed.words.length} kelime dökümle eşleşti.${unmatchedReport(timed.words, timed.anchored)}`);
+      }
+      return await heavy("align_text", extra as unknown as Extra, a.background, async (report) => {
+        const t = store.load(a.id);
+        const timed = alignText(t.words, a.text, { lines: keepLines });
+        const refined = await alignAudioSpans(t, timed, { model: a.model as WhisperId | undefined, vocals: a.vocals }, report);
+        const out = store.create({ ...t, name: `${t.name} (hizalı)`, words: refined, speakers: undefined, translation: undefined });
+        return `${summary(out)}\n${timed.anchored.filter(Boolean).length}/${timed.words.length} kelime dökümle eşleşti; sesle ince ayar uygulandı.${unmatchedReport(refined, timed.anchored)}`;
+      });
     } catch (e) {
       return fail(e);
     }
@@ -857,7 +968,7 @@ server.registerTool(
       store.checkpoint(t, "translate");
       t.translation = await translate(t, report, a.target as MtLang | undefined);
       store.save(t);
-      return `Çeviri hazır (${t.translation.lang}).\n${render(t, "lines", "translation").slice(0, 3000)}`;
+      return `Çeviri hazır (${t.translation.lang}).\n${preview(render(t, "lines", "translation"))}`;
     }),
 );
 
@@ -874,7 +985,7 @@ server.registerTool(
       store.checkpoint(t, "tell_speakers");
       t.speakers = await tellSpeakers(t, a.speakers, report);
       store.save(t);
-      return `${t.speakers.names.length} konuşmacı bulundu.\n${render(t, "lines", "transcript").slice(0, 3000)}`;
+      return `${t.speakers.names.length} konuşmacı bulundu.\n${preview(render(t, "lines", "transcript"))}`;
     }),
 );
 
@@ -948,56 +1059,60 @@ server.registerTool(
   {
     title: "Altyazılı video",
     description:
-      "Altyazıyı videoya yazar. cut_words ile kesilen kelimeler, kısaltılan boşluklar veya mode='keep_only' ile seçilen çoklu önemli bölümler tek bir render geçişinde (single-pass, ses crossfade ile) birleştirilip yazılır. Transkript web uygulamasının .harfiyen projesinden geldiyse (import_project) projenin altyazı stili, yazı tipi, renkleri, boyutu, kadrajı (kırpma kutusu ya da sığdırma, bulanık zemin) ve boşluk kesme ayarı varsayılan olarak kullanılır; verilen parametreler bunun üstüne yazar, use_project=false projeyi yok sayar. Stiller: klasik (koyu kutu), sade (gölgeli), karaoke (söylenen kelime renkle dolar), akis (kelimeler söylendikçe yerinde belirir), odak (bulanıktan netleşir), vurgu (söylenen kelime renkli işaretleyici), pop (ortada 3 iri zıplayan kelime), netles (ortada tek iri kelime bulanıktan netleşir), tek-kelime (ortada tek iri kelime). Video varsayılan olarak uygulamanın kendi çizim koduyla, kurulu Chrome'da yazılır: cam stili, aura, kinetik tipografi, bulanık görüntü, arka plan fotoğrafı ve logo (preset=cam, text_background=glass, kinetic, picture=aura/blur, aura, aura_style, photo_file, logo_file) yalnızca böyle çizilir. Chrome yoksa ffmpeg kullanılır ve cevapta not düşülür (yalnızca Chrome'da olanlar istendiyse hata verilir). Chrome yolunda size uygulamanın boyudur (kısa kenarın payı), bold yoktur; kalınlık için weight, eğiklik için italic, harf aralığı için tracking kullanılır.",
+      "Altyazıyı videoya yazar; cut_words/jump_cut kesimleri tek geçişte uygulanır. import_project'ten gelen transkriptte projenin stili ve kadrajı varsayılandır (verilenler üstüne yazar; use_project=false yok sayar). " +
+      "Stiller: klasik kutu, sade gölge, karaoke dolan kelime, akis beliren, odak/netles bulanıktan netleşen, vurgu işaretleyici, pop 3 iri kelime, tek-kelime. " +
+      "Varsayılan çizim kurulu Chrome'da uygulamanın kendi kodudur; Chrome yoksa ffmpeg. Yalnız Chrome'da: preset, glass, kinetic*, picture aura/blur, aura*, photo*, cover*, logo*, weight, censor blur/bar. " +
+      "Önce preview_at ile tek kare bakmak ucuzdur.",
     inputSchema: {
       id: z.string(),
-      output: z.string().describe("Yazılacak .mp4 dosyasının yolu"),
-      use_project: z.boolean().default(true).describe("Transkript bir Harfiyen projesinden geldiyse onun stilini ve kadrajını kullan"),
+      output: z.string().describe(".mp4 yolu"),
+      use_project: z.boolean().default(true),
       style: z.enum(["klasik", "sade", "karaoke", "akis", "odak", "vurgu", "pop", "netles", "tek-kelime"]).optional(),
-      engine: z.enum(["auto", "ffmpeg", "chrome"]).default("auto").describe("auto: Chrome kuruluysa uygulamanın kendi çizimiyle (Chrome), değilse ffmpeg; chrome: Chrome şart (yoksa hata); ffmpeg: Chrome'a hiç gitme"),
-      preset: z.enum(["klasik", "karaoke", "dolgu", "akis", "odak", "vurgu", "pop", "tek", "netles", "sade", "cam"]).optional().describe("Uygulamanın altyazı stili (Chrome ile yazılır); cam yalnızca burada var"),
-      hidden: z.boolean().optional().describe("true: ekrana altyazı ya da kinetik yazı çizmez (yalnızca seslendirme, aura, fotoğraf, logo ya da boşluk kesme için)"),
-      kinetic: z.enum(["dugum", "pano", "fizik", "kamera", "poster", "darbe", "maske", "tunel"]).optional().describe("Altyazı yerine tam ekran kinetik tipografi (Chrome ile yazılır)"),
+      engine: z.enum(["auto", "ffmpeg", "chrome"]).default("auto"),
+      preset: z.enum(["klasik", "karaoke", "dolgu", "akis", "odak", "vurgu", "pop", "tek", "netles", "sade", "cam"]).optional().describe("Uygulamanın stili; cam yalnız burada"),
+      hidden: z.boolean().optional().describe("Yazı çizme (yalnız ses/aura/logo/kesim için)"),
+      kinetic: z.enum(["dugum", "pano", "fizik", "kamera", "poster", "darbe", "maske", "tunel"]).optional().describe("Altyazı yerine tam ekran kinetik tipografi"),
       kinetic_palette: z.enum(["gece", "neon", "krem", "mercan", "firuze"]).optional(),
-      kinetic_backdrop: z.enum(["stage", "aura"]).optional().describe("Kinetik sahnenin zemini (görüntü yokken): stage paletin kendi düz zemini, aura sesle hareket eden aura"),
-      picture: z.enum(["video", "blur", "aura"]).optional().describe("video: görüntüyü olduğu gibi koru; blur: görüntüyü bulanık ve koyu çiz (yazı her görüntüde okunur); aura: videonun görüntüsü yerine sesle hareket eden aura (Chrome ile yazılır; çıkış 1080p ya da kadrajın şekli)"),
+      kinetic_backdrop: z.enum(["stage", "aura"]).optional().describe("Görüntü yokken kinetik zemin"),
+      picture: z.enum(["video", "blur", "aura"]).optional().describe("blur: bulanık koyu görüntü; aura: görüntü yerine sesle hareket eden aura"),
       aura: z.enum(["cini", "gunbatimi", "orman", "lavanta", "gece"]).optional().describe("Aura paleti"),
-      aura_style: z.enum(["aura", "halo", "spektrum", "kure", "akis"]).optional().describe("Aura görünümü: spektrum Ufuk, akis Sırtlar"),
-      photo_file: z.string().optional().describe("Ses dosyasında ya da görüntüsü gizlenen videoda aura yerine kullanılacak arka plan fotoğrafı ya da sessiz döngüsel videosu (JPEG, PNG, WebP, SVG, MP4, WebM, MOV; Chrome ile yazılır)"),
-      photo_blur: z.boolean().optional().describe("Arka plan fotoğrafını ya da videosunu bulanık ve koyu çiz; yazı her görüntüde okunur"),
-      logo_file: z.string().optional().describe("Bir köşede gösterilecek logo resmi (PNG, SVG, WebP ya da JPEG; Chrome ile yazılır)"),
-      logo_corner: z.enum(["tl", "tr", "bl", "br"]).optional().describe("Logonun köşesi: tl sol üst, tr sağ üst (varsayılan), bl sol alt, br sağ alt"),
-      logo_size: z.number().min(0.05).max(0.35).optional().describe("Logonun uzun kenarı, karenin kısa kenarının payı (varsayılan 0,14)"),
-      logo_opacity: z.number().min(0.1).max(1).optional().describe("Logonun görünürlüğü, 0,1–1 (1: tam, varsayılan)"),
-      emphasis: z.boolean().optional().describe("Sesle vurgula: çevresinden yüksek sesle söylenen kelimeler büyük (ve çoğu stilde vurgu renginde) yazılır"),
-      language: Language,
-      dub: z.boolean().optional().describe("Seslendirmeyi (dub aracı) karıştır; verilmezse varsa karıştırılır, false ile hiç karıştırılmaz"),
-      original_volume: z.number().min(0).max(0.5).default(0).describe("Seslendirmenin altında dosyanın kendi sesi, 0–0,5 (0: hiç duyulmaz, uygulamadaki gibi)"),
-      follow_dub: z.boolean().optional().describe("Seslendirmeyle aynı dildeki altyazı sesin zamanını izler (varsayılan açık)"),
-      font: z
-        .string()
-        .optional()
-        .describe(`Paketli yazı tiplerinden biri (${BUNDLED.map((f) => f.family).join(", ")}) ya da sistemde kurulu bir yazı tipi adı`),
-      font_file: z.string().optional().describe("Kendi yazı tipin (TTF ya da OTF; Chrome yolunda WOFF ve WOFF2 de olur); verilirse font yerine bu kullanılır"),
-      bold: z.boolean().optional().describe("Kalın; verilmezse yazı tipine göre (Anton, Bangers gibi tek kalınlıklılarda kapalı)"),
-      weight: z.number().int().min(100).max(900).optional().describe("Yazı kalınlığı, 100–900 (Chrome yolunda; yalnızca değişken yazı tipleri: Inter, Montserrat, Schibsted Grotesk, Literata, Google Sans Flex; tek kalınlıklı yazı tipleri kendi kalınlığında kalır)"),
-      italic: z.boolean().optional().describe("İtalik: yazı tipinin italik kesimi varsa o, yoksa yazı eğilir (Chrome yolunda; ffmpeg yolunda eğik yazı)"),
-      tracking: z.number().min(-0.1).max(0.5).optional().describe("Harf aralığı, em cinsinden (eksi: daha sık; 0,05 hafif açık). Hem Chrome hem ffmpeg yolunda"),
-      uppercase: z.boolean().optional().describe("Türkçe kurala uygun büyük harf (i → İ); verilmezse yazı tipine göre (Luckiest Guy, Bangers, Bebas Neue yalnızca büyük harf bildiği için açık)"),
-      size: z.number().min(0.02).max(0.15).optional().describe("Yazı boyu, kare yüksekliğinin payı; büyük stiller (pop, tek-kelime, netles) bunu ayrıca büyütür. Chrome yolunda uygulamanın boyudur: kısa kenarın payı, stilin kendi boyu hazır"),
-      position: z.enum(["alt", "orta", "ust"]).optional().describe("Verilmezse stile göre: tek kelimelik stiller ortada, diğerleri altta"),
-      text_background: z.enum(["box", "outline", "shadow", "glass"]).optional().describe("Yazının zemini: koyu kutu, kontur, gölge ya da buzlu cam (glass yalnızca Chrome ile çizilir)"),
+      aura_style: z.enum(["aura", "halo", "spektrum", "kure", "akis"]).optional(),
+      photo_file: z.string().optional().describe("Aura yerine arka plan resmi ya da döngüsel sessiz video"),
+      photo_blur: z.boolean().optional(),
+      cover_file: z.string().optional().describe("Ortada albüm kapağı görseli"),
+      cover_size: z.number().min(0.15).max(0.75).optional().describe("Kısa kenarın payı (0,44)"),
+      logo_file: z.string().optional(),
+      logo_corner: z.enum(["tl", "tr", "bl", "br"]).optional().describe("Varsayılan tr"),
+      logo_size: z.number().min(0.05).max(0.35).optional().describe("Kısa kenarın payı (0,14)"),
+      logo_opacity: z.number().min(0.1).max(1).optional(),
+      emphasis: z.boolean().optional().describe("Yüksek sesle söylenen kelimeyi büyüt"),
+      language: z.enum(["transcript", "translation", "both"]).default("transcript").describe("both: çift dilli"),
+      dub: z.boolean().optional().describe("Seslendirmeyi karıştır (varsayılan: varsa)"),
+      original_volume: z.number().min(0).max(0.5).default(0).describe("Seslendirme altında orijinal ses"),
+      follow_dub: z.boolean().optional().describe("Altyazı seslendirmenin zamanını izlesin (varsayılan açık)"),
+      font: z.string().optional().describe(`Paketli (${BUNDLED.map((f) => f.family).join(", ")}) ya da sistem yazı tipi`),
+      font_file: z.string().optional().describe("TTF/OTF (Chrome'da WOFF/WOFF2 de)"),
+      bold: z.boolean().optional().describe("Yalnız ffmpeg; Chrome'da weight"),
+      weight: z.number().int().min(100).max(900).optional().describe("Yalnız değişken yazı tiplerinde"),
+      italic: z.boolean().optional(),
+      tracking: z.number().min(-0.1).max(0.5).optional().describe("Harf aralığı, em"),
+      uppercase: z.boolean().optional().describe("Türkçe kurala göre (i → İ)"),
+      size: z.number().min(0.02).max(0.15).optional().describe("Yazı boyu, kare payı (Chrome'da kısa kenarın)"),
+      position: z.enum(["alt", "orta", "ust"]).optional(),
+      text_background: z.enum(["box", "outline", "shadow", "glass"]).optional(),
       color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
-      accent: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional().describe("Vurgu rengi (karaoke dolgusu, vurgu kutusu)"),
-      speaker_names: z.boolean().optional().describe("Konuşan değişince adı yazılsın (varsayılan: proje ne diyorsa, yoksa açık)"),
-      censor: z.enum(["stars", "blur", "bar", "hide", "off"]).optional().describe("bleep_words ile bip'lenen kelime altyazıda nasıl görünsün: stars yıldız (s****), blur pikselleştirme (kelimenin yeri yazıyla aynı boyda, aynı renk ve konturla pikselleşir, okunmaz), bar bant, hide hiç yazma, off olduğu gibi yaz (yalnızca ses bip'lenir). blur ve bar yalnızca Chrome yolunda çizilir (ffmpeg'de ve kinetik tipografide yıldız olur). Varsayılan: proje ne diyorsa, yoksa stars"),
-      aspect: z.enum(["9:16", "4:5", "1:1", "16:9"]).optional().describe("Kadraj; verilirse projenin kırpma kutusu yok sayılır ve crop_position konumundan kırpılır"),
-      crop_position: z.enum(["orta", "sol", "sag", "ust", "alt"]).optional().describe("fill modunda kırpma kutusunun konumu: orta (varsayılan), sol, sag, ust, alt"),
-      fit: z.enum(["fill", "fit"]).optional().describe("fill: kareyi kapla, taşanı kes; fit: tamamı görünsün, boşluk siyah ya da bulanık"),
-      backdrop: z.enum(["black", "blur"]).optional().describe("fit'te görüntünün çevresi: siyah ya da görüntünün kendisi bulanık"),
-      jump_cut: z.boolean().optional().describe("Sessizlikleri ve dolgu seslerini videodan çıkar; verilmezse projenin ayarı"),
+      accent: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional().describe("Vurgu rengi"),
+      speaker_names: z.boolean().optional().describe("Konuşan değişince adını yaz"),
+      censor: z.enum(["stars", "blur", "bar", "hide", "off"]).optional().describe("bleep_words kelimeleri altyazıda (varsayılan stars)"),
+      aspect: z.enum(["9:16", "4:5", "1:1", "16:9"]).optional().describe("Verilirse projenin kırpma kutusu yok sayılır"),
+      auto_crop: z.boolean().default(false).describe("Siyah kenarları otomatik kırp"),
+      crop_position: z.enum(["orta", "sol", "sag", "ust", "alt"]).optional(),
+      fit: z.enum(["fill", "fit"]).optional().describe("fill: kapla ve kes; fit: tamamı görünsün"),
+      backdrop: z.enum(["black", "blur"]).optional().describe("fit'te boşluğun zemini"),
+      preview_at: z.number().min(0).optional().describe("Video yerine bu saniyedeki tek kareyi yaz (hızlı ön izleme)"),
+      jump_cut: z.boolean().optional().describe("Sessizlik ve dolgu seslerini kes (varsayılan: projenin)"),
       ...JumpCutOptional,
-      save_to_project: z.boolean().default(true).describe("Seçilen stil, kadraj ve boşluk kesme ayarlarını transkripte kaydet (export_project ile .harfiyen dosyasına da geçer)"),
+      save_to_project: z.boolean().default(true).describe("Ayarları transkripte kaydet"),
       codec: z.enum(["h264", "hevc"]).default("h264"),
       crf: z.number().int().min(10).max(35).default(20).describe("Kalite; düşük daha iyi"),
       width: z.number().int().min(240).max(3840).optional().describe("Çıkış genişliği, piksel"),
@@ -1055,6 +1170,8 @@ server.registerTool(
         cropBox: ownCrop && fit === "fill" ? look.cropBox : undefined,
         jumpCut,
         language: a.language,
+        lang: a.language === "translation" || a.language === "both" ? t.translation?.lang : effectiveLang(t),
+        previewAt: a.preview_at,
         dub: a.dub,
         original: a.original_volume,
         followDub: a.follow_dub,
@@ -1062,6 +1179,21 @@ server.registerTool(
         crf: a.crf,
         width: a.width,
       };
+
+      const early: string[] = [];
+      if (a.auto_crop && t.source && a.picture !== "aura" && !a.photo_file && !a.cover_file) {
+        const info = await probe(t.source).catch(() => null);
+        if (info?.hasVideo) {
+          const detected = await detectCrop(t.source, info.duration, info.width, info.height);
+          if (detected) {
+            opts.cropBox = detected;
+            opts.fit = "fill";
+            early.push(`Siyah kenarlar otomatik kırpıldı (${Math.round(detected.w * info.width)}x${Math.round(detected.h * info.height)}).`);
+          } else {
+            early.push("Otomatik kırpma: belirgin siyah kenar bulunamadı.");
+          }
+        }
+      }
 
       // The app's own renderer (Chrome) draws every look as the app does; ffmpeg is the stand-in when there is no Chrome.
       const asked = [
@@ -1075,6 +1207,8 @@ server.registerTool(
         a.aura_style,
         a.photo_file,
         a.photo_blur,
+        a.cover_file,
+        a.cover_size,
         a.logo_file,
         a.logo_corner,
         a.logo_size,
@@ -1084,7 +1218,10 @@ server.registerTool(
       if (!chrome && (a.engine === "chrome" || asked)) throw new Error(missingChrome());
       const standIn = !chrome && a.engine === "auto" ? "Chrome bulunamadı; altyazı ffmpeg ile yazıldı, uygulamadakinden farklı çizilebilir (konuşmacı adı gibi). Chrome kurulursa uygulamanın kendi çizimi kullanılır." : "";
 
-      const early: string[] = standIn ? [standIn] : [];
+      if (standIn) early.unshift(standIn);
+      if (!a.cover_file && a.cover_size !== undefined) {
+        early.push("cover_size için cover_file da verilmeli.");
+      }
       if (look.missingFont && !a.font_file && !a.font && !hidden) {
         early.push("Projede kendi yüklediğin bir yazı tipi var; dosyası projede olmadığı için varsayılan yazı tipi kullanıldı (font_file ile verilebilir).");
       }
@@ -1125,7 +1262,7 @@ server.registerTool(
         ...(a.aura_style && { auraStyle: a.aura_style }),
       };
 
-      if (a.save_to_project) {
+      if (a.save_to_project && a.preview_at === undefined) {
         const mediaInfo = t.source ? await probe(t.source).catch(() => null) : null;
         t.app = saveLookToApp(a.use_project ? t.app : undefined, {
           preset,
@@ -1177,6 +1314,7 @@ server.registerTool(
               }
             : undefined,
           photo: a.photo_file ? { file: abs(a.photo_file), blur: a.photo_blur ?? look.photoBlur } : undefined,
+          cover: a.cover_file ? { file: abs(a.cover_file), size: a.cover_size ?? 0.44 } : undefined,
         };
         if (a.bold !== undefined) early.push("bold Chrome yolunda yok; kalınlık için weight (100–900) kullanılır.");
         const done = await renderChrome(t, opts, c, report);
@@ -1194,9 +1332,13 @@ server.registerTool(
       const used = given.length ? `\nProjeden: ${given.join(", ")}` : "";
       // What only the app's renderer draws is told about only when ffmpeg stood in for it.
       const notes = [...early, ...(chrome ? [] : look.chromeOnly.map((x) => x.note)), ...look.notes].map((n) => `\nNot: ${n}`).join("");
-      const dubbed = r.dubbed ? `\nSeslendirme karıştırıldı (orijinal ses %${Math.round(a.original_volume * 100)}).` : "";
+      const dubbed = a.preview_at === undefined && r.dubbed ? `\nSeslendirme karıştırıldı (orijinal ses %${Math.round(a.original_volume * 100)}).` : "";
       const more = r.notes.map((n) => `\nNot: ${n}`).join("");
-      return `Yazıldı: ${r.output}\n${r.size}, ${r.seconds.toFixed(1)} sn${r.cuts ? `, ${r.cuts} kesim` : ""}${drawnBy}${used}${dubbed}${notes}${more}`;
+      const head =
+        a.preview_at !== undefined
+          ? `Ön izleme karesi yazıldı: ${r.output}\n${r.size}, t=${a.preview_at} sn`
+          : `Yazıldı: ${r.output}\n${r.size}, ${r.seconds.toFixed(1)} sn${r.cuts ? `, ${r.cuts} kesim` : ""}`;
+      return `${head}${drawnBy}${used}${dubbed}${notes}${more}`;
     }),
 );
 
@@ -1332,7 +1474,7 @@ server.registerTool(
   async (a) => {
     try {
       const t = store.load(a.id);
-      if (t.lang !== "tr") throw new Error("Sayı kuralları Türkçe transkript içindir.");
+      if (effectiveLang(t) !== "tr") throw new Error("Sayı kuralları Türkçe transkript içindir.");
       store.checkpoint(t, `apply_numbers ${a.mode}`);
       const next = writeNumbers(t.words, a.mode);
       t.words = next;
@@ -1354,13 +1496,13 @@ server.registerTool(
   (a, extra) =>
     heavy("punctuate", extra as unknown as Extra, a.background, async (report) => {
       const t = store.load(a.id);
-      if (t.lang !== "tr") throw new Error("Noktalama modeli Türkçe içindir.");
+      if (effectiveLang(t) !== "tr") throw new Error("Noktalama modeli Türkçe içindir.");
       report(0, "noktalama modeli yükleniyor");
       const written = await punctuate(t.words, report);
       store.checkpoint(t, "punctuate");
       t.words = writeNumbers(written, a.numbers);
       store.save(t);
-      return `Noktalandı. ${summary(t)}\n${render(t, "lines", "transcript").slice(0, 3000)}`;
+      return `Noktalandı. ${summary(t)}\n${preview(render(t, "lines", "transcript"))}`;
     }),
 );
 
@@ -1395,24 +1537,24 @@ server.registerTool(
 );
 
 const VoiceShape = {
-  voice: z.enum(["ema", "mini", "ahenk", "supertonic"]).default("ema").describe("Ses modeli: ema (EMA Lightning, varsayılan), mini (Antalia Mini), ahenk (Ahenk Cep: rakamları en iyi okuyan, biraz yavaş), supertonic (tr, en, de, fr, es, ru; 10 ses). Türkçe dışındaki diller her zaman Supertonic'tir."),
-  style: z.enum(["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]).default("M3").describe("Yalnızca Supertonic'in sesi: M erkek, F kadın"),
-  pitch: z.number().min(-4).max(4).default(0).describe("Ses tonu, yarım ton adımlarla; negatif daha kalın. Supertonic'te yok"),
-  seed: z.number().int().min(0).default(0).describe("Aynı sesi farklı bir vurguyla okutur"),
+  voice: z.enum(["ema", "mini", "ahenk", "supertonic"]).default("ema").describe("ahenk rakamları en iyi okur; supertonic çok dilli"),
+  style: z.enum(["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]).default("M3").describe("Yalnız Supertonic: M erkek, F kadın"),
+  pitch: z.number().min(-4).max(4).default(0).describe("Yarım ton; Supertonic'te yok"),
+  seed: z.number().int().min(0).default(0).describe("Farklı vurgu"),
 };
 
 const SpeakerVoices = z
   .array(
     z.object({
-      speaker: z.string().describe("Konuşmacının adı (tell_speakers, rename_speaker) ya da numarası (1'den)"),
-      voice: VoiceShape.voice.removeDefault().optional(),
-      style: VoiceShape.style.removeDefault().optional(),
-      pitch: VoiceShape.pitch.removeDefault().optional(),
-      seed: VoiceShape.seed.removeDefault().optional(),
+      speaker: z.string().describe("Ad ya da numara (1'den)"),
+      voice: z.enum(["ema", "mini", "ahenk", "supertonic"]).optional(),
+      style: z.enum(["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"]).optional(),
+      pitch: z.number().min(-4).max(4).optional(),
+      seed: z.number().int().min(0).optional(),
     }),
   )
   .optional()
-  .describe("Konuşmacı başına ses (önce tell_speakers çalışmış olmalı). Verilmeyen alan yukarıdaki ses ayarından gelir; listede olmayan konuşmacı o sesle okunur.");
+  .describe("Konuşmacı başına ses (tell_speakers'tan sonra); eksik alanlar genel ses ayarından");
 
 const voiceLabel = (v: Voice) => `${VOICE_INFO[v.model].name}${v.model === "supertonic" ? ` ${v.style}` : ""}`;
 
@@ -1449,10 +1591,10 @@ const SAMPLE: Record<VoiceLang, string> = {
 };
 
 function voiceOf(a: { voice: VoiceModel; style: string; pitch: number; seed: number }, lang: string) {
-  if (!isMtLang(lang)) throw new Error(`Seslendirme ${LANG_NAMES[lang] ?? lang} için yok; okunabilen diller: tr, en, de, fr, es, ru.`);
+  if (!isMtLang(lang)) throw new Error(`Seslendirme ${langName(lang)} için yok; okunabilen diller: tr, en, de, fr, es, ru.`);
   const asked: Voice = { lang, model: a.voice, style: a.style, pitch: a.pitch, seed: a.seed };
   const voice = fitVoice(asked);
-  const note = voice.model !== asked.model ? `\nNot: ${lang === "tr" ? "Bu sesi" : `${LANG_NAMES[lang]} dilini`} yalnızca Supertonic okur; ses Supertonic'e çevrildi.` : "";
+  const note = voice.model !== asked.model ? `\nNot: ${lang === "tr" ? "Bu sesi" : `${langName(lang)} dilini`} yalnızca Supertonic okur; ses Supertonic'e çevrildi.` : "";
   return { voice, note };
 }
 
@@ -1461,7 +1603,7 @@ server.registerTool(
   {
     title: "Seslendir",
     description:
-      "Transkripti (ya da çevirisini) yapay bir sesle okuyup her satırı kendi zamanında yerleştirir. Yerine sığmayan satır 1,35 kata kadar hızlı okunur, taşan son satırlar öncekilerin sessizliğine kayar. Sonuç kaydedilir: render_captions seslendirmeyi videoya karıştırır, altyazıyı sesin zamanına uydurur; export_dub WAV olarak verir. Videoya başka dilde voice-over için (tr, en, de, fr, es, ru) önce translate, sonra language=translation; Türkçe dışındaki diller Supertonic ile okunur. Supertonic dışındaki sesler hızlıdır; Supertonic gerçek zamanın birkaç katı hızında çalışır.",
+      "Transkripti ya da çevirisini yapay sesle okur, her satırı kendi zamanına koyar (sığmayan 1,35 kata kadar hızlanır). Kaydedilir: render_captions videoya karıştırır, export_dub WAV verir. Başka dilde voice-over için önce translate, sonra language=translation (Türkçe dışı her zaman Supertonic).",
     inputSchema: { id: z.string(), language: Language, ...VoiceShape, speaker_voices: SpeakerVoices, background: Background },
   },
   (a, extra) =>
@@ -1470,10 +1612,11 @@ server.registerTool(
       const tr = a.language === "translation";
       if (tr && !t.translation) throw new Error("Bu transkriptin çevirisi yok; önce translate çalıştırılmalı.");
       const words = tr ? t.translation!.words : t.words;
-      const lang = tr ? t.translation!.lang : t.lang;
+      const baseLang = effectiveLang(t);
+      const lang = tr ? t.translation!.lang : baseLang;
       if (!words.length) throw new Error("Okunacak metin yok.");
       const { voice, note } = voiceOf(a, lang);
-      const allLines = dubLines(words, dubBySentence(lang, t.lang));
+      const allLines = dubLines(words, dubBySentence(lang, baseLang));
       const lines = t.range ? allLines.filter((l) => l.end > t.range!.start && l.start < t.range!.end) : allLines;
       if (!lines.length) throw new Error("Seçili bölümde okunacak metin yok.");
       const keyWords = t.range ? words.filter((w) => w.end > t.range!.start && w.start < t.range!.end) : words;
@@ -1534,7 +1677,7 @@ server.registerTool(
     inputSchema: {
       output: z.string().describe("Yazılacak .wav dosyasının yolu"),
       text: z.string().optional(),
-      lang: z.enum(MT_CODES).default("tr").describe("Okunacak dil: tr, en, de, fr, es, ru"),
+      lang: z.enum(MT_CODES).default("tr"),
       ...VoiceShape,
       background: Background,
     },
@@ -1556,12 +1699,12 @@ server.registerTool(
   {
     title: "Metin seslendir",
     description:
-      "Dosya olmadan, yazılan ya da yapıştırılan metni yapay sesle okur. Her cümle ya da satır ayrı okunur; kelimeler sesin zamanıyla bir transkripte yerleşir (ses WAV dosyası o transkriptin medyası olur). Çıkan transkriptle render_captions koyu zeminli, seslendirmeli altyazılı bir video yapar. output verilirse WAV ayrıca oraya yazılır.",
+      "Dosyasız, verilen metni yapay sesle okur ve zamanlı bir transkript açar (WAV onun medyası olur); render_captions ile seslendirmeli altyazılı video yapılır.",
     inputSchema: {
       text: z.string().min(1),
-      lang: z.enum(MT_CODES).default("tr").describe("Okunacak dil: tr, en, de, fr, es, ru"),
+      lang: z.enum(MT_CODES).default("tr"),
       name: z.string().optional(),
-      output: z.string().optional().describe("WAV'ın ayrıca yazılacağı yol"),
+      output: z.string().optional().describe("WAV'ı ayrıca buraya yaz"),
       ...VoiceShape,
       background: Background,
     },
@@ -1595,15 +1738,20 @@ server.registerTool(
   "job_status",
   {
     title: "İş durumu",
-    description: "Arka planda başlatılan bir işin durumunu ve bittiyse sonucunu verir. job_id verilmezse bütün işleri listeler.",
-    inputSchema: { job_id: z.string().optional() },
+    description:
+      "Arka planda başlatılan bir işin durumunu ve bittiyse sonucunu verir. job_id verilmezse bütün işleri listeler. " +
+      "wait verilirse iş bitene kadar en fazla o kadar saniye (0–60) bekleyip sonucu döner.",
+    inputSchema: {
+      job_id: z.string().optional(),
+      wait: z.number().min(0).max(60).optional().describe("İş bitene kadar en fazla bu kadar saniye bekle (0–60 sn)"),
+    },
   },
   async (a) => {
     if (!a.job_id) {
       const all = jobs.list();
       return text(all.length ? all.map(jobs.describe).join("\n") : "Kayıtlı iş yok.");
     }
-    const j = jobs.get(a.job_id);
+    const j = a.wait ? await jobs.waitFor(a.job_id, a.wait) : jobs.get(a.job_id);
     return j ? text(jobs.describe(j)) : fail(`"${a.job_id}" kimlikli iş yok (sunucu yeniden başlamış olabilir).`);
   },
 );

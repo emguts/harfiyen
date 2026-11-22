@@ -3,7 +3,7 @@
 // its manifest is whole. A file is written beside its place as `.part`, resumed after a break, and moved in place
 // only when its size is the manifest's.
 
-import { createWriteStream, existsSync, mkdirSync, renameSync, statSync, statfsSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, renameSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -11,11 +11,31 @@ import { CANCELLED, signal, throwIfCancelled } from "./jobs";
 import { downloadRoot, isReady, UNITS, type Unit } from "./models";
 import type { Progress } from "./pipeline";
 
-const DEFAULT_BASE = "https://pub-f6683caf7c8940f089ebbc5928720bc1.r2.dev/models";
+const DEFAULT_BASE = "https://cdn.harfiyen.dev/models";
 const base = () => (process.env.HARFIYEN_MODELS_URL || DEFAULT_BASE).replace(/\/+$/, "");
+
+// Models the public host does not carry (yet): pinned on Hugging Face, matching electron/models.js.
+const VOCALS_HF = "https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3";
+const FALLBACK_MANIFEST: Record<string, { files: Record<string, number>; [key: string]: unknown }> = {
+  "mel-roformer": {
+    name: "mel-roformer",
+    sampleRate: 44100,
+    nFft: 2048,
+    hop: 441,
+    segment: 352800,
+    step: 0.5,
+    fade: 0.1,
+    files: { "mel-roformer.fp16.onnx": 464050097 },
+  },
+};
+const FALLBACK_URLS: Record<string, string> = {
+  "mel-roformer/mel-roformer.fp16.onnx": `${VOCALS_HF}/mel-roformer.fp16.onnx`,
+};
 
 interface Item {
   url: string;
+  fallbackUrl?: string;
+  inline?: string;
   path: string;
   size: number;
 }
@@ -30,15 +50,19 @@ export interface Plan {
 
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-async function manifest(unit: Unit): Promise<Record<string, number>> {
+async function manifest(unit: Unit): Promise<{ files: Record<string, number>; inline?: string }> {
   const url = `${base()}/${unit.dir}/${unit.probe}`;
   const res = await fetch(url, { signal: AbortSignal.timeout(30_000) }).catch((e) => {
     throw new Error(`Model sunucusuna ulaşılamadı (${url}): ${reason(e)}. İnternet bağlantısını kontrol et.`);
   });
+  if (res.status === 404 && FALLBACK_MANIFEST[unit.dir]) {
+    const fb = FALLBACK_MANIFEST[unit.dir];
+    return { files: fb.files, inline: JSON.stringify(fb) };
+  }
   if (!res.ok) throw new Error(`${unit.name} model sunucusunda bulunamadı (${res.status}): ${url}`);
   const files = ((await res.json()) as { files?: Record<string, number> }).files;
   if (!files) throw new Error(`${unit.name} için dosya listesi okunamadı.`);
-  return files;
+  return { files };
 }
 
 const sizeOf = (path: string) => {
@@ -55,15 +79,18 @@ export async function plan(ids: string[]): Promise<Plan> {
   const units = [...new Set(ids)].map((id) => UNITS[id]).filter((u) => !isReady(u.id));
   const items: Item[] = [];
   for (const unit of units) {
-    const files = await manifest(unit);
+    const { files, inline } = await manifest(unit);
     const names = unit.files ?? Object.keys(files);
     for (const n of names) {
       if (!(n in files)) throw new Error(`${unit.name}: ${n} model sunucusundaki listede yok.`);
       const path = join(root, unit.dir, n);
-      if (sizeOf(path) !== files[n]) items.push({ url: `${base()}/${unit.dir}/${n}`, path, size: files[n] });
+      if (sizeOf(path) !== files[n]) {
+        const fallbackUrl = FALLBACK_URLS[`${unit.dir}/${n}`];
+        items.push({ url: `${base()}/${unit.dir}/${n}`, ...(fallbackUrl && { fallbackUrl }), path, size: files[n] });
+      }
     }
     const path = join(root, unit.dir, unit.probe);
-    items.push({ url: `${base()}/${unit.dir}/${unit.probe}`, path, size: -1 });
+    items.push({ url: `${base()}/${unit.dir}/${unit.probe}`, ...(inline !== undefined && { inline }), path, size: -1 });
   }
   return { units, items, bytes: items.reduce((n, i) => n + Math.max(0, i.size), 0), root };
 }
@@ -82,11 +109,22 @@ const freeBytes = (dir: string) => {
 async function fetchFile(item: Item, onBytes: (n: number) => void): Promise<void> {
   mkdirSync(dirname(item.path), { recursive: true });
   const part = `${item.path}.part`;
+  if (item.inline !== undefined) {
+    writeFileSync(part, item.inline, "utf8");
+    renameSync(part, item.path);
+    return;
+  }
   let have = sizeOf(part);
   if (item.size >= 0 && have > item.size) have = -1;
   if (item.size >= 0 && have === item.size) return void renameSync(part, item.path);
-  const res = await fetch(item.url, { headers: have > 0 ? { Range: `bytes=${have}-` } : {}, signal: signal() });
-  if (!res.ok || !res.body) throw new Error(`${item.url} indirilemedi (${res.status}).`);
+  const reqOpts: RequestInit = { headers: have > 0 ? { Range: `bytes=${have}-` } : undefined, signal: signal() };
+  let url = item.url;
+  let res = await fetch(url, reqOpts);
+  if (res.status === 404 && item.fallbackUrl) {
+    url = item.fallbackUrl;
+    res = await fetch(url, reqOpts);
+  }
+  if (!res.ok || !res.body) throw new Error(`${url} indirilemedi (${res.status}).`);
   const resumed = res.status === 206 && have > 0;
   if (resumed) onBytes(have);
   const out = createWriteStream(part, { flags: resumed ? "a" : "w" });
@@ -94,7 +132,7 @@ async function fetchFile(item: Item, onBytes: (n: number) => void): Promise<void
   body.on("data", (c: Buffer) => onBytes(c.length));
   await pipeline(body, out);
   const got = sizeOf(part);
-  if (item.size >= 0 && got !== item.size) throw new Error(`${item.url}: beklenen ${item.size} bayt, gelen ${got}.`);
+  if (item.size >= 0 && got !== item.size) throw new Error(`${url}: beklenen ${item.size} bayt, gelen ${got}.`);
   renameSync(part, item.path);
 }
 

@@ -19,10 +19,10 @@ import { CANCELLED, signal, throwIfCancelled } from "./jobs";
 import type { Progress } from "./pipeline";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const home = process.env.HARFIYEN_MCP_HOME ?? join(homedir(), ".harfiyen-mcp");
+const home = resolve(process.env.HARFIYEN_MCP_HOME ?? join(homedir(), ".harfiyen-mcp"));
 const PAGE = "mcp/render-host/index.html";
 
-/** The installed Chrome: CHROME if set, else the usual places. null when there is none. */
+/** The installed Chrome (or Edge on Windows): CHROME if set, else the usual places. null when there is none. */
 export function findChrome(): string | null {
   const env = process.env.CHROME;
   if (env) return existsSync(env) ? env : null;
@@ -30,9 +30,9 @@ export function findChrome(): string | null {
   if (process.platform === "darwin") {
     places.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium");
   } else if (process.platform === "win32") {
-    for (const base of [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA]) {
-      if (base) places.push(join(base, "Google", "Chrome", "Application", "chrome.exe"));
-    }
+    const bases = [process.env.PROGRAMFILES, process.env["PROGRAMFILES(X86)"], process.env.LOCALAPPDATA].filter(Boolean) as string[];
+    for (const base of bases) places.push(join(base, "Google", "Chrome", "Application", "chrome.exe"));
+    for (const base of bases) places.push(join(base, "Microsoft", "Edge", "Application", "msedge.exe"));
   } else {
     for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
       try {
@@ -113,6 +113,7 @@ export interface Inputs {
   font?: Buffer;
   logo?: ImageInput;
   photo?: ImageInput;
+  cover?: ImageInput;
 }
 
 const bytes = (f: Float32Array) => Buffer.from(f.buffer, f.byteOffset, f.byteLength);
@@ -125,6 +126,7 @@ const stream = (file: string, res: ServerResponse) =>
 
 /** Local server for the page and its inputs. Only this machine can reach it. */
 async function serve(dir: string, inputs: Inputs): Promise<{ server: Server; url: string }> {
+  const root = resolve(dir);
   // Read here, where a missing file fails the render; inside a request it would take the process down.
   const sourceSize = statSync(inputs.source).size;
   const server = createServer((req, res) => {
@@ -141,11 +143,12 @@ async function serve(dir: string, inputs: Inputs): Promise<{ server: Server; url
     if (path === "/__font") return send(inputs.font);
     if (path === "/__logo") return send(inputs.logo?.bytes, inputs.logo?.type);
     if (path === "/__photo") return send(inputs.photo?.bytes, inputs.photo?.type);
+    if (path === "/__cover") return send(inputs.cover?.bytes, inputs.cover?.type);
     if (path === "/__bands") return send(inputs.bands && bytes(inputs.bands));
     if (path === "/__loudness") return send(inputs.loudness && bytes(inputs.loudness));
     // The built page's files; never outside its folder.
-    const file = resolve(dir, "." + path);
-    if (!file.startsWith(dir + sep) && file !== dir) return void res.writeHead(403).end();
+    const file = resolve(root, "." + path);
+    if (!file.startsWith(root + sep) && file !== root) return void res.writeHead(403).end();
     if (!existsSync(file) || !statSync(file).isFile()) return void res.writeHead(404).end();
     res.writeHead(200, { "Content-Type": TYPES[extname(file)] ?? "application/octet-stream" });
     stream(file, res);

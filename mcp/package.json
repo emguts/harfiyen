@@ -31,5 +31,8 @@
     "onnxruntime-node": "^1.30.0",
     "puppeteer-core": "^25.16.0",
     "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.4"
   }
 }

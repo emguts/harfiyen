@@ -16,10 +16,10 @@ Depo kökünde `npm install` ve `npm run models` (modeller `public/models` altı
 cd mcp && npm install
 ```
 
-ffmpeg ve ffprobe PATH'te olmalı. Altyazılı video için Google Chrome kurulu olmalı (yolu `CHROME` ile verilebilir;
-puppeteer-core tarayıcı indirmez); Chrome yoksa video ffmpeg ile yazılır, cam, aura ve kinetik stiller çizilemez. Modeller `HARFIYEN_MODELS` ile başka bir klasörden de okunabilir.
-Modeller yoksa araçlar kullanıcıya sorulmasını söyleyen bir hata verir; kullanıcı kabul ederse `download_models` aracı modeli web uygulamasının model sunucusundan `~/.harfiyen-mcp/models` altına indirir (kabul edilmeden hiçbir şey inmez; adres `HARFIYEN_MODELS_URL` ile değişir, hedef `HARFIYEN_MODELS` ile). `status` eksik modelleri boyutlarıyla listeler.
+ffmpeg ve ffprobe PATH'te olmalı (paketle gelen kopyalar da kullanılır). Altyazılı video için Google Chrome (Windows'ta kurulu değilse Microsoft Edge) kullanılabilir (yolu `CHROME` ile verilebilir; puppeteer-core tarayıcı indirmez); Chrome/Edge yoksa video ffmpeg ile yazılır, cam, aura ve kinetik stiller çizilemez. Modeller sırasıyla `HARFIYEN_MODELS`, deponun `public/models` klasörü, `~/.harfiyen-mcp/models`, kurulu Harfiyen masaüstü uygulamasının model klasörü (Windows'ta `%APPDATA%\Harfiyen\models`, macOS'ta `~/Library/Application Support/Harfiyen/models`, Linux'ta `~/.config/Harfiyen/models`) ve `~/.cache/harfiyen/models` altından okunur.
+Modeller yoksa araçlar kullanıcıya sorulmasını söyleyen bir hata verir; kullanıcı kabul ederse `download_models` aracı modeli Harfiyen'in model sunucusundan (`cdn.harfiyen.dev/models`, vokal ayırma için Hugging Face yedeğiyle) `~/.harfiyen-mcp/models` altına indirir (kabul edilmeden hiçbir şey inmez; adres `HARFIYEN_MODELS_URL` ile değişir, hedef `HARFIYEN_MODELS` ile). `status` eksik modelleri boyutlarıyla listeler.
 Transkriptler `~/.harfiyen-mcp/transcripts` altında saklanır (`HARFIYEN_MCP_HOME` ile değişir).
+Windows'ta Whisper (`whisper-turbo`, `whisper-turbo-q4`) ve vokal ayırma (`mel-roformer`) modelleri varsayılan olarak DirectML GPU (`dml`) ile çalışır; başlatılamazsa otomatik CPU'ya düşer (`HARFIYEN_EP=cpu|dml|auto` ile değiştirilebilir).
 
 Claude Code'a eklemek için:
 
@@ -54,7 +54,7 @@ claude mcp add harfiyen -- node --import tsx /yol/harfiyen/mcp/src/server.ts
 | Araç | Ne yapar |
 | --- | --- |
 | `status` | Diskteki modeller, ffmpeg, kayıtlı transkript sayısı |
-| `transcribe` | Ses ya da videoyu kelime zamanlı yazıya döker (Seda, Mihu, Duyu, Whisper), noktalama ve sayı yazımıyla; Whisper 31 dilde (`lang`), Seda, Mihu ve Duyu yalnızca Türkçe |
+| `transcribe` | Ses ya da videoyu kelime zamanlı yazıya döker (Seda, Mihu, Duyu, Whisper), noktalama ve sayı yazımıyla; Whisper 31+ dilde ve otomatik dil algılamayla (`lang: "auto"`), ayrıca şarkılar için müzik modu (`music: true`) ve Mel-Band RoFormer vokal ayırma (`vocals: true`) ile çalışır; Seda, Mihu ve Duyu yalnızca Türkçe |
 | `import_subtitles` | SRT / VTT'yi transkript olarak açar |
 | `import_project`, `export_project`, `set_source` | Web uygulamasının `.harfiyen` projesini açar ve yazar; medya dosyası yeniden bağlanır |
 | `set_range` | Transkriptte kesit (bölüm) seçer ya da kaldırır (saniye ya da kelime sırasıyla); yeniden yazıya döküm yapmadan yalnızca o kesiti dışa aktarır, seslendirir ve videoya yazar |
@@ -69,7 +69,7 @@ claude mcp add harfiyen -- node --import tsx /yol/harfiyen/mcp/src/server.ts
 | `punctuate`, `apply_numbers` | Metni düzelttikten sonra noktalamayı ve sayı yazımını yeniden uygulama |
 | `dub`, `export_dub`, `speak_text`, `preview_voice` | Seslendirme: transkripti yapay sesle okuyup satırları kendi zamanına yerleştirme, WAV'a yazma, dosyasız metin seslendirme, ses önizleme |
 | `undo`, `history` | Son 20 düzenlemeyi geri alma; kelimeler, zamanlar, çeviri ve konuşmacılar birlikte döner |
-| `align_text` | Doğru metni (şarkı sözü, konuşma metni) dökümün zamanlarına hizalar |
+| `align_text` | Doğru metni (şarkı sözü, konuşma metni, satır satır çeviri) transkriptin zamanlarına yerleştirir: `mode: "align"` kelimeleri dökümle hizalar (`refine: true` ile Whisper ses hizalaması ve isteğe bağlı `vocals` vokal ayırma); `mode: "lines"` her satırı mevcut altyazı satırlarına bire bir yerleştirir (`as_translation` ile o dilde çeviri olarak kaydedilebilir) |
 | `translate` | tr, en, de, fr, es, ru arasında cümle cümle (`target`); İngilizce olmayan çiftler İngilizce üzerinden iki adımda |
 | `tell_speakers`, `rename_speaker` | Kim ne zaman konuşuyor; adlar SRT, VTT ve videoda görünür |
 | `plan_jump_cut` | Kesilecek sessizlikleri ve dolgu seslerini listeler |
@@ -80,7 +80,7 @@ Uzun işler tek tek, sırayla çalışır (modeller belleği paylaşır) ve iler
 
 ## Sınırlar
 
-- Her şey işlemcide çalışır. Seda, Mihu ve Duyu hızlıdır; Whisper Turbo gerçek zamandan uzun sürebilir.
+- Windows'ta modeller DirectML ile ekran kartında çalışır, başlatılamazsa kendiliğinden işlemciye düşer (`HARFIYEN_EP=dml|cpu|auto`); macOS ve Linux'ta işlemcide çalışır. Seda, Mihu ve Duyu hızlıdır; Whisper Turbo işlemcide gerçek zamandan uzun sürebilir.
 - Altyazı stilleri web uygulamasındakinin yakın bir taklididir, birebir aynı görünmez.
 - Canlı mikrofon yok.
 

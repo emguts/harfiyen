@@ -3,11 +3,12 @@
 
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import type { Word } from "../../src/engine";
 import { buildCues, SUBTITLE_RULES } from "../../src/lib/cues";
 import { BLEEP_HZ, BLEEP_LEVEL, bleepRanges, censorWords, type Censor } from "../../src/lib/bleep";
 import { keptLength, keptParts, wordsThrough, type Kept } from "../../src/lib/cuts";
+import { hasDottedI, transcriptLang } from "../../src/lib/lang";
 import { loudWords } from "../../src/captions/emphasis";
 import { labelWords } from "../../src/lib/speakers";
 import { ffmpeg, probe } from "./audio";
@@ -39,8 +40,10 @@ export interface CaptionOptions {
   italic?: boolean;
   /** Space between letters in em (negative: tighter). */
   tracking?: number;
-  /** Turkish capitals (i → İ); missing: on for fonts that only have capitals. */
+  /** Uppercase captions (locale-aware: dotted İ for Turkish/Azerbaijani); missing: on for all-caps fonts in dotted-i languages. */
   uppercase?: boolean;
+  /** Language code for casing rules (e.g. "tr", "en"); defaults to "tr". */
+  lang?: string;
   /**
    * Text size as a share of the frame height, times the style's own scale (the big styles are bigger). With
    * `sizeBasis: "short"` it is the web app's size: a share of the shorter side, final as it is.
@@ -79,9 +82,9 @@ const clock = (t: number) => {
   return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(cs % 100).padStart(2, "0")}`;
 };
 
-const escape = (s: string, upper = false) => {
+const escape = (s: string, upper = false, lang = "tr") => {
   const t = s.replace(/[{}\\]/g, "").replace(/\n/g, " ");
-  return upper ? t.toLocaleUpperCase("tr-TR") : t;
+  return upper ? (hasDottedI(lang) ? t.toLocaleUpperCase("tr-TR") : t.toLocaleUpperCase("en-US")) : t;
 };
 
 /** Where a long line breaks into two balanced ones: the index of the first word of the second line, or -1. */
@@ -110,8 +113,15 @@ const CENTERED = new Set<CaptionStyle>(["tek-kelime", "netles", "pop"]);
 /** Styles drawn as one event per word, each showing the line so far. */
 const PER_WORD = new Set<CaptionStyle>(["akis", "odak", "vurgu", "pop", "netles", "tek-kelime"]);
 
-/** The ASS file for words at output time on a w x h frame. */
-export function toAss(words: CaptionWord[], speakers: string[] | undefined, w: number, h: number, o: CaptionOptions): string {
+/** The ASS file for words at output time on a w x h frame. Optional `secondary` draws a second language line stacked above (or below when top-aligned). */
+export function toAss(
+  words: CaptionWord[],
+  speakers: string[] | undefined,
+  w: number,
+  h: number,
+  o: CaptionOptions,
+  secondaryTrack?: { words: CaptionWord[]; lang?: string },
+): string {
   const px = o.sizeBasis === "short" ? Math.round(Math.min(w, h) * o.size) : Math.round(h * o.size * (SCALE[o.style] ?? 1));
   const align = { alt: 2, orta: 5, ust: 8 }[o.position ?? (CENTERED.has(o.style) ? "orta" : "alt")];
   const margin = Math.round(h * 0.07);
@@ -159,8 +169,9 @@ export function toAss(words: CaptionWord[], speakers: string[] | undefined, w: n
   };
 
   /** The caption `c` as it looks while word `k` is being said (styles with one event per word). */
+  const lang = o.lang ?? "tr";
   const frame = (c: { words: CaptionWord[] }, k: number, lines: boolean): string => {
-    const texts = c.words.map((x) => escape(x.text, o.uppercase));
+    const texts = c.words.map((x) => escape(x.text, o.uppercase, lang));
     const brk = lines ? breakAt(texts, perLine) : -1;
     return c.words
       .map((x, j) => {
@@ -193,13 +204,13 @@ export function toAss(words: CaptionWord[], speakers: string[] | undefined, w: n
         g.forEach((x, k) => {
           const end = g[k + 1]?.start ?? groupEnd;
           // tek-kelime has no entrance: it only shows the word.
-          event(x.start, end, name + (o.style === "tek-kelime" ? `${loudOn(x)}${escape(x.text, o.uppercase)}` : frame({ words: g }, k, !size)));
+          event(x.start, end, name + (o.style === "tek-kelime" ? `${loudOn(x)}${escape(x.text, o.uppercase, lang)}` : frame({ words: g }, k, !size)));
         });
       });
     });
   } else {
     cues.forEach((c, i) => {
-      const texts = c.words.map((x) => escape(x.text, o.uppercase));
+      const texts = c.words.map((x) => escape(x.text, o.uppercase, lang));
       let text: string;
       if (o.style === "karaoke") {
         // \kf in centiseconds per word; the gap before a word belongs to the word before it.
@@ -216,6 +227,23 @@ export function toAss(words: CaptionWord[], speakers: string[] | undefined, w: n
       event(c.start, c.end, lead(i, cues) + text);
     });
   }
+  const secPx = Math.max(16, Math.round(px * 0.78));
+  const secMargin = margin + Math.round(px * 2.4);
+  const secAlign = align === 5 ? 8 : align;
+  const secStyleLine = secondaryTrack?.words.length
+    ? `\nStyle: Secondary,${o.font},${secPx},${assColor("#E5E7EB")},${assColor("#E5E7EB")},${outline},${assColor("#000000", 0x80)},0,${o.italic ? -1 : 0},0,0,100,100,${((o.tracking ?? 0) * secPx).toFixed(2)},0,${box ? 3 : 1},${Math.max(1, Math.round(border * 0.85))},${shadow},${secAlign},${Math.round(w * 0.06)},${Math.round(w * 0.06)},${secAlign === 8 && align === 5 ? Math.round(h * 0.34) : secMargin},1`
+    : "";
+  if (secondaryTrack?.words.length) {
+    const secLang = secondaryTrack.lang ?? "en";
+    const secPerLine = Math.max(14, Math.floor((w * 0.88) / (secPx * 0.56)));
+    const secCues = buildCues(secondaryTrack.words, { ...SUBTITLE_RULES, maxChars: secPerLine * 2 }) as { start: number; end: number; words: CaptionWord[] }[];
+    for (const c of secCues) {
+      const texts = c.words.map((x) => escape(x.text, o.uppercase, secLang));
+      const brk = breakAt(texts, secPerLine);
+      const line = texts.map((t, j) => `${j === 0 ? "" : j === brk ? "\\N" : " "}${t}`).join("");
+      events.push(`Dialogue: 0,${clock(c.start)},${clock(c.end)},Secondary,,0,0,0,,${line}`);
+    }
+  }
   return `[Script Info]
 ScriptType: v4.00+
 PlayResX: ${w}
@@ -225,7 +253,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,${o.font},${px},${primary},${secondary},${outline},${assColor("#000000", 0x80)},${o.bold ? -1 : 0},${o.italic ? -1 : 0},0,0,100,100,${((o.tracking ?? 0) * px).toFixed(2)},0,${box ? 3 : 1},${border},${shadow},${align},${Math.round(w * 0.06)},${Math.round(w * 0.06)},${margin},1
+Style: Default,${o.font},${px},${primary},${secondary},${outline},${assColor("#000000", 0x80)},${o.bold ? -1 : 0},${o.italic ? -1 : 0},0,0,100,100,${((o.tracking ?? 0) * px).toFixed(2)},0,${box ? 3 : 1},${border},${shadow},${align},${Math.round(w * 0.06)},${Math.round(w * 0.06)},${margin},1${secStyleLine}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -258,8 +286,12 @@ export interface RenderOptions {
   emphasis: boolean;
   /** A TTF/OTF to draw with instead of `captions.font`; its own family name is used. */
   fontFile?: string;
-  /** The transcript's words, or its translation. */
-  language: "transcript" | "translation";
+  /** The transcript's words, its translation, or both stacked (original on top, translation on bottom). */
+  language: "transcript" | "translation" | "both";
+  /** Effective language code of the captions (e.g. "tr", "en"); defaults to translation/transcript language. */
+  lang?: string;
+  /** When set, render a single preview frame (PNG/JPEG) at this output second instead of the full video. */
+  previewAt?: number;
   /** The transcript's dub (the dub tool): false leaves it out; missing mixes it in when there is one. */
   dub?: boolean;
   /** How loud the file's own sound stays under the dub, 0 to 0.5. */
@@ -368,7 +400,8 @@ function graph(parts: Kept[], hasVideo: boolean, g: Geometry, out: { w: number; 
   }
   if (out.w !== size.w) shape.push(`scale=${out.w}:${out.h}`);
   if (!o.hidden) {
-    const quote = (p: string) => p.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'");
+    // Two-level ffmpeg filtergraph escaping inside single quotes: Level 1 sees \'\'' -> \' for Level 2 -> literal '.
+    const quote = (p: string) => p.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'\\''");
     shape.push(`ass='${quote(ass)}':fontsdir='${quote(fonts)}'`);
   }
   pieces.push(`${from}${shape.length ? shape.join(",") : "null"}[v]`);
@@ -409,9 +442,11 @@ export async function renderCaptions(
   if (!info.hasAudio) throw new Error("Bu dosyada ses kanalı yok.");
   const span = t.range ?? { start: 0, end: t.duration };
   let words: Word[] = t.words;
-  if (o.language === "translation") {
-    if (!t.translation) throw new Error("Bu transkriptin çevirisi yok; önce translate çalıştırılmalı.");
+  let secondaryWords: Word[] | undefined;
+  if (o.language === "translation" || o.language === "both") {
+    if (!t.translation) throw new Error("Bu transkriptin çevirisi yok; önce translate veya align_text(as_translation) çalıştırılmalı.");
     words = t.translation.words;
+    if (o.language === "both") secondaryWords = t.words;
   }
   words = labelWords(words, t.speakers);
 
@@ -440,7 +475,9 @@ export async function renderCaptions(
   const ratio = o.aspect ? o.aspect.split(":").map(Number) : [size.w, size.h];
   const out = o.width ? { w: even(o.width), h: even((o.width * ratio[1]) / ratio[0]) } : size;
   const dir = mkdtempSync(join(tmpdir(), "harfiyen-"));
-  const part = `${o.output}.part`;
+  const preview = o.previewAt !== undefined;
+  const previewExt = extname(o.output).toLowerCase() || ".png";
+  const part = preview ? `${o.output}.part${previewExt}` : `${o.output}.part`;
   let ok = false;
   try {
     const ass = join(dir, "captions.ass");
@@ -449,7 +486,17 @@ export async function renderCaptions(
       const font = resolveFont(o.captions.font, o.fontFile, o.captions.bold);
       mkdirSync(fonts);
       prepareFontsDir(fonts, o.fontFile);
-      const style = { ...o.captions, font: font.family, bold: font.bold, uppercase: o.captions.uppercase ?? font.caps };
+      const captionLang =
+        o.lang ??
+        o.captions.lang ??
+        (o.language === "translation" || o.language === "both" ? t.translation!.lang : transcriptLang(t.lang, (t as { detectedLang?: string }).detectedLang));
+      const style: CaptionOptions = {
+        ...o.captions,
+        lang: captionLang,
+        font: font.family,
+        bold: font.bold,
+        uppercase: o.captions.uppercase ?? (font.caps && hasDottedI(captionLang)),
+      };
       // The loud words are picked in file time, then carried through the jump cut as a flag.
       let marked: CaptionWord[] = words;
       if (o.emphasis && !followed) {
@@ -457,23 +504,46 @@ export async function renderCaptions(
         const loud = loudWords(words, await loudnessOf(t.source, span.end));
         marked = words.map((x) => (loud.has(x) ? { ...x, loud: true as const } : x));
       }
-      writeFileSync(ass, toAss(censorWords(wordsThrough(marked, span, cuts), o.censor ?? "stars", false) as CaptionWord[], o.speakerNames === false ? undefined : t.speakers?.names, out.w, out.h, style));
+      const secTrack = secondaryWords
+        ? {
+            words: censorWords(wordsThrough(secondaryWords, span, cuts), o.censor ?? "stars", false) as CaptionWord[],
+            lang: transcriptLang(t.lang, (t as { detectedLang?: string }).detectedLang),
+          }
+        : undefined;
+      writeFileSync(
+        ass,
+        toAss(
+          censorWords(wordsThrough(marked, span, cuts), o.censor ?? "stars", false) as CaptionWord[],
+          o.speakerNames === false ? undefined : t.speakers?.names,
+          out.w,
+          out.h,
+          style,
+          secTrack,
+        ),
+      );
     }
-    const mix = dub ? { index: info.hasVideo ? 1 : 2, original: Math.min(0.5, Math.max(0, o.original ?? 0)) } : undefined;
-    const filter = graph(parts, info.hasVideo, g, out, o, ass, fonts, mix, bleeps);
+    const mix = !preview && dub ? { index: info.hasVideo ? 1 : 2, original: Math.min(0.5, Math.max(0, o.original ?? 0)) } : undefined;
+    const rawFilter = graph(parts, info.hasVideo, g, out, o, ass, fonts, mix, bleeps);
+    const filter = preview ? `${rawFilter};[ac]anullsink` : rawFilter;
     const script = join(dir, "graph.txt");
     // A jump cut is a filter per part: long graphs go in a file, not on the command line.
-    const filterArgs = filter.length > 20_000 ? (writeFileSync(script, filter), ["-/filter_complex", script]) : ["-filter_complex", filter];
+    const filterArgs = filter.length > 20_000 ? (writeFileSync(script, filter), ["-filter_complex_script", script]) : ["-filter_complex", filter];
     const args = ["-i", t.source];
     // A sound file gets a plain dark picture.
     if (!info.hasVideo) args.push("-f", "lavfi", "-i", `color=c=0x101418:s=${out.w}x${out.h}:r=30:d=${length.toFixed(3)}`);
-    if (dub) args.push("-i", dubWavPath(t.id));
-    args.push(...filterArgs, "-map", "[v]", "-map", mix ? "[am]" : "[ac]");
-    args.push(...(o.codec === "hevc" ? ["-c:v", "libx265", "-tag:v", "hvc1"] : ["-c:v", "libx264"]));
-    args.push("-crf", String(o.crf), "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", length.toFixed(3), "-f", "mp4");
-    mkdirSync(join(o.output, ".."), { recursive: true });
-    args.push(part);
-    await ffmpeg(args, (s) => progress(Math.min(1, s / length), "video yazılıyor"));
+    if (!preview && dub) args.push("-i", dubWavPath(t.id));
+    mkdirSync(dirname(o.output), { recursive: true });
+    if (preview) {
+      const at = Math.min(Math.max(0, o.previewAt!), Math.max(0, length - 0.05));
+      args.push(...filterArgs, "-map", "[v]", "-ss", at.toFixed(3), "-frames:v", "1", "-an", part);
+      await ffmpeg(args);
+    } else {
+      args.push(...filterArgs, "-map", "[v]", "-map", mix ? "[am]" : "[ac]");
+      args.push(...(o.codec === "hevc" ? ["-c:v", "libx265", "-tag:v", "hvc1"] : ["-c:v", "libx264"]));
+      args.push("-crf", String(o.crf), "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", length.toFixed(3), "-f", "mp4");
+      args.push(part);
+      await ffmpeg(args, (s) => progress(Math.min(1, s / length), "video yazılıyor"));
+    }
     ok = true;
   } finally {
     rmSync(dir, { recursive: true, force: true });

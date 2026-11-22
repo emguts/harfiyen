@@ -17,6 +17,7 @@ import { probe, type MediaInfo } from "./audio";
 import { CROP_CENTER, dubFor, type RenderOptions } from "./captions";
 import { renderInChrome, type ImageInput, type Inputs } from "./chrome";
 import { dubWavPath } from "./dub";
+import { transcriptLang } from "./lang";
 import { planCuts, waveformOf, type Progress } from "./pipeline";
 import type { Transcript } from "./transcript";
 
@@ -38,6 +39,8 @@ export interface ChromeStyle {
   logo?: { file: string; corner: Corner; size: number; opacity: number };
   /** Background photo in place of the aura, and whether to blur and darken it. */
   photo?: { file: string; blur?: boolean };
+  /** Centered album cover card drawn over the aura/background. */
+  cover?: { file: string; size: number };
 }
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -120,9 +123,11 @@ export async function renderChrome(
   if (!info.hasAudio) throw new Error("Bu dosyada ses kanalı yok.");
   const span = t.range ?? { start: 0, end: t.duration };
   let words: Word[] = t.words;
-  if (o.language === "translation") {
-    if (!t.translation) throw new Error("Bu transkriptin çevirisi yok; önce translate çalıştırılmalı.");
+  let secondaryWords: Word[] | undefined;
+  if (o.language === "translation" || o.language === "both") {
+    if (!t.translation) throw new Error("Bu transkriptin çevirisi yok; önce translate veya align_text(as_translation) çalıştırılmalı.");
     words = t.translation.words;
+    if (o.language === "both") secondaryWords = t.words;
   }
   words = labelWords(words, t.speakers);
 
@@ -143,7 +148,7 @@ export async function renderChrome(
   const wantNoPicture =
     c.picture === "aura" ||
     !!c.photo ||
-    (c.picture === undefined && (!!c.kinetic?.backdrop || !!c.patch.aura || !!c.patch.auraStyle));
+    (c.picture === undefined && (!!c.cover || !!c.kinetic?.backdrop || !!c.patch.aura || !!c.patch.auraStyle));
   const noPicture =
     !info.hasVideo ||
     wantNoPicture ||
@@ -179,8 +184,16 @@ export async function renderChrome(
   if (c.photo) {
     inputs.photo = readPhotoOrVideo(c.photo.file);
   }
+  if (c.cover) {
+    inputs.cover = readImage(
+      c.cover.file,
+      25 * 1024 * 1024,
+      "Kapak görseli çok büyük (25 MB üstü).",
+      "Kapak görseli JPEG, PNG, WebP ya da SVG olmalı.",
+    );
+  }
   if (wantBands || loud) {
-    const wave = await waveformOf(t.source, span.end, (s) => progress(s * 0.15, "ses okunuyor"));
+    const wave = await waveformOf(t.source, span.end, (s) => progress(s * 0.15, "ses okunuyor"), Boolean(t.vocals && loud));
     inputs.bands = wave.bands;
     inputs.loudness = wave.loudness;
   }
@@ -197,18 +210,34 @@ export async function renderChrome(
   const censor: Censor = asked && ["stars", "blur", "bar", "hide", "off"].includes(asked) ? asked : "stars";
   const drawnCensor: Censor = kineticOn && (censor === "blur" || censor === "bar") ? "stars" : censor;
   const shownWords = censorWords(wordsOutside(wordsIn(words, t.range ?? null), cuts), drawnCensor);
+  const shownSecondary = secondaryWords
+    ? {
+        words: censorWords(wordsOutside(wordsIn(secondaryWords, t.range ?? null), cuts), drawnCensor),
+        lang: transcriptLang(t.lang, t.detectedLang),
+      }
+    : undefined;
+  const previewAt =
+    o.previewAt !== undefined
+      ? {
+          time: o.previewAt,
+          mime: (/\.jpe?g$/i.test(o.output) ? "image/jpeg" : "image/png") as "image/png" | "image/jpeg",
+        }
+      : undefined;
   // The file's own sound, in file time: the voice is replaced by the tone there (before the dub goes over it).
   const bleeps = bleepRanges(t.words).filter((r) => r.end > span.start && r.start < span.end);
   const job = (encoder: Encode["encoder"]): BurnJob => ({
     words: shownWords,
+    secondary: shownSecondary,
     settings: c.settings as BurnJob["settings"],
     preset: c.preset as BurnJob["preset"],
     patch: patch as BurnJob["patch"],
     font: c.fontFile ? { name: basename(c.fontFile) } : undefined,
     logo: c.logo ? { corner: c.logo.corner, size: c.logo.size, opacity: c.logo.opacity } : undefined,
     photo: !!c.photo,
+    cover: c.cover ? { size: c.cover.size } : undefined,
+    previewAt,
     kinetic: jobKinetic as BurnJob["kinetic"],
-    lang: o.language === "translation" ? t.translation!.lang : t.lang,
+    lang: o.language === "translation" || o.language === "both" ? t.translation!.lang : transcriptLang(t.lang, t.detectedLang),
     speakers: names,
     dub: dub ? { original: Math.min(0.5, Math.max(0, o.original ?? 0)) } : undefined,
     bands: wantBands,

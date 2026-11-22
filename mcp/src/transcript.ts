@@ -4,7 +4,7 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { DecodingMethod, SpeechLang, Word } from "../../src/engine";
+import type { DecodingMethod, LangChoice, Word } from "../../src/engine";
 import type { Speakers } from "../../src/lib/speakers";
 import type { ModelId } from "./models";
 import type { Translation } from "../../src/lib/translation";
@@ -25,7 +25,13 @@ export interface Transcript {
   imported?: string;
   /** What a project file held that the MCP does not use (caption style, crop, waveform...), kept for saving it again. */
   app?: Record<string, unknown>;
-  lang: SpeechLang;
+  lang: LangChoice;
+  /** With lang "auto": the language Whisper heard most (a Whisper code). */
+  detectedLang?: string;
+  /** Transcribed in music mode. */
+  music?: boolean;
+  /** Music mode heard the separated vocals. */
+  vocals?: boolean;
   words: Word[];
   speakers?: Speakers;
   translation?: Translation;

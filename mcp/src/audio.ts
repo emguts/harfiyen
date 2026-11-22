@@ -106,6 +106,115 @@ export async function* pcmChunks(file: string, start = 0, end?: number): AsyncGe
   if (code !== 0 && code !== null) throw new Error(`Ses çözülemedi: ${err.trim().split("\n").slice(-2).join(" ")}`);
 }
 
+/** Stereo float audio at `rate` Hz of start..end seconds, de-interleaved as [left, right] chunks. */
+export async function* stereoPcmChunks(file: string, rate: number, start = 0, end?: number): AsyncGenerator<Float32Array[]> {
+  throwIfCancelled();
+  const args = ["-v", "error", "-nostdin"];
+  if (start > 0) args.push("-ss", String(start));
+  args.push("-i", file);
+  if (end !== undefined) args.push("-t", String(Math.max(0, end - start)));
+  args.push("-vn", "-ac", "2", "-ar", String(rate), "-f", "f32le", "pipe:1");
+  const p = spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const sig = signal();
+  const onAbort = () => p.kill();
+  sig?.addEventListener("abort", onAbort, { once: true });
+  let err = "";
+  p.stderr.on("data", (d) => (err += d));
+  const exited = new Promise<number>((resolve, reject) => {
+    p.on("error", (e) => reject(new Error(`ffmpeg çalıştırılamadı (${FFMPEG}): ${e.message}`)));
+    p.on("close", (code) => resolve(code ?? 1));
+  });
+  // Stereo f32le is 8 bytes per frame: keep trailing bytes across pipe reads.
+  let rest = Buffer.alloc(0);
+  try {
+    for await (const chunk of p.stdout as AsyncIterable<Buffer>) {
+      throwIfCancelled();
+      const buf = rest.length ? Buffer.concat([rest, chunk]) : chunk;
+      const whole = buf.length - (buf.length % 8);
+      rest = Buffer.from(buf.subarray(whole));
+      if (whole) {
+        const frames = whole / 8;
+        const left = new Float32Array(frames);
+        const right = new Float32Array(frames);
+        for (let i = 0; i < frames; i++) {
+          left[i] = buf.readFloatLE(i * 8);
+          right[i] = buf.readFloatLE(i * 8 + 4);
+        }
+        yield [left, right];
+      }
+    }
+  } finally {
+    sig?.removeEventListener("abort", onAbort);
+    if (p.exitCode === null) p.kill();
+  }
+  throwIfCancelled();
+  const code = await exited;
+  if (code !== 0 && code !== null) throw new Error(`Ses çözülemedi: ${err.trim().split("\n").slice(-2).join(" ")}`);
+}
+
+/** Whether the configured ffmpeg binary executes cleanly. */
+export function ffmpegOk(): Promise<boolean> {
+  return new Promise((resolve) => {
+    const p = spawn(FFMPEG, ["-version"], { stdio: "ignore" });
+    p.on("error", () => resolve(false));
+    p.on("close", (code) => resolve(code === 0));
+  });
+}
+
+/**
+ * Detects static black bars (pillarbox / letterbox, e.g. YouTube Official Audio videos) with ffmpeg `cropdetect`.
+ * Returns a normalized `{ x, y, w, h }` crop box when meaningful bars are found, or null otherwise.
+ */
+export async function detectCrop(
+  file: string,
+  duration: number,
+  width: number,
+  height: number,
+): Promise<{ x: number; y: number; w: number; h: number } | null> {
+  if (!width || !height) return null;
+  const seek = duration > 4 ? Math.min(duration * 0.25, Math.max(0, duration - 2)) : 0;
+  const args = [
+    "-v",
+    "info",
+    "-nostdin",
+    ...(seek > 0 ? ["-ss", seek.toFixed(2)] : []),
+    "-i",
+    file,
+    "-an",
+    "-frames:v",
+    "15",
+    "-vf",
+    "cropdetect=24:2:0",
+    "-f",
+    "null",
+    "-",
+  ];
+  const stderr = await new Promise<string>((resolve) => {
+    const p = spawn(FFMPEG, args, { stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    p.stderr.on("data", (d) => (err += d));
+    p.on("error", () => resolve(""));
+    p.on("close", () => resolve(err));
+  });
+  const counts = new Map<string, { w: number; h: number; x: number; y: number; n: number }>();
+  for (const m of stderr.matchAll(/\bcrop=(\d+):(\d+):(\d+):(\d+)\b/g)) {
+    const w = Number(m[1]);
+    const h = Number(m[2]);
+    const x = Number(m[3]);
+    const y = Number(m[4]);
+    if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > width || y + h > height) continue;
+    const key = `${w}:${h}:${x}:${y}`;
+    const prev = counts.get(key);
+    counts.set(key, prev ? { ...prev, n: prev.n + 1 } : { w, h, x, y, n: 1 });
+  }
+  const best = [...counts.values()].sort((a, b) => b.n - a.n)[0];
+  if (!best) return null;
+  const nw = best.w / width;
+  const nh = best.h / height;
+  if ((nw > 0.96 && nh > 0.96) || nw < 0.2 || nh < 0.2) return null;
+  return { x: best.x / width, y: best.y / height, w: nw, h: nh };
+}
+
 /** ffmpeg with `-progress`: calls onProgress with the seconds of output written so far. */
 export function ffmpeg(args: string[], onProgress?: (seconds: number) => void): Promise<void> {
   throwIfCancelled();

@@ -1,6 +1,7 @@
 // Where the model files are. The web app downloads them from its host; here they come from disk, in this order:
 // $HARFIYEN_MODELS, the repository's public/models (`npm run models`), ~/.harfiyen-mcp/models (where download.ts
-// puts them), ~/.cache/harfiyen/models. A model that is on none of them is downloaded, but only after the user agrees.
+// puts them), the Harfiyen desktop app's shared models folder, ~/.cache/harfiyen/models. A model that is on none
+// of them is downloaded, but only after the user agrees.
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -55,7 +56,7 @@ export const UNITS: Record<string, Unit> = {
   duyu: { id: "duyu", name: "Duyu (Türkçe yazıya döküm)", dir: "duyu-small", probe: "model.json", mb: 56 },
   "whisper-turbo": {
     id: "whisper-turbo",
-    name: "Whisper Turbo (Türkçe ve İngilizce yazıya döküm)",
+    name: "Whisper Turbo (31+ dil ve otomatik dil algılama)",
     dir: "whisper-large-v3-turbo",
     probe: "model.json",
     files: ["encoder_model_fp16.onnx", ...WHISPER],
@@ -63,7 +64,7 @@ export const UNITS: Record<string, Unit> = {
   },
   "whisper-turbo-q4": {
     id: "whisper-turbo-q4",
-    name: "Whisper Turbo Hafif (Türkçe ve İngilizce yazıya döküm)",
+    name: "Whisper Turbo Hafif (31+ dil ve otomatik dil algılama)",
     dir: "whisper-large-v3-turbo",
     probe: "model.json",
     files: ["encoder_model_q4f16.onnx", ...WHISPER],
@@ -79,6 +80,14 @@ export const UNITS: Record<string, Unit> = {
   },
   punct: { id: "punct", name: "Noktalama ve büyük harf", dir: PUNCT_DIR, probe: "model.json", mb: 31 },
   speakers: { id: "speakers", name: "Konuşmacı ayırma", dir: SPEAKER_DIR, probe: "model.json", files: ["campplus.onnx"], mb: 29 },
+  vocals: {
+    id: "vocals",
+    name: "Müzik modunda vokal ayırma (Mel-Band Roformer)",
+    dir: "mel-roformer",
+    probe: "model.json",
+    files: ["mel-roformer.fp16.onnx"],
+    mb: 443,
+  },
   "voice-ema": { id: "voice-ema", name: "Seslendirme: EMA Lightning", dir: "ema-lightning", probe: "model.json", mb: 37 },
   "voice-mini": { id: "voice-mini", name: "Seslendirme: Antalia Mini", dir: "antalia-mini", probe: "model.json", mb: 24 },
   "voice-ahenk": { id: "voice-ahenk", name: "Seslendirme: Ahenk Cep", dir: "ahenk-cep", probe: "model.json", mb: 18 },
@@ -106,19 +115,46 @@ const repoModels = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "pu
 /** Where downloads go: $HARFIYEN_MODELS when it is set, else the MCP's own folder. */
 export const downloadRoot = () => process.env.HARFIYEN_MODELS || join(mcpHome(), "models");
 
+function desktopModels(): string {
+  if (process.platform === "win32") return join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "Harfiyen", "models");
+  if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", "Harfiyen", "models");
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "Harfiyen", "models");
+}
+
 function roots(): string[] {
-  const all = [process.env.HARFIYEN_MODELS, repoModels, join(mcpHome(), "models"), join(homedir(), ".cache", "harfiyen", "models")];
+  const all = [
+    process.env.HARFIYEN_MODELS,
+    repoModels,
+    join(mcpHome(), "models"),
+    desktopModels(),
+    join(homedir(), ".cache", "harfiyen", "models"),
+  ];
   return all.filter((r): r is string => !!r && existsSync(r));
 }
 
-const complete = (unit: Unit, dir: string) =>
-  [unit.probe, ...(unit.files ?? [])].every((n) => {
+function complete(unit: Unit, dir: string): boolean {
+  const manifestPath = join(dir, unit.probe);
+  let files: Record<string, number> | undefined;
+  try {
+    if (!statSync(manifestPath).isFile()) return false;
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as { files?: Record<string, number> };
+    files = parsed?.files && typeof parsed.files === "object" ? parsed.files : undefined;
+  } catch {
+    return false;
+  }
+  const required = unit.files ?? (files ? Object.keys(files) : []);
+  if (!required.length) return false;
+  return required.every((n) => {
     try {
-      return statSync(join(dir, n)).isFile();
+      const st = statSync(join(dir, n));
+      if (!st.isFile()) return false;
+      const expected = files?.[n];
+      return typeof expected === "number" ? st.size === expected : true;
     } catch {
       return false;
     }
   });
+}
 
 /** The folder that holds this unit whole, or null. */
 export function unitDir(unit: Unit): string | null {
@@ -163,6 +199,7 @@ export function installed() {
     speech: Object.fromEntries((Object.keys(SPEECH_MODELS) as ModelId[]).map((id) => [id, ready(id)])),
     punctuation: ready("punct"),
     speakers: ready("speakers"),
+    vocals: ready("vocals"),
     translation: Object.fromEntries(MT_PAIRS.map((p) => [p, ready(`translate-${p}`)])),
     /** What can be downloaded, with sizes; download_models fetches it after the user agrees. */
     missing: Object.values(UNITS)
