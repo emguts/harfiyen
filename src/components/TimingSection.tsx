@@ -9,7 +9,20 @@ const STEPS = [-SHIFT_BIG, -SHIFT, SHIFT, SHIFT_BIG];
  * Every caption earlier or later at once; null when there is nothing to move.
  * Adapted from emguts/harfiyen.
  */
-export function TimingSection({ onShiftAll }: { onShiftAll: ((seconds: number) => void) | null }) {
+export function TimingSection({
+  onShiftAll,
+  fps,
+  offFrame = 0,
+  onSnapFrames,
+}: {
+  onShiftAll: ((seconds: number) => void) | null;
+  /** The video's frame rate; unset (no video) hides the snap row. */
+  fps?: number | null;
+  /** How many times are off the frame grid. */
+  offFrame?: number;
+  /** Rounds every time to the frame grid. */
+  onSnapFrames?: () => void;
+}) {
   return (
     <Section title="Zamanlama">
       <div className="flex flex-wrap gap-1.5">
@@ -25,10 +38,20 @@ export function TimingSection({ onShiftAll }: { onShiftAll: ((seconds: number) =
           </Button>
         ))}
       </div>
+      {fps ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button disabled={!offFrame || !onSnapFrames} onClick={() => onSnapFrames?.()}>
+            Kareye oturt
+          </Button>
+          <span className="text-xs text-muted">
+            {String(Math.round(fps * 1000) / 1000).replace(".", ",")} fps · {offFrame ? `${offFrame} zaman kare dışında` : "Bütün zamanlar karede"}
+          </span>
+        </div>
+      ) : null}
       <Hint>
         Bütün altyazıyı, çevirisiyle birlikte öne ya da geriye alır; <b>[</b> ve <b>]</b>, Shift ile 0,5 sn. Tek bir
-        satırın ya da kelimenin zamanı için transkriptte satırın üstüne gelip saat simgesine tıkla. Her değişiklik
-        ⌘Z / Ctrl+Z ile geri alınır.
+        satırın ya da kelimenin zamanı için transkriptte satırın üstüne gelip saat simgesine tıkla. Kareye oturt, başlangıç ve
+        bitişleri videonun karelerine yuvarlar. Her değişiklik ⌘Z / Ctrl+Z ile geri alınır.
       </Hint>
     </Section>
   );

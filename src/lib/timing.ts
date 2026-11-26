@@ -62,6 +62,20 @@ export function retime(words: Word[], first: number, count: number, start: numbe
   return out;
 }
 
+/** The words lying within start..end (a caption block's times): their index range, or null for none. */
+export function spanAt(words: Word[], start: number, end: number): { first: number; count: number } | null {
+  let first = -1;
+  let last = -1;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w.start >= start - 0.001 && w.end <= end + 0.001) {
+      if (first < 0) first = i;
+      last = i;
+    }
+  }
+  return first < 0 ? null : { first, count: last - first + 1 };
+}
+
 /** Words first..first+count-1 moved by `seconds` without changing length, as far as the neighbours allow. */
 export function shiftSpan(words: Word[], first: number, count: number, seconds: number): Word[] {
   if (count <= 0) return words;
@@ -76,6 +90,34 @@ export function shiftSpan(words: Word[], first: number, count: number, seconds: 
 export function shiftAll(words: Word[], seconds: number): Word[] {
   const d = Math.max(seconds, -(words[0]?.start ?? 0));
   return words.map((w) => ({ ...w, start: round(w.start + d), end: round(w.end + d) }));
+}
+
+/**
+ * Every start and end on the video's frame grid (nearest multiple of 1/fps). A word stays at least one
+ * frame long and never starts before the word before it. Untouched words keep identity.
+ */
+export function snapToFrames(words: Word[], fps: number): Word[] {
+  if (!(fps > 0)) return words;
+  let prev = 0;
+  let changed = false;
+  const out = words.map((w) => {
+    const s = Math.max(Math.round(w.start * fps), prev);
+    const e = Math.max(Math.round(w.end * fps), s + 1);
+    prev = s;
+    const start = round(s / fps);
+    const end = round(e / fps);
+    if (start === w.start && end === w.end) return w;
+    changed = true;
+    return { ...w, start, end };
+  });
+  return changed ? out : words;
+}
+
+/** How many starts and ends are more than 1 ms off the frame grid. */
+export function offFrame(words: Word[], fps: number): number {
+  if (!(fps > 0)) return 0;
+  const off = (t: number) => Math.abs(t * fps - Math.round(t * fps)) / fps > 0.001;
+  return words.reduce((n, w) => n + (off(w.start) ? 1 : 0) + (off(w.end) ? 1 : 0), 0);
 }
 
 /** "1:02.35"; minutes only when needed: "2.35". */

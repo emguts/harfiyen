@@ -5,7 +5,7 @@
 // Exits non-zero on failure.
 
 import type { Word } from "../src/engine";
-import { formatTime, parseTime, retime, shiftAll, shiftSpan } from "../src/lib/timing";
+import { formatTime, offFrame, parseTime, retime, shiftAll, shiftSpan, snapToFrames, spanAt } from "../src/lib/timing";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = "") {
@@ -64,11 +64,48 @@ const times = (ws: Word[]) => ws.map((w) => `${w.start}-${w.end}`).join(" ");
   const back = shiftAll(words, -1);
   check("toplu kaydırma sıfırda durur", back[0].start === 0 && back[5].end === 6);
 }
+{
+  const a = spanAt(words, 2, 3);
+  check("spanAt satırı bulur", a?.first === 2 && a.count === 2, JSON.stringify(a));
+  const b = spanAt(words, 1.999, 3.0005);
+  check("spanAt payı", b?.first === 2 && b.count === 2);
+  check("spanAt boşsa null", spanAt(words, 3.2, 4.8) === null);
+  const c = spanAt(words, 0, 6);
+  check("spanAt hepsi", c?.first === 0 && c.count === 6);
+  const d = spanAt(words, 2.5, 3);
+  check("spanAt tek kelime", d?.first === 3 && d.count === 1);
+}
 check("zaman yazımı", formatTime(62.354) === "1:02.35" && formatTime(2.35) === "2.35", formatTime(62.354));
 check(
   "zaman okuma",
   parseTime("1:02.35") === 62.35 && parseTime("62,5") === 62.5 && parseTime("1:02") === 62 && isNaN(parseTime("abc")),
 );
+
+{
+  const w = (start: number, end: number): Word => ({ text: "x", start, end });
+  // 25 fps: 0.51 -> 0.52 (13 frames), 1.0 stays.
+  const a = [w(0.51, 1), w(1, 1.33)];
+  check("kare dışı sayılır", offFrame(a, 25) === 2, String(offFrame(a, 25)));
+  const s = snapToFrames(a, 25);
+  check("25 fps karelere oturur", times(s) === "0.52-1 1-1.32", times(s));
+  check("oturtunca kare dışı kalmaz", offFrame(s, 25) === 0);
+  check("zaten karedeyse aynı dizi", snapToFrames(s, 25) === s);
+  check("dokunulmayan kelime aynı kalır", snapToFrames([w(1, 2), w(2.01, 3)], 25)[0] !== undefined && (() => {
+    const src = [w(1, 2), w(2.01, 3)];
+    const o = snapToFrames(src, 25);
+    return o[0] === src[0] && o[1] !== src[1];
+  })());
+  // 29.97 fps: frame 30 = 1.001 s.
+  const f = 30000 / 1001;
+  const b = snapToFrames([w(1, 2)], f);
+  check("29,97 fps karesi", times(b) === "1.001-2.002", times(b));
+  check("29,97 fps kare dışı yok", offFrame(b, f) === 0);
+  // Never shorter than one frame, order kept.
+  const c = snapToFrames([w(1, 1.01), w(1.01, 1.02)], 25);
+  check("en az bir kare", c[0].end - c[0].start >= 0.04 - 1e-9 && c[1].end - c[1].start >= 0.04 - 1e-9, times(c));
+  check("sıra korunur", c[1].start >= c[0].start, times(c));
+  check("fps yoksa dokunmaz", snapToFrames(a, 0) === a && offFrame(a, 0) === 0);
+}
 
 if (failed) {
   console.log(`\n${failed} failed`);

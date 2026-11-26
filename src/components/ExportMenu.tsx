@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import type { Word } from "../engine";
 import { buildCues, importedCues } from "../lib/cues";
-import { download, toJson, toSrt, toText, toVtt } from "../lib/exporters";
+import { download, toAss, toJson, toLrc, toSbv, toSrt, toText, toTtml, toVtt, type AssStyle } from "../lib/exporters";
+import { captionWeight, fontById } from "../captions/fonts";
+import type { CaptionSettings } from "../captions/style";
 import { duration as fmtDuration, megabytes, remaining } from "../lib/format";
 import type { BurnState } from "../lib/useBurner";
 import { hasGpu } from "../render/compositor";
@@ -57,6 +59,25 @@ const Field = ({ label, children }: { label: string; children: React.ReactNode }
   </div>
 );
 
+/** The caption look as an ASS style: 1080-high frame, black outline (the settings have no outline colour). */
+/** The caption settings as an ASS style on the video's own frame; captions scale with its shorter side. */
+function assStyle(c?: CaptionSettings, source?: SourceInfo | null): AssStyle | undefined {
+  if (!c) return undefined;
+  const f = fontById(c.font);
+  const width = source?.video ? source.width : 1920;
+  const height = source?.video ? source.height : 1080;
+  return {
+    width,
+    height,
+    font: f.label,
+    size: Math.round(c.size * Math.min(width, height)),
+    color: c.textColor,
+    outline: "#000000",
+    bold: captionWeight(f, c.weight) >= 600,
+    position: c.position,
+  };
+}
+
 export function ExportMenu({
   words,
   baseName,
@@ -66,6 +87,7 @@ export function ExportMenu({
   photo,
   meta,
   speakers,
+  captionSettings,
   complete,
   isVideo,
   canBurn,
@@ -90,6 +112,8 @@ export function ExportMenu({
   meta: Record<string, unknown>;
   /** The speakers' names, when they were told apart. */
   speakers?: string[];
+  /** Caption look, for the ASS file's style (defaults when missing). */
+  captionSettings?: CaptionSettings;
   /** The transcript is final (subtitle files and video need it). */
   complete: boolean;
   isVideo: boolean;
@@ -294,6 +318,10 @@ export function ExportMenu({
         <MenuTitle>Altyazı dosyası</MenuTitle>
         {item("SRT", "Çoğu oynatıcı ve kurgu programı", () => download(`${baseName}.srt`, toSrt(cues(), speakers), "application/x-subrip"))}
         {item("WebVTT", "Web ve YouTube", () => download(`${baseName}.vtt`, toVtt(cues(), speakers), "text/vtt"))}
+        {item("ASS", "Stilleriyle; Aegisub, VLC, mpv", () => download(`${baseName}.ass`, toAss(cues(), speakers, assStyle(captionSettings, source)), "text/x-ssa"))}
+        {item("SBV", "YouTube", () => download(`${baseName}.sbv`, toSbv(cues(), speakers), "text/plain"))}
+        {item("LRC", "Şarkı sözü", () => download(`${baseName}.lrc`, toLrc(cues(), speakers), "text/plain"))}
+        {item("TTML", "Yayın ve akış platformları", () => download(`${baseName}.ttml`, toTtml(cues(), speakers), "application/ttml+xml"))}
       </MenuGroup>
       <MenuGroup>
         <MenuTitle>Metin</MenuTitle>

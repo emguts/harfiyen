@@ -59,8 +59,12 @@ import { Transcript } from "./components/Transcript";
 import { Viewer } from "./components/Viewer";
 import type { DecodeOptions, DecodingMethod, LangChoice, SpeechLang, Word } from "./engine";
 import { buildCues, importedCues } from "./lib/cues";
+import { applyFixes, type FixId } from "./lib/fixes";
+import { CHECK_PROFILES, type CheckProfileId } from "./lib/subtitleCheck";
 import { replaceRange } from "./lib/edit";
-import { retime, shiftAll, shiftSpan } from "./lib/timing";
+import { SideBySide } from "./components/SideBySide";
+import { offFrame, retime, shiftAll, shiftSpan, snapToFrames, spanAt } from "./lib/timing";
+import { joinAt, resetLines, splitAt } from "./lib/lines";
 import {
   alignText,
   applySpans,
@@ -166,6 +170,7 @@ import {
   type Speakers,
 } from "./lib/speakers";
 import {
+  insertLine,
   sourceKey,
   type Translation,
   type TranslationLang,
@@ -435,6 +440,8 @@ export function App() {
   const textMode = !job || isTts;
   /** Show the English translation instead of the transcript, once there is one. */
   const [showEn, setShowEn] = useState(false);
+  /** The transcript pane shows the source and the translation line by line (only with a translation). */
+  const [sideBySide, setSideBySide] = useState(false);
   /** Play and export the dub instead of the original sound, once there is one. */
   const [dubOn, setDubOn] = useState(true);
   const dub = dubber.state.status === "done" ? dubber.state : null;
@@ -695,7 +702,7 @@ export function App() {
       }
       let subs: Word[];
       try {
-        subs = parseSubtitles(await readSubtitle(f));
+        subs = parseSubtitles(await readSubtitle(f), f.name);
       } catch (e) {
         setNotice(
           e instanceof Error ? e.message : "Altyazı dosyası okunamadı.",
@@ -1062,10 +1069,55 @@ export function App() {
       resetBurn,
     ],
   );
+  // A caption block dragged on the timeline: its words follow (matched by time, as the blocks' indices differ from shown).
+  const onTimelineCueTime = useCallback(
+    (from: { start: number; end: number }, to: { start: number; end: number }) => {
+      const span = spanAt(shown, from.start, from.end);
+      if (!span) return;
+      const ds = to.start - from.start;
+      const de = to.end - from.end;
+      if (Math.abs(ds - de) < 0.001) commitWords(shiftSpan(shown, span.first, span.count, ds));
+      else commitWords(retime(shown, span.first, span.count, to.start, to.end));
+    },
+    [shown, commitWords],
+  );
   const onEdit = useCallback(
     (first: number, count: number, text: string) =>
       commitWords(replaceRange(shown, first, count, text)),
     [shown, commitWords],
+  );
+  // Side-by-side edits: the source and the translation each get their own undo entry, whatever is shown.
+  const sideActive = sideBySide && !!translation;
+  const onEditSource = useCallback(
+    (first: number, count: number, text: string) => {
+      if (!job) return;
+      const next = replaceRange(words, first, count, text);
+      if (next === words) return;
+      history.current.push({ jobId: job.id, en: false, words });
+      setCanUndo(true);
+      setWords(next);
+      if (burner.state.status === "done") resetBurn();
+    },
+    [job, words, setWords, burner.state.status, resetBurn],
+  );
+  const onEditTarget = useCallback(
+    (
+      first: number,
+      count: number,
+      text: string,
+      line: { start: number; end: number },
+    ) => {
+      if (!job || !translation) return;
+      const next = count
+        ? replaceRange(translation.words, first, count, text)
+        : insertLine(translation.words, first, text, line.start, line.end);
+      if (next === translation.words) return;
+      history.current.push({ jobId: job.id, en: true, words: translation.words });
+      setCanUndo(true);
+      setTranslation(job.id, { ...translation, words: next });
+      if (burner.state.status === "done") resetBurn();
+    },
+    [job, translation, setTranslation, burner.state.status, resetBurn],
   );
   const canCutFromText = editable && !translated && !jumpCutUnavailable;
   const onToggleWords = useCallback(
@@ -1080,6 +1132,19 @@ export function App() {
       commitWords(toggleWordsBleep(shown, indices, force)),
     [shown, commitWords],
   );
+  // Lines split and merged by hand (words marked `cue`).
+  const onSplitLine = useCallback(
+    (index: number) => commitWords(splitAt(shown, index)),
+    [shown, commitWords],
+  );
+  const onMergeLine = useCallback(
+    (nextFirst: number) => commitWords(joinAt(shown, nextFirst)),
+    [shown, commitWords],
+  );
+  const onResetLines = useCallback(
+    () => commitWords(resetLines(shown)),
+    [shown, commitWords],
+  );
   const onClearBleeps = useCallback(
     () => commitWords(clearBleeps(shown)),
     [shown, commitWords],
@@ -1088,6 +1153,20 @@ export function App() {
     (index: number, force?: boolean) =>
       commitWords(toggleGapCut(shown, index, jumpCut, force)),
     [shown, jumpCut, commitWords],
+  );
+  const onFixSubtitles = useCallback(
+    (ids: FixId[], profileId: CheckProfileId) => {
+      const profile = CHECK_PROFILES.find((p) => p.id === profileId) ?? CHECK_PROFILES[0];
+      commitWords(applyFixes(shown, ids, profile, lang).words);
+    },
+    [shown, lang, commitWords],
+  );
+  const previewFix = useCallback(
+    (ids: FixId[], profileId: CheckProfileId) => {
+      const profile = CHECK_PROFILES.find((p) => p.id === profileId) ?? CHECK_PROFILES[0];
+      return Object.values(applyFixes(shown, ids, profile, lang).counts).reduce((a, b) => a + b, 0);
+    },
+    [shown, lang],
   );
   const onToggleAllFillers = useCallback(
     () => commitWords(toggleAllFillers(shown, jumpCut)),
@@ -1605,6 +1684,12 @@ export function App() {
   const sourceInfo = useSourceInfo(job?.file ?? null, crop);
   // A picture this browser cannot decode (AV1 in Safari without the hardware for it): said up front, not at export.
   const badCodec = undecodable(sourceInfo);
+  // Frame grid of a video source (exact average, e.g. 29.97002997; rounded only for display).
+  const frameRate = sourceInfo?.video && sourceInfo.fps > 0 ? sourceInfo.fps : null;
+  const offFrameCount = useMemo(() => (frameRate ? offFrame(shown, frameRate) : 0), [shown, frameRate]);
+  const onSnapFrames = useCallback(() => {
+    if (frameRate) commitWords(snapToFrames(shown, frameRate));
+  }, [frameRate, shown, commitWords]);
   // Exports are of the trimmed part, less the jump cuts: subtitle times from its start, sizes for its length.
   const kept = useMemo(
     () => (cuts.length ? keptParts(span, cuts) : null),
@@ -1967,6 +2052,7 @@ export function App() {
         {job && (
           <ExportMenu
             words={exportWords}
+            captionSettings={settings}
             speakers={speakers?.names}
             baseName={exportName}
             videoName={`${exportName}${videoSuffix}`}
@@ -2072,14 +2158,26 @@ export function App() {
                   <button
                     key={o.label}
                     className={LANG_BTN}
-                    aria-pressed={translated === o.en}
+                    aria-pressed={!sideActive && translated === o.en}
                     title={o.title}
                     disabled={job?.status === "running"}
-                    onClick={() => setShowEn(o.en)}
+                    onClick={() => {
+                      setSideBySide(false);
+                      setShowEn(o.en);
+                    }}
                   >
                     {o.label}
                   </button>
                 ))}
+                <button
+                  className={LANG_BTN}
+                  aria-pressed={sideActive}
+                  title="Çeviriyi transkriptle yan yana, satır satır düzenle"
+                  disabled={job?.status === "running"}
+                  onClick={() => setSideBySide(true)}
+                >
+                  Yan yana
+                </button>
               </span>
             )}
             {job && liveWords.length > 0 && (
@@ -2206,6 +2304,18 @@ export function App() {
                   {trim ? "Seçili bölümü yazıya dök" : "Yazıya dök"}
                 </Button>
               </div>
+            ) : job && sideActive && translation && job.status !== "running" ? (
+              <SideBySide
+                source={words}
+                target={translation.words}
+                sourceLabel={sourceLang.toUpperCase()}
+                targetLabel={translation.lang.toUpperCase()}
+                time={player.time}
+                playing={player.playing}
+                onSeek={player.seek}
+                onEditSource={editable ? onEditSource : undefined}
+                onEditTarget={editable ? onEditTarget : undefined}
+              />
             ) : job ? (
               <Transcript
                 words={shown}
@@ -2236,6 +2346,9 @@ export function App() {
                 }
                 onToggleAllGaps={canCutFromText ? onToggleAllGaps : undefined}
                 onToggleBleep={canBleep ? onToggleBleep : undefined}
+                onSplitLine={editable ? onSplitLine : undefined}
+                onMergeLine={editable ? onMergeLine : undefined}
+                onResetLines={editable ? onResetLines : undefined}
                 onClearBleeps={canBleep ? onClearBleeps : undefined}
                 cutSummary={jumpCutSummary}
               />
@@ -2490,7 +2603,12 @@ export function App() {
           langIssue={langIssue}
           captionLang={lang}
           onShiftAll={editable ? onShiftAll : null}
+          frameRate={frameRate}
+          offFrame={offFrameCount}
+          onSnapFrames={editable ? onSnapFrames : undefined}
           checkCues={editable ? checkedCues : null}
+          onFix={editable ? onFixSubtitles : undefined}
+          previewFix={editable ? previewFix : undefined}
           onSeek={player.seek}
           jumpCut={jumpCut}
           onJumpCut={changeJumpCut}
@@ -2614,6 +2732,7 @@ export function App() {
             range={trimming ? trimDraft : trim}
             onRange={trimming ? setTrimDraft : undefined}
             cuts={cuts}
+            onCueTime={editable ? onTimelineCueTime : undefined}
           />
         ) : (
           <div className={TIMELINE} />

@@ -5,7 +5,7 @@ import { DEFAULT_JUMP_CUT, isFiller, isGapCut, isWordCut, wordGap, type JumpCut 
 import type { Match } from "../lib/find";
 import { clock, duration as fmtDuration } from "../lib/format";
 import { speakerColor } from "../lib/speakers";
-import { IconBleep, IconCheck, IconClock, IconEdit, IconScissors, IconSpeaker, IconTrash, IconUndo } from "./icons";
+import { IconBleep, IconCheck, IconClock, IconEdit, IconMerge, IconScissors, IconSplit, IconSpeaker, IconTrash, IconUndo } from "./icons";
 import { Menu, MenuGroup, MenuItem, MenuTitle } from "./Menu";
 import { TimingEditor } from "./TimingEditor";
 import { EmptyNote, IconButton } from "./ui";
@@ -41,6 +41,13 @@ interface Props {
   onToggleAllGaps?: () => void;
   /** Bleeps (censors) the words at `indices`, or takes the bleep off (toggles when `force` is omitted). */
   onToggleBleep?: (indices: number[], force?: boolean) => void;
+  /** A new line starts at the word `index`. */
+  onSplitLine?: (index: number) => void;
+  /** The line starting at `lineFirst` joins the next one. */
+  /** Joins the line ending before words[nextFirst] with the one starting there. */
+  onMergeLine?: (nextFirst: number) => void;
+  /** Back to automatic lines. */
+  onResetLines?: () => void;
   /** Takes the bleep off every word. */
   onClearBleeps?: () => void;
   cutSummary?: { count: number; before: number; after: number } | null;
@@ -161,6 +168,7 @@ const CueRow = memo(function CueRow({
   onEdit,
   onRetime,
   onShift,
+  onMerge,
   now,
   speakerNames,
   turnEnd,
@@ -187,6 +195,8 @@ const CueRow = memo(function CueRow({
   onEdit?: (first: number, count: number, text: string) => void;
   onRetime?: (first: number, count: number, start: number, end: number) => void;
   onShift?: (first: number, count: number, seconds: number) => void;
+  /** Present on every line but the last: joins this line with the next. */
+  onMerge?: (nextFirst: number) => void;
   now: () => number;
   speakerNames?: string[];
   /** Set on the first line of a speaker's turn: where the turn ends. Its name shows above the line. */
@@ -403,6 +413,11 @@ const CueRow = memo(function CueRow({
               <IconClock />
             </IconButton>
           )}
+          {onMerge && (
+            <IconButton onClick={() => onMerge(cue.first + cue.words.length)} title="Sonrakiyle birleştir" aria-label="Satırı sonraki satırla birleştir">
+              <IconMerge />
+            </IconButton>
+          )}
           {onToggleWords ? (
             <IconButton
               onClick={() =>
@@ -438,6 +453,7 @@ const CueRow = memo(function CueRow({
   a.onEdit === b.onEdit &&
   a.onRetime === b.onRetime &&
   a.onShift === b.onShift &&
+  a.onMerge === b.onMerge &&
   a.speakerNames === b.speakerNames &&
   a.turnEnd === b.turnEnd &&
   a.onSpeaker === b.onSpeaker &&
@@ -480,6 +496,9 @@ export function Transcript({
   onToggleAllFillers,
   onToggleAllGaps,
   onToggleBleep,
+  onSplitLine,
+  onMergeLine,
+  onResetLines,
   onClearBleeps,
   cutSummary,
 }: Props) {
@@ -582,6 +601,23 @@ export function Transcript({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onToggleBleep, selection, words.length]);
+
+  // Enter splits the line at the selected word.
+  useEffect(() => {
+    if (!onSplitLine || !selection) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.tagName === "BUTTON" || t.isContentEditable)) return;
+      const at = selection[0];
+      if (at <= 0 || at >= words.length || cues.some((c) => c.first === at)) return;
+      e.preventDefault();
+      onSplitLine(at);
+      window.getSelection()?.removeAllRanges();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onSplitLine, selection, words.length, cues]);
 
   // Delete / Backspace cuts (or restores) the selected word or range of words.
   useEffect(() => {
@@ -708,11 +744,13 @@ export function Transcript({
     selection !== null &&
     selCount > 0 &&
     Array.from({ length: selCount }, (_, k) => selection[0] + k).every((idx) => words[idx]?.bleep);
+  const canSplit = !!onSplitLine && selection !== null && selection[0] > 0 && selection[0] < words.length && !cues.some((c) => c.first === selection[0]);
+  const hasCues = words.some((w) => w.cue);
   const savedSec = cutSummary ? Math.max(0, cutSummary.before - cutSummary.after) : 0;
 
   return (
     <div>
-      {(onToggleWords || onToggleBleep) && !running && words.length > 0 && (
+      {(onToggleWords || onToggleBleep || onSplitLine || onResetLines) && !running && words.length > 0 && (
         <div
           className="sticky top-0 z-10 flex flex-wrap items-center gap-1.5 border-b border-line-soft bg-pane/95 px-3 py-1.5 backdrop-blur-md"
           role="toolbar"
@@ -784,6 +822,33 @@ export function Transcript({
                     ? `${selCount} kelimeyi bip'le`
                     : "Kelimeyi bip'le"}
               </span>
+            </button>
+          )}
+
+          {selection && !cutMode && onSplitLine && (
+            <button
+              type="button"
+              disabled={!canSplit}
+              onClick={() => {
+                onSplitLine(selection[0]);
+                window.getSelection()?.removeAllRanges();
+              }}
+              title="Satırı seçili kelimeden böl (Enter)"
+              className={`${CHIP_BTN} border-line bg-well text-fg-2 hover:border-line-strong hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-45`}
+            >
+              <IconSplit size={12} />
+              <span>Buradan böl</span>
+            </button>
+          )}
+
+          {hasCues && onResetLines && (
+            <button
+              type="button"
+              onClick={onResetLines}
+              title="Elle bölünen ve birleştirilen satırları unut, satırları otomatik kur"
+              className={`${CHIP_BTN} border-line bg-well text-fg-2 hover:border-line-strong hover:bg-raised hover:text-fg`}
+            >
+              <span>Satırları otomatiğe döndür</span>
             </button>
           )}
 
@@ -880,6 +945,7 @@ export function Transcript({
               onEdit={onEdit}
               onRetime={onRetime}
               onShift={onShift}
+              onMerge={i < cues.length - 1 ? onMergeLine : undefined}
               now={now}
               speakerNames={speakerNames}
               turnEnd={turnEnds?.get(i)}

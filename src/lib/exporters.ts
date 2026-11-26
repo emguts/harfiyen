@@ -74,3 +74,90 @@ export function download(name: string, text: string, type: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+const cueBody = (cues: Cue[], i: number, speakers?: string[]) => twoLines(lead(cues, i, speakers) + cueText(cues[i]));
+
+/** YouTube's SBV: "H:MM:SS.mmm,H:MM:SS.mmm". */
+export function toSbv(cues: Cue[], speakers?: string[]): string {
+  const t = (sec: number) => stamp(sec, ".").replace(/^0/, "");
+  return cues.map((c, i) => `${t(c.start)},${t(c.end)}\n${cueBody(cues, i, speakers)}\n`).join("\n");
+}
+
+/** LRC: one line per cue, "[mm:ss.xx]text" (a line ends where the next starts). */
+export function toLrc(cues: Cue[], speakers?: string[]): string {
+  const cs = (sec: number) => {
+    const n = Math.max(0, Math.round(sec * 100));
+    const p = (x: number) => String(x).padStart(2, "0");
+    return `[${p(Math.floor(n / 6000))}:${p(Math.floor(n / 100) % 60)}.${p(n % 100)}]`;
+  };
+  return cues.map((c, i) => `${cs(c.start)}${cueBody(cues, i, speakers).replace(/\n/g, " ")}`).join("\n") + "\n";
+}
+
+const xml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+/** Minimal TTML 1.0. */
+export function toTtml(cues: Cue[], speakers?: string[], lang = "tr"): string {
+  const ps = cues.map(
+    (c, i) =>
+      `      <p begin="${stamp(c.start, ".")}" end="${stamp(c.end, ".")}">${cueBody(cues, i, speakers).split("\n").map(xml).join("<br/>")}</p>`,
+  );
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<tt xmlns="http://www.w3.org/ns/ttml" xml:lang="${xml(lang)}">\n  <body>\n    <div>\n${ps.join("\n")}\n    </div>\n  </body>\n</tt>\n`;
+}
+
+/** How ASS captions look; derived from the caption settings. */
+export interface AssStyle {
+  font: string;
+  /** In pixels of the frame below. */
+  size: number;
+  /** The video frame the script is laid out on (PlayResX/Y); 1920×1080 when unknown. */
+  width?: number;
+  height?: number;
+  /** "#rrggbb" */
+  color: string;
+  outline: string;
+  bold: boolean;
+  position: "bottom" | "middle" | "top";
+}
+
+export const DEFAULT_ASS_STYLE: AssStyle = { font: "Arial", size: 56, color: "#ffffff", outline: "#000000", bold: true, position: "bottom" };
+
+/** "#rrggbb" (or "#rgb") as ASS's &H00BBGGRR. */
+const assColor = (hex: string) => {
+  let h = hex.replace("#", "");
+  if (h.length === 3) h = [...h].map((x) => x + x).join("");
+  if (!/^[0-9a-f]{6}$/i.test(h)) h = "ffffff";
+  return `&H00${h.slice(4, 6)}${h.slice(2, 4)}${h.slice(0, 2)}`.toUpperCase();
+};
+
+export function toAss(cues: Cue[], speakers?: string[], style: AssStyle = DEFAULT_ASS_STYLE): string {
+  const t = (sec: number) => {
+    const n = Math.max(0, Math.round(sec * 100));
+    const p = (x: number) => String(x).padStart(2, "0");
+    return `${Math.floor(n / 360000)}:${p(Math.floor(n / 6000) % 60)}:${p(Math.floor(n / 100) % 60)}.${p(n % 100)}`;
+  };
+  const align = { bottom: 2, middle: 5, top: 8 }[style.position];
+  const sty = [
+    "Default", style.font.replace(/,/g, " "), Math.round(style.size), assColor(style.color), assColor(style.color), assColor(style.outline),
+    "&H80000000", style.bold ? -1 : 0, 0, 0, 0, 100, 100, 0, 0, 1, Math.max(1, Math.round(style.size / 18)), 0, align, 60, 60, 60, 1,
+  ].join(",");
+  const events = cues.map(
+    (c, i) =>
+      `Dialogue: 0,${t(c.start)},${t(c.end)},Default,,0,0,0,,${cueBody(cues, i, speakers).replace(/[{}]/g, (b) => `\\${b}`).replace(/\n/g, "\\N")}`,
+  );
+  return [
+    "[Script Info]",
+    "ScriptType: v4.00+",
+    `PlayResX: ${Math.round(style.width ?? 1920)}`,
+    `PlayResY: ${Math.round(style.height ?? 1080)}`,
+    "WrapStyle: 0",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    `Style: ${sty}`,
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ...events,
+    "",
+  ].join("\n");
+}

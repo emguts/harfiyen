@@ -20,6 +20,20 @@ Yeni sürümler en üstte.
 - **Altyazı denetimi:** **Metin** sekmesindeki yeni bölüm, dışa aktarılacak altyazıları okuma hızına (saniyedeki
   karakter), süreye, satır uzunluğuna ve altyazılar arası boşluğa göre denetler. Standart, Rahat ve Çocuk kuralları
   seçilebilir; sorunlu satıra tıklayınca oynatıcı oraya gider.
+- **Sık hataları düzelt:** Altyazı denetiminden tek tıkla fazla boşluklar, noktalamadan önceki boşluk, cümle başındaki
+  küçük harf, çakışan zamanlar, çok kısa altyazılar ve altyazılar arasındaki çok kısa boşluklar düzeltilir. Hangilerinin
+  yapılacağı seçilir; düğme kaç değişiklik olacağını gösterir.
+- **Satırı böl ve birleştir:** Transkriptte bir kelime seçip **Buradan böl** (ya da **Enter**) ile satır o kelimeden
+  bölünür; satırın **Sonrakiyle birleştir** düğmesi iki satırı birleştirir. Bölünen ve birleştirilen satırlar SRT, VTT
+  ve altyazıda da öyle kalır; **Satırları otomatiğe döndür** ile otomatik satırlara dönülür.
+- **Zaman çizelgesinde sürükle:** Zaman çizelgesindeki altyazı blokları kenarından çekilerek uzatılıp kısaltılır,
+  ortasından tutulup kaydırılır. **Esc** sürüklemeyi bırakır.
+- **Kareye oturt:** **Metin → Zamanlama**'daki düğme başlangıç ve bitişleri videonun karelerine yuvarlar; kaç zamanın
+  kare dışında olduğu yanında yazar.
+- **Yeni altyazı biçimleri:** ASS/SSA, SBV (YouTube), LRC (şarkı sözü) ve TTML/DFXP dosyaları açılır. ASS, SBV, LRC ve
+  TTML olarak da dışa aktarılır; ASS altyazının yazı tipini, boyutunu, rengini ve konumunu taşır.
+- **Çeviri yan yana:** Çeviri varken transkriptin dil düğmelerinin yanındaki **Yan yana** ile kaynak ve çeviri satır
+  satır yan yana görünür ve ikisi de buradan düzenlenir; çevirisi olmayan satıra da çeviri yazılabilir.
 
 ## v0.6.0 (7 Kasım 2026)
 

@@ -18,6 +18,8 @@ import { SceneStudio } from "./SceneStudio";
 import { JumpCutSection, type JumpCutSummary } from "./JumpCutSection";
 import { SpeakersSection } from "./SpeakersSection";
 import { CheckSection } from "./CheckSection";
+import type { FixId } from "../lib/fixes";
+import type { CheckProfileId } from "../lib/subtitleCheck";
 import { TimingSection } from "./TimingSection";
 import { VideoLang } from "./VideoLang";
 import { Progress } from "./Indicators";
@@ -116,7 +118,12 @@ export function Inspector({
   onVocals,
   langIssue,
   onShiftAll,
+  frameRate,
+  offFrame,
+  onSnapFrames,
   checkCues,
+  onFix,
+  previewFix,
   onSeek,
   jumpCut,
   onJumpCut,
@@ -203,8 +210,18 @@ export function Inspector({
   langIssue: string | null;
   /** Moves every caption by `seconds`; null when there is nothing to move. */
   onShiftAll: ((seconds: number) => void) | null;
+  /** The video's frame rate (exact average); null for audio. */
+  frameRate?: number | null;
+  /** How many caption times are off the frame grid. */
+  offFrame?: number;
+  /** Rounds caption times to the frame grid; undefined when not editable. */
+  onSnapFrames?: () => void;
   /** The subtitles export would write, for the quality check; null without a transcript. */
   checkCues: Cue[] | null;
+  /** Applies the chosen common subtitle fixes; undefined when not editable. */
+  onFix?: (ids: FixId[], profileId: CheckProfileId) => void;
+  /** How many changes the chosen fixes would make. */
+  previewFix?: (ids: FixId[], profileId: CheckProfileId) => number;
   /** Moves the player to a time, seconds. */
   onSeek: (t: number) => void;
   jumpCut: JumpCut;
@@ -382,8 +399,14 @@ export function Inspector({
                 </Hint>
               )}
             </Section>
-            <TimingSection onShiftAll={onShiftAll} />
-            <CheckSection cues={checkCues} speakers={speakers.speakers?.names} onSeek={onSeek} />
+            <TimingSection onShiftAll={onShiftAll} fps={frameRate} offFrame={offFrame} onSnapFrames={onSnapFrames} />
+            <CheckSection
+              cues={checkCues}
+              speakers={speakers.speakers?.names}
+              onSeek={onSeek}
+              onFix={onFix}
+              previewFix={previewFix}
+            />
             <JumpCutSection
               value={jumpCut}
               onChange={onJumpCut}

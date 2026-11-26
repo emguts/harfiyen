@@ -32,6 +32,20 @@ export const IconScissors = (p: P) => (
   </Svg>
 );
 
+/** Two lines joined: a line merged with the next. */
+export const IconMerge = (p: P) => (
+  <Svg {...p}>
+    <path d="M2.5 3h11M2.5 13h11M8 5v5M5.75 7.75 8 10l2.25-2.25" />
+  </Svg>
+);
+
+/** A line cut in two. */
+export const IconSplit = (p: P) => (
+  <Svg {...p}>
+    <path d="M2.5 3h11M2.5 13h11M2 8h12" strokeDasharray="2 2" />
+  </Svg>
+);
+
 /** A speaker crossed out: a word replaced by a bleep. */
 export const IconBleep = (p: P) => (
   <Svg {...p}>

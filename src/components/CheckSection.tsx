@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { FIXES, type FixId } from "../lib/fixes";
 import { cueText, type Cue } from "../lib/cues";
 import { clock } from "../lib/format";
 import {
@@ -9,7 +10,7 @@ import {
   type IssueKind,
 } from "../lib/subtitleCheck";
 import { OPT, OPT_TEXT, OPT_TITLE, Select, type Option } from "./Select";
-import { Hint, Row, RowLabel, Section } from "./ui";
+import { Button, Hint, Row, RowLabel, Section } from "./ui";
 
 const PROFILE_KEY = "harfiyen.checkProfile";
 /** Most rows drawn; the rest are counted. */
@@ -21,6 +22,18 @@ const OPTIONS: Option<CheckProfileId>[] = CHECK_PROFILES.map((p) => ({
   value: p.id,
   label: `${p.name} · ${p.maxCps} kr/sn`,
 }));
+
+const FIXES_KEY = "harfiyen.fixes";
+
+const loadFixes = (): FixId[] => {
+  try {
+    const v = JSON.parse(localStorage.getItem(FIXES_KEY) ?? "null");
+    if (Array.isArray(v)) return FIXES.map((f) => f.id).filter((id) => v.includes(id));
+  } catch {
+    // Not remembered.
+  }
+  return FIXES.map((f) => f.id);
+};
 
 const loadProfile = (): CheckProfileId => {
   try {
@@ -40,14 +53,47 @@ export function CheckSection({
   cues,
   speakers,
   onSeek,
+  onFix,
+  previewFix,
 }: {
   cues: Cue[] | null;
   speakers?: string[];
   onSeek: (t: number) => void;
+  onFix?: (ids: FixId[], profileId: CheckProfileId) => void;
+  /** Total changes the chosen fixes would make. */
+  previewFix?: (ids: FixId[], profileId: CheckProfileId) => number;
 }) {
   const [profileId, setProfileId] = useState<CheckProfileId>(loadProfile);
   const profile = CHECK_PROFILES.find((p) => p.id === profileId) ?? CHECK_PROFILES[0];
   const issues = useMemo(() => (cues ? checkCues(cues, profile, speakers) : []), [cues, profile, speakers]);
+
+  const [fixIds, setFixIds] = useState<FixId[]>(loadFixes);
+  const [done, setDone] = useState<number | null>(null);
+  // The note holds until the cues change again; the first change is the fix itself.
+  const skip = useRef(false);
+  useEffect(() => {
+    if (skip.current) skip.current = false;
+    else setDone(null);
+  }, [cues]);
+  const pending = useMemo(
+    () => (previewFix && cues ? previewFix(fixIds, profileId) : 0),
+    [previewFix, cues, fixIds, profileId],
+  );
+  const toggleFix = (id: FixId, on: boolean) => {
+    const next = FIXES.map((f) => f.id).filter((x) => (x === id ? on : fixIds.includes(x)));
+    setFixIds(next);
+    try {
+      localStorage.setItem(FIXES_KEY, JSON.stringify(next));
+    } catch {
+      // The choice still holds for now.
+    }
+  };
+  const runFix = () => {
+    if (!onFix) return;
+    skip.current = true;
+    onFix(fixIds, profileId);
+    setDone(pending);
+  };
 
   const pick = (id: CheckProfileId) => {
     setProfileId(id);
@@ -111,6 +157,25 @@ export function CheckSection({
           </div>
           {issues.length > MAX_ROWS && <Hint>ve {issues.length - MAX_ROWS} tane daha</Hint>}
         </>
+      )}
+      {onFix && previewFix && cues && cues.length > 0 && (
+        <div className="flex flex-col gap-1.5 border-t border-line pt-2">
+          <span className="text-[12.5px] font-medium text-fg">Sık hataları düzelt</span>
+          {FIXES.map((f) => (
+            <label key={f.id} className="flex items-center gap-1.5 text-[12.5px] text-fg-2">
+              <input type="checkbox" checked={fixIds.includes(f.id)} onChange={(e) => toggleFix(f.id, e.target.checked)} />
+              {f.name}
+            </label>
+          ))}
+          <div className="flex items-center gap-2">
+            <Button type="button" disabled={pending === 0} onClick={runFix}>
+              Düzelt ({pending})
+            </Button>
+          </div>
+          {done !== null && (
+            <Hint>{done} değişiklik yapıldı; ⌘Z / Ctrl+Z ile geri alınır.</Hint>
+          )}
+        </div>
       )}
       <Hint>
         Saniyedeki karakter (kr/sn), süre, satır uzunluğu ve altyazılar arası boşluk, SRT ve VTT dışa aktarmadaki

@@ -44,6 +44,7 @@ export function Timeline({
   range = null,
   onRange,
   cuts = NO_CUTS,
+  onCueTime,
 }: {
   peaks: Float32Array;
   duration: number;
@@ -63,8 +64,14 @@ export function Timeline({
   onRange?: (r: TimeRange | null) => void;
   /** Stretches the jump cut takes out, in file time. */
   cuts?: TimeRange[];
+  /** Caption blocks can be dragged (edges or body); called once on release with the old and new times. */
+  onCueTime?: (from: CueSpan, to: CueSpan) => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  // The caption block being dragged: read by the draw loop, so it is drawn at its preview position.
+  const drag = useRef<CueDrag | null>(null);
+  // Bumped on every preview change so the loop redraws.
+  const dragVersion = useRef(0);
   const total = Math.max(duration, decoded, peaks.length * PEAK_STEP, 1);
   // The span shown: the trim once it is kept, the whole file while it is edited (or with none).
   const [v0, v1] = spanOf(range, !!onRange, total);
@@ -136,9 +143,10 @@ export function Timeline({
         if (k >= 1) zoom = null;
       } else view = target;
 
+      const dg = drag.current;
       const key = p.live
         ? `live${now}`
-        : `${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${t}|${p.peaks.length}|${p.total}|${p.cues.length}|${p.range?.start}|${p.range?.end}|${p.editing}|${view[0]}|${view[1]}|${p.cutsVersion}`;
+        : `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${t}|${p.peaks.length}|${p.total}|${p.cues.length}|${p.range?.start}|${p.range?.end}|${p.editing}|${view[0]}|${view[1]}|${p.cutsVersion}`;
       if (key === lastKey) return;
       lastKey = key;
 
@@ -216,10 +224,13 @@ export function Timeline({
 
       // Caption blocks.
       for (const cue of p.cues) {
-        if (cue.end < v0 || cue.start > v1) continue;
-        const x0 = X(cue.start);
-        const x1 = Math.max(x0 + 2, X(cue.end));
-        g.fillStyle = t >= cue.start && t <= cue.end + 0.3 ? C.cueOn : C.cue;
+        const moving = !!dg && cue.start === dg.from.start && cue.end === dg.from.end;
+        const cs = moving ? dg!.to.start : cue.start;
+        const ce = moving ? dg!.to.end : cue.end;
+        if (ce < v0 || cs > v1) continue;
+        const x0 = X(cs);
+        const x1 = Math.max(x0 + 2, X(ce));
+        g.fillStyle = moving || (t >= cs && t <= ce + 0.3) ? C.cueOn : C.cue;
         g.beginPath();
         g.roundRect(x0, h - 8, x1 - x0, 5, 2);
         g.fill();
@@ -270,6 +281,63 @@ export function Timeline({
     onSeek(v0 + Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * (v1 - v0));
   };
 
+  const dragOn = !!onCueTime && !live && !editing;
+  /** What lies under the pointer: a caption block's edge or body (the strip at the bottom), else null. */
+  const hitCue = (e: React.PointerEvent<HTMLElement>): { cue: Cue; mode: DragMode } | null => {
+    if (!dragOn) return null;
+    const r = canvas.current!.getBoundingClientRect();
+    const y = e.clientY - r.top;
+    if (y < r.height - 12 || y > r.height) return null;
+    const x = e.clientX - r.left;
+    const X = (s: number) => ((s - v0) / (v1 - v0)) * r.width;
+    let body: Cue | null = null;
+    for (const cue of cues) {
+      if (cue.end < v0 || cue.start > v1) continue;
+      const x0 = X(cue.start);
+      const x1 = Math.max(x0 + 2, X(cue.end));
+      const d0 = Math.abs(x - x0);
+      const d1 = Math.abs(x - x1);
+      // Blocks too narrow for two edges move as a whole.
+      if (x1 - x0 >= 14 && Math.min(d0, d1) <= EDGE_PX) return { cue, mode: d0 <= d1 ? "start" : "end" };
+      if (!body && x >= x0 && x <= x1) body = cue;
+    }
+    return body ? { cue: body, mode: "move" } : null;
+  };
+  const setCursor = (el: HTMLElement, hit: { mode: DragMode } | null) => {
+    el.style.cursor = drag.current
+      ? drag.current.mode === "move"
+        ? "grabbing"
+        : "ew-resize"
+      : !hit
+        ? ""
+        : hit.mode === "move"
+          ? "grab"
+          : "ew-resize";
+  };
+  const dragTo = (clientX: number) => {
+    const d = drag.current!;
+    const r = canvas.current!.getBoundingClientRect();
+    const dt = ((clientX - d.x0) / r.width) * (v1 - v0);
+    const { start, end } = d.from;
+    let s = start;
+    let e = end;
+    if (d.mode === "start") s = Math.max(0, Math.min(start + dt, end - MIN_CUE));
+    else if (d.mode === "end") e = Math.max(end + dt, start + MIN_CUE);
+    else {
+      const k = Math.max(dt, -start);
+      s = start + k;
+      e = end + k;
+    }
+    if (s !== d.to.start || e !== d.to.end) {
+      d.to = { start: s, end: e };
+      dragVersion.current++;
+    }
+  };
+  const endDrag = () => {
+    drag.current = null;
+    dragVersion.current++;
+  };
+
   return (
     <div
       className={`${TIMELINE} ${live ? "cursor-default" : ""}`}
@@ -282,10 +350,39 @@ export function Timeline({
       aria-valuetext={clock(time)}
       onPointerDown={(e) => {
         e.currentTarget.setPointerCapture(e.pointerId);
+        const hit = hitCue(e);
+        if (hit) {
+          const from = { start: hit.cue.start, end: hit.cue.end };
+          drag.current = { from, to: { ...from }, mode: hit.mode, x0: e.clientX };
+          dragVersion.current++;
+          setCursor(e.currentTarget, null);
+          return;
+        }
         seekAt(e.clientX);
       }}
-      onPointerMove={(e) => e.buttons === 1 && seekAt(e.clientX)}
+      onPointerMove={(e) => {
+        if (drag.current) dragTo(e.clientX);
+        else if (e.buttons === 1) seekAt(e.clientX);
+        else setCursor(e.currentTarget, hitCue(e));
+      }}
+      onPointerUp={(e) => {
+        const d = drag.current;
+        if (!d) return;
+        dragTo(e.clientX);
+        endDrag();
+        if (Math.abs(d.to.start - d.from.start) >= 0.01 || Math.abs(d.to.end - d.from.end) >= 0.01) {
+          onCueTime?.(d.from, d.to);
+        } else seekAt(e.clientX); // a plain click still seeks
+        setCursor(e.currentTarget, hitCue(e));
+      }}
+      onPointerCancel={endDrag}
       onKeyDown={(e) => {
+        if (drag.current && e.key === "Escape") {
+          endDrag();
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
         if (live) return;
         if (e.key === "ArrowRight") onSeek(Math.min(v1, time + 5));
         else if (e.key === "ArrowLeft") onSeek(Math.max(v0, time - 5));
@@ -315,6 +412,15 @@ function spanOf(range: TimeRange | null, editing: boolean, total: number): [numb
 }
 
 const NO_CUTS: TimeRange[] = [];
+
+/** A caption block's times, file seconds. */
+type CueSpan = { start: number; end: number };
+type DragMode = "start" | "end" | "move";
+type CueDrag = { from: CueSpan; to: CueSpan; mode: DragMode; x0: number };
+
+/** Grab zone at a caption block's edges, CSS px; shortest block while dragged, seconds. */
+const EDGE_PX = 6;
+const MIN_CUE = 0.05;
 
 /** How long the timeline takes to zoom to the trim and back, ms. */
 const ZOOM_MS = 260;

@@ -1,7 +1,7 @@
 import type { Word } from "../engine";
 
 /** Subtitle files that can be opened in place of a transcription. */
-export const SUBTITLE_EXTS = [".srt", ".vtt"];
+export const SUBTITLE_EXTS = [".srt", ".vtt", ".ass", ".ssa", ".sbv", ".lrc", ".ttml", ".dfxp"];
 
 export const isSubtitle = (name: string) => SUBTITLE_EXTS.some((e) => name.toLowerCase().endsWith(e));
 
@@ -32,30 +32,22 @@ const clean = (s: string) =>
     .replace(/&(amp|lt|gt|quot|apos|nbsp);/g, (_, e: string) => ENTITIES[e])
     .replace(/&(lrm|rlm);|[‎‏]/g, "");
 
+type RawCue = { start: number; end: number; text: string };
+
 /**
- * Words with times from an SRT or VTT file. Each cue's words share its time
- * in proportion to their length. Throws a readable message when the file
- * holds no cues.
+ * Words with times from cues. Each cue's words share its time in proportion
+ * to their length; the first word of a cue is marked. Overlapping cues are
+ * pushed back so words run forward. Throws when there is nothing to read.
  */
-export function parseSubtitles(text: string): Word[] {
+function cuesToWords(raw: RawCue[]): Word[] {
   const cues: { start: number; end: number; tokens: string[] }[] = [];
-  const blocks = text.replace(/^﻿/, "").replace(/\r\n?/g, "\n").split(/\n[ \t]*\n/);
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    const at = lines.findIndex((l) => ARROW.test(l));
-    if (at < 0) continue; // Header, NOTE, STYLE or a stray line.
-    const t = lines[at].match(ARROW)!;
-    const start = seconds(t[1], t[2], t[3], t[4]);
-    const end = seconds(t[5], t[6], t[7], t[8]);
+  for (const { start, end, text } of raw) {
     // Dialogue dashes and music notes are not words.
-    const tokens = clean(lines.slice(at + 1).join(" "))
-      .split(/\s+/)
-      .filter((w) => w && !/^[-–—♪♫]+$/.test(w));
+    const tokens = text.split(/\s+/).filter((w) => w && !/^[-–—♪♫]+$/.test(w));
     if (tokens.length && end > start) cues.push({ start, end, tokens });
   }
   if (!cues.length) throw new Error("Bu dosyada okunabilir altyazı bulunamadı.");
 
-  // Words must run forward in time: overlapping cues are pushed back.
   cues.sort((a, b) => a.start - b.start);
   const words: Word[] = [];
   let last = 0;
@@ -73,4 +65,139 @@ export function parseSubtitles(text: string): Word[] {
     last = hi;
   }
   return words;
+}
+
+const norm = (text: string) => text.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+const BLANK = /\n[ \t]*\n/;
+
+function srtCues(text: string): RawCue[] {
+  const out: RawCue[] = [];
+  for (const block of norm(text).split(BLANK)) {
+    const ls = block.split("\n");
+    const at = ls.findIndex((l) => ARROW.test(l));
+    if (at < 0) continue; // Header, NOTE, STYLE or a stray line.
+    const t = ls[at].match(ARROW)!;
+    out.push({ start: seconds(t[1], t[2], t[3], t[4]), end: seconds(t[5], t[6], t[7], t[8]), text: clean(ls.slice(at + 1).join(" ")) });
+  }
+  return out;
+}
+
+// "0:00:01.000,0:00:03.000"
+const SBV_ARROW = new RegExp(`^\\s*${TIME.source}\\s*,\\s*${TIME.source}\\s*$`);
+
+function sbvCues(text: string): RawCue[] {
+  const out: RawCue[] = [];
+  for (const block of norm(text).split(BLANK)) {
+    const ls = block.trim().split("\n");
+    const t = ls[0]?.match(SBV_ARROW);
+    if (t) out.push({ start: seconds(t[1], t[2], t[3], t[4]), end: seconds(t[5], t[6], t[7], t[8]), text: clean(ls.slice(1).join(" ")) });
+  }
+  return out;
+}
+
+/** "H:MM:SS.cc" of an ASS file. */
+const assTime = (s: string) => {
+  const m = s.trim().match(/^(\d+):(\d{1,2}):(\d{1,2})(?:[.,](\d+))?$/);
+  return m ? seconds(m[1], m[2], m[3], m[4]) : NaN;
+};
+
+function assCues(text: string): RawCue[] {
+  const out: RawCue[] = [];
+  let events = false;
+  let col = { start: 1, end: 2, text: 9, n: 10 };
+  for (const line of norm(text).split("\n")) {
+    const l = line.trim();
+    if (/^\[.*\]$/.test(l)) events = /^\[events\]$/i.test(l);
+    else if (!events) continue;
+    else if (/^format:/i.test(l)) {
+      const names = l.slice(7).split(",").map((n) => n.trim().toLowerCase());
+      const at = (n: string, d: number) => (names.includes(n) ? names.indexOf(n) : d);
+      col = { start: at("start", 1), end: at("end", 2), text: at("text", names.length - 1), n: names.length };
+    } else if (/^dialogue:/i.test(l)) {
+      // Text is the last column and may hold commas.
+      const f = l.slice(9).split(",");
+      const body = [...f.slice(0, col.n - 1), f.slice(col.n - 1).join(",")];
+      const start = assTime(body[col.start] ?? "");
+      const end = assTime(body[col.end] ?? "");
+      const t = (body[col.text] ?? "").replace(/(?<!\\)\{[^}]*\}/g, "").replace(/\\[Nnh]/g, " ").replace(/\\([{}])/g, "$1");
+      if (!isNaN(start) && !isNaN(end)) out.push({ start, end, text: t });
+    }
+  }
+  return out;
+}
+
+/** Lines "[mm:ss.xx]text", with several tags allowed; a line ends where the next starts. */
+function lrcCues(text: string): RawCue[] {
+  const stamps: { t: number; text: string }[] = [];
+  for (const line of norm(text).split("\n")) {
+    const tags = [...line.matchAll(/\[(\d+):(\d{1,2})(?:[.:](\d{1,3}))?\]/g)];
+    if (!tags.length) continue; // Metadata such as [ar:...].
+    const t = clean(line.replace(/\[[^\]]*\]/g, ""));
+    for (const m of tags) stamps.push({ t: seconds("0", m[1], m[2], m[3]), text: t });
+  }
+  stamps.sort((a, b) => a.t - b.t);
+  const out: RawCue[] = [];
+  stamps.forEach((s, i) => {
+    if (s.text.trim()) out.push({ start: s.t, end: i + 1 < stamps.length ? stamps[i + 1].t : s.t + 4, text: s.text });
+  });
+  return out;
+}
+
+/** TTML time: clock ("00:00:01.500", "00:00:01:12" frames) or offset ("12.5s", "1500ms"). */
+function ttmlTime(v: string | null | undefined, fps: number): number | null {
+  if (!v) return null;
+  const s = v.trim();
+  let m = s.match(/^(\d+):(\d{2}):(\d{2})(?:[.,](\d+)|:(\d+)(?:\.\d+)?)?$/);
+  if (m) return seconds(m[1], m[2], m[3], m[4]) + (m[5] ? +m[5] / fps : 0);
+  m = s.match(/^(\d+(?:\.\d+)?)(h|ms|m|s|f|t)?$/);
+  if (!m) return null;
+  const unit = { h: 3600, m: 60, s: 1, ms: 0.001, f: 1 / fps, t: 1e-7 }[(m[2] ?? "s") as "h"];
+  return +m[1] * unit;
+}
+
+function ttmlCues(text: string): RawCue[] {
+  const fps = +(text.match(/ttp:frameRate\s*=\s*["'](\d+(?:\.\d+)?)/)?.[1] ?? 25) || 25;
+  const ps: { attr: (n: string) => string | null; text: string }[] = [];
+  if (typeof DOMParser !== "undefined") {
+    const doc = new DOMParser().parseFromString(text, "application/xml");
+    const flat = (n: Node): string =>
+      n.nodeType === 3 ? (n.textContent ?? "") : n.nodeName.replace(/^.*:/, "") === "br" ? " " : [...n.childNodes].map(flat).join("");
+    if (!doc.getElementsByTagName("parsererror").length) {
+      for (const p of Array.from(doc.getElementsByTagName("*")).filter((e) => e.localName === "p"))
+        ps.push({ attr: (n) => p.getAttribute(n), text: flat(p) });
+    }
+  }
+  if (!ps.length) {
+    for (const m of text.matchAll(/<(?:\w+:)?p\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?p>/g)) {
+      const attrs = m[1];
+      ps.push({
+        attr: (n) => attrs.match(new RegExp(`(?:^|\\s)(?:\\w+:)?${n}\\s*=\\s*["']([^"']*)["']`))?.[1] ?? null,
+        text: m[2].replace(/<(?:\w+:)?br\s*\/?>/gi, " ").replace(/<[^>]*>/g, ""),
+      });
+    }
+  }
+  const out: RawCue[] = [];
+  for (const p of ps) {
+    const start = ttmlTime(p.attr("begin"), fps);
+    const dur = ttmlTime(p.attr("dur"), fps);
+    const end = ttmlTime(p.attr("end"), fps) ?? (start !== null && dur !== null ? start + dur : null);
+    if (start !== null && end !== null) out.push({ start, end, text: clean(p.text) });
+  }
+  return out;
+}
+
+/**
+ * Words with times from a subtitle file: SRT or VTT, and by the file name's
+ * extension ASS/SSA, SBV, LRC, TTML/DFXP. Throws a readable message when the
+ * file holds no cues.
+ */
+export function parseSubtitles(text: string, name = ""): Word[] {
+  const ext = name.toLowerCase().match(/\.[a-z0-9]+$/)?.[0];
+  const read =
+    ext === ".ass" || ext === ".ssa" ? assCues
+    : ext === ".sbv" ? sbvCues
+    : ext === ".lrc" ? lrcCues
+    : ext === ".ttml" || ext === ".dfxp" ? ttmlCues
+    : srtCues;
+  return cuesToWords(read(text));
 }
