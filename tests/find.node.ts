@@ -36,6 +36,17 @@ check("regex: $& ve $$", text(replaceMatches(w, findMatches(w, "kedi", { regex: 
 check("düz: $1 olduğu gibi kalır", text(replaceMatches(w, findMatches(w, "kedi"), "$1")).includes(" $1 "));
 check("düz: büyük harf korunur", text(replaceMatches(w, findMatches(w, "alim"), "veli")).includes("Veli"));
 
+// JavaScript folds I with i; Turkish pairs İ with i and I with ı.
+check("regex: istanbul İstanbul'u bulur", findMatches(w, "istanbul", { regex: true }).length === 1);
+check("regex: İSTANBUL da bulur", findMatches(w, "İSTANBUL", { regex: true }).length === 1);
+const dotless: Word[] = [{ text: "IŞIK", start: 0, end: 1 }];
+check("regex: ışık IŞIK'ı bulur", findMatches(dotless, "ışık", { regex: true }).length === 1);
+check("regex: işik IŞIK'ı bulmaz", findMatches(dotless, "işik", { regex: true }).length === 0);
+check("regex: İngilizcede I = i", findMatches(dotless, "işik", { regex: true }, "en").length === 1 && findMatches([{ text: "Ink", start: 0, end: 1 }], "ink", { regex: true }, "en").length === 1);
+const IST = "(ist)anbul";
+const ist = replaceMatches(w, findMatches(w, IST, { regex: true }), "$1", "tr", IST);
+check("regex: grup yazıldığı gibi gelir", text(ist).startsWith("İst'da"), text(ist));
+
 if (failed) {
   console.log(`\n${failed} test başarısız`);
   process.exit(1);

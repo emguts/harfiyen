@@ -24,11 +24,17 @@ const OPTIONS: Option<CheckProfileId>[] = CHECK_PROFILES.map((p) => ({
 }));
 
 const FIXES_KEY = "harfiyen.fixes";
+// The fixes there were when the choice was saved: one added since is on until it is turned off.
+const FIXES_KNOWN_KEY = "harfiyen.fixesKnown";
+// What there was before FIXES_KNOWN_KEY was kept.
+const FIRST_FIXES: FixId[] = ["spaces", "punct", "capital", "overlap", "short", "gap"];
 
 const loadFixes = (): FixId[] => {
   try {
     const v = JSON.parse(localStorage.getItem(FIXES_KEY) ?? "null");
-    if (Array.isArray(v)) return FIXES.map((f) => f.id).filter((id) => v.includes(id));
+    const known = JSON.parse(localStorage.getItem(FIXES_KNOWN_KEY) ?? "null");
+    const seen: FixId[] = Array.isArray(known) ? known : FIRST_FIXES;
+    if (Array.isArray(v)) return FIXES.map((f) => f.id).filter((id) => v.includes(id) || !seen.includes(id));
   } catch {
     // Not remembered.
   }
@@ -84,6 +90,7 @@ export function CheckSection({
     setFixIds(next);
     try {
       localStorage.setItem(FIXES_KEY, JSON.stringify(next));
+      localStorage.setItem(FIXES_KNOWN_KEY, JSON.stringify(FIXES.map((f) => f.id)));
     } catch {
       // The choice still holds for now.
     }

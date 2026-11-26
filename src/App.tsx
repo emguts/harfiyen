@@ -2663,7 +2663,8 @@ export function App() {
             range={trimming ? trimDraft : trim}
             onRange={trimming ? setTrimDraft : undefined}
             cuts={cuts}
-            onCueTime={editable ? onTimelineCueTime : undefined}
+            // Not while the dub's times are shown: the blocks then are not where the words are.
+            onCueTime={editable && !dubTimed ? onTimelineCueTime : undefined}
             shots={shotCuts}
           />
         ) : (

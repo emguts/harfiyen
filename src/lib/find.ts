@@ -59,9 +59,9 @@ function ranges(text: string, query: string, opts: FindOptions, lang: string): [
   const out: [number, number][] = [];
   const keep = (from: number, to: number) => !opts.wholeWord || (!isWordChar(text[from - 1]) && !isWordChar(text[to]));
   if (opts.regex) {
-    const re = compileQuery(query, true);
+    const re = compileQuery(dotted(query, lang), true);
     if (!(re instanceof RegExp)) return out;
-    for (const m of text.matchAll(re)) {
+    for (const m of dotted(text, lang).matchAll(re)) {
       const from = m.index ?? 0;
       const to = from + m[0].length;
       if (to > from && keep(from, to)) out.push([from, to]);
@@ -105,19 +105,28 @@ export function findMatches(words: Word[], query: string, opts: FindOptions | bo
   return out;
 }
 
-/** `$1`, `$&` and `$$` in a regex replacement, filled from the hit at `from`. */
-function expand(text: string, from: number, query: string, replacement: string): string {
+/**
+ * Turkish and Azerbaijani I's, in a form a case-insensitive RegExp folds as these languages do: İ is
+ * the capital of i and I that of ı, where JavaScript pairs I with i. One letter for one, so offsets
+ * stay those of the original text.
+ */
+const dotted = (s: string, lang: string) => (/^(tr|az)/i.test(lang) ? s.replace(/İ/g, "i").replace(/I/g, "ı") : s);
+
+/** `$1`, `$&` and `$$` in a regex replacement, filled from the hit at `from` (with the text as written). */
+function expand(text: string, from: number, query: string, replacement: string, lang: string): string {
   let re: RegExp;
   try {
-    re = new RegExp(query, "iuy");
+    re = new RegExp(dotted(query, lang), "iuyd");
   } catch {
     return replacement;
   }
   re.lastIndex = from;
-  const m = re.exec(text);
-  if (!m) return replacement;
+  const m = re.exec(dotted(text, lang));
+  if (!m?.indices) return replacement;
+  const at = m.indices;
+  const group = (k: number) => (at[k] ? text.slice(at[k][0], at[k][1]) : "");
   return replacement.replace(/\$(\$|&|\d{1,2})/g, (all, g: string) =>
-    g === "$" ? "$" : g === "&" ? m[0] : +g < m.length ? (m[+g] ?? "") : all,
+    g === "$" ? "$" : g === "&" ? group(0) : +g < m.length ? group(+g) : all,
   );
 }
 
@@ -163,7 +172,7 @@ export function replaceMatches(
     let at = starts[first];
     let next = "";
     for (const m of g) {
-      const r = regex === undefined ? rep : squash(expand(text, m.from, regex, replacement));
+      const r = regex === undefined ? rep : squash(expand(text, m.from, regex, replacement, lang));
       next += text.slice(at, m.from) + keepCapital(text.slice(m.from, m.to), r, lang);
       at = m.to;
     }
