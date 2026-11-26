@@ -58,7 +58,7 @@ import { Timeline, TIMELINE } from "./components/Timeline";
 import { Transcript } from "./components/Transcript";
 import { Viewer } from "./components/Viewer";
 import type { DecodeOptions, DecodingMethod, LangChoice, SpeechLang, Word } from "./engine";
-import { buildCues } from "./lib/cues";
+import { buildCues, importedCues } from "./lib/cues";
 import { replaceRange } from "./lib/edit";
 import { retime, shiftAll, shiftSpan } from "./lib/timing";
 import {
@@ -1012,6 +1012,13 @@ export function App() {
       ),
     [captionWords, censor, settings.preset],
   );
+  /** The subtitles SRT/VTT export would write, for the quality check. */
+  const checkedCues = useMemo(() => {
+    const w = censorWords(captionWords, censor, false);
+    if (!w.length) return null;
+    const all = importedCues(w) ?? buildCues(w);
+    return trim ? all.filter((c) => c.end > trim.start && c.start < trim.end) : all;
+  }, [captionWords, censor, trim]);
   const translationStale = useMemo(
     () => !!translation && translation.source !== sourceKey(words),
     [translation, words],
@@ -2483,6 +2490,8 @@ export function App() {
           langIssue={langIssue}
           captionLang={lang}
           onShiftAll={editable ? onShiftAll : null}
+          checkCues={editable ? checkedCues : null}
+          onSeek={player.seek}
           jumpCut={jumpCut}
           onJumpCut={changeJumpCut}
           jumpCutUnavailable={jumpCutUnavailable}

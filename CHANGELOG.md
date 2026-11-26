@@ -17,6 +17,9 @@ Yeni sürümler en üstte.
   kelimeleri `[metin, başlangıç, bitiş, konuşmacı?]` dizileri olarak döndürür; 790 kelimelik bir transkript 60 bin
   karakterden (kesiliyordu) 17 bine indi. Araç sonuçları yalnızca ilk 15 satırı önizler, sunucu talimatları araçların
   olağan sırasını anlatır.
+- **Altyazı denetimi:** **Metin** sekmesindeki yeni bölüm, dışa aktarılacak altyazıları okuma hızına (saniyedeki
+  karakter), süreye, satır uzunluğuna ve altyazılar arası boşluğa göre denetler. Standart, Rahat ve Çocuk kuralları
+  seçilebilir; sorunlu satıra tıklayınca oynatıcı oraya gider.
 
 ## v0.6.0 (7 Kasım 2026)
 

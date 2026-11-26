@@ -1,5 +1,6 @@
 import { useMemo, useState, type ComponentProps, type RefObject } from "react";
 import type { CaptionSettings } from "../captions/style";
+import type { Cue } from "../lib/cues";
 import type { JumpCut } from "../lib/cuts";
 import type { GroundPreview } from "../lib/groundPreview";
 import type { DecodingMethod, LangChoice } from "../engine";
@@ -16,6 +17,7 @@ import { DubPanel } from "./DubPanel";
 import { SceneStudio } from "./SceneStudio";
 import { JumpCutSection, type JumpCutSummary } from "./JumpCutSection";
 import { SpeakersSection } from "./SpeakersSection";
+import { CheckSection } from "./CheckSection";
 import { TimingSection } from "./TimingSection";
 import { VideoLang } from "./VideoLang";
 import { Progress } from "./Indicators";
@@ -114,6 +116,8 @@ export function Inspector({
   onVocals,
   langIssue,
   onShiftAll,
+  checkCues,
+  onSeek,
   jumpCut,
   onJumpCut,
   jumpCutUnavailable,
@@ -199,6 +203,10 @@ export function Inspector({
   langIssue: string | null;
   /** Moves every caption by `seconds`; null when there is nothing to move. */
   onShiftAll: ((seconds: number) => void) | null;
+  /** The subtitles export would write, for the quality check; null without a transcript. */
+  checkCues: Cue[] | null;
+  /** Moves the player to a time, seconds. */
+  onSeek: (t: number) => void;
   jumpCut: JumpCut;
   onJumpCut: (j: JumpCut) => void;
   /** Why the quiet cannot be cut now; null when it can. */
@@ -375,6 +383,7 @@ export function Inspector({
               )}
             </Section>
             <TimingSection onShiftAll={onShiftAll} />
+            <CheckSection cues={checkCues} speakers={speakers.speakers?.names} onSeek={onSeek} />
             <JumpCutSection
               value={jumpCut}
               onChange={onJumpCut}

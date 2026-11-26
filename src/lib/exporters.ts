@@ -3,7 +3,7 @@ import { buildCues, cueText, type Cue } from "./cues";
 import { stamp } from "./format";
 
 /** Split a cue into at most two balanced lines for subtitles. */
-function twoLines(text: string, max = 42): string {
+export function twoLines(text: string, max = 42): string {
   if (text.length <= max) return text;
   const mid = text.length / 2;
   let best = -1;
@@ -20,7 +20,7 @@ const speakerOf = (c: Cue) => c.words[0]?.speaker;
  * The name before a cue's text where its speaker takes over from another; "" otherwise.
  * `speakers` (here and below): the speakers' names, when they were told apart (the words carry `speaker`).
  */
-function lead(cues: Cue[], i: number, speakers?: string[]): string {
+export function lead(cues: Cue[], i: number, speakers?: string[]): string {
   const s = speakerOf(cues[i]);
   if (!speakers || s === undefined || (i > 0 && speakerOf(cues[i - 1]) === s)) return "";
   return `${speakers[s]}: `;
