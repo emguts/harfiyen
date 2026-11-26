@@ -2,6 +2,12 @@
 
 Yeni sürümler en üstte.
 
+## v0.7.2 (26 Kasım 2026)
+
+- **Oynatırken daha az ekran kartı:** Zaman çizelgesi her karede baştan çiziliyordu; artık yalnız oynatma çizgisi
+  çiziliyor, dalga formu ve altyazı blokları değişince yenileniyor. 1080p video oynatırken ekran kartı kullanımı
+  ölçümde %22'den %7'ye indi.
+
 ## v0.7.1 (26 Kasım 2026)
 
 - **Çerçeveli fotoğraf:** Sahne sekmesinde Medya seçiliyken fotoğraf için yeni **Çerçeve** görünümü var. Fotoğrafın

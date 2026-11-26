@@ -177,84 +177,28 @@ export function Timeline({
     const font = css.fontFamily || "system-ui, sans-serif";
     const still =matchMedia("(prefers-reduced-motion: reduce)");
 
-    const draw = () => {
-      raf = requestAnimationFrame(draw);
-      const p = props.current;
-      const dpr = window.devicePixelRatio || 1;
-      const w = c.clientWidth;
-      const h = c.clientHeight;
-      if (!w || !h) return;
+    // The timeline less its playhead, kept between frames.
+    const layer = new OffscreenCanvas(1, 1);
+    const lg = layer.getContext("2d")!;
+    let lastLayerKey = "";
 
-      shown += (p.decoded - shown) * 0.12;
-      if (Math.abs(p.decoded - shown) < 0.005) shown = p.decoded;
-      const t = p.media && !p.live ? p.media.currentTime : p.time;
-      const now = performance.now();
-
-      const target = p.zoomed ?? spanOf(p.range, p.editing, p.total);
-      const mode = `${p.editing}|${p.range?.start}|${p.range?.end}`;
-      if (!view || p.total !== lastTotal || still.matches) zoom = null;
-      else if (mode !== lastMode && (view[0] !== target[0] || view[1] !== target[1])) {
-        zoom = { from: view, to: target, at: now };
-      }
-      lastMode = mode;
-      lastTotal = p.total;
-      if (zoom) {
-        const k = Math.min(1, (now - zoom.at) / ZOOM_MS);
-        const e = 1 - Math.pow(1 - k, 3);
-        view = [zoom.from[0] + (zoom.to[0] - zoom.from[0]) * e, zoom.from[1] + (zoom.to[1] - zoom.from[1]) * e];
-        if (k >= 1) zoom = null;
-      } else view = target;
-
-      const dg = drag.current;
-      const key = p.live
-        ? `live${now}`
-        : `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${t}|${p.peaks.length}|${p.total}|${p.cuesVersion}|${p.range?.start}|${p.range?.end}|${p.editing}|${view[0]}|${view[1]}|${p.cutsVersion}|${p.shots.length}|${p.cues.indexOf(p.selectedCue as Cue)}`;
-      if (key === lastKey) return;
-      lastKey = key;
-
-      if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
-        c.width = Math.round(w * dpr);
-        c.height = Math.round(h * dpr);
-      }
-      g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      g.clearRect(0, 0, w, h);
-
-      // Tall enough: the bars sit between the captions' text strip and the ruler; short (phones), over the whole height.
-      const roomy = h >= 56 && !p.live;
+    /** Everything but the playhead, on `g`. Drawn again only when it changes, not on every frame while playing. */
+    const paintStatic = (
+      g: OffscreenCanvasRenderingContext2D,
+      p: typeof props.current,
+      w: number,
+      h: number,
+      t: number,
+      view: [number, number],
+      dg: CueDrag | null,
+    ) => {
+      const roomy = h >= 56;
       const waveTop = roomy ? LABEL_PX : 4;
       const waveH = h - waveTop - (roomy ? 12 : 10);
       const mid = waveTop + waveH / 2;
       const bar = 2;
       const step = 3;
       const amp = (peak: number) => Math.max(1, Math.min(1, Math.sqrt(peak)) * (waveH / 2 - 2));
-      const drawBar = (x: number, a: number) => {
-        g.beginPath();
-        g.roundRect(x, mid - a, bar, a * 2, 1);
-        g.fill();
-      };
-
-      if (p.live) {
-        // Voice-memo strip: 0.1 s per bar, newest on the right.
-        const m = p.live;
-        const elapsed = (now - m.startedAt) / 1000;
-        const pps = step / m.chunkSeconds;
-        const offset = Math.min(0, w - 8 - elapsed * pps);
-        g.fillStyle = C.wave;
-        const first = Math.max(0, Math.floor(-offset / step) - 1);
-        for (let i = first; i < m.peaks.length; i++) {
-          const x = offset + i * step;
-          if (x > w) break;
-          // The newest bar eases in instead of popping.
-          const age = elapsed - (i + 1) * m.chunkSeconds;
-          const grow = Math.min(1, Math.max(0.2, 1 + age / 0.12));
-          drawBar(x, amp(m.peaks[i]) * grow);
-        }
-        const head = Math.min(w - 6, offset + elapsed * pps);
-        g.fillStyle = C.rec;
-        g.fillRect(head, 2, 2, h - 4);
-        return;
-      }
-
       const [v0, v1] = view;
       const span = v1 - v0;
       /** x of a file time in the span shown. */
@@ -308,13 +252,20 @@ export function Timeline({
       const onRegion = regions.find((r) => r.on);
 
       const known = p.peaks.length * PEAK_STEP;
+      // One path per colour, filled once: hundreds of separate fills were the costly part of a frame.
+      const paths = new Map<string, Path2D>();
+      const addBar = (style: string, x: number, y: number, bw: number, bh: number, r: number) => {
+        let path = paths.get(style);
+        if (!path) paths.set(style, (path = new Path2D()));
+        if (r) path.roundRect(x, y, bw, bh, r);
+        else path.rect(x, y, bw, bh);
+      };
       for (let x = 0; x < w; x += step) {
         const t0 = v0 + (x / w) * span;
         const t1 = v0 + ((x + step) / w) * span;
         // Not read yet (nor transcribed): a flat line.
         if (t0 >= known) {
-          g.fillStyle = C.empty;
-          g.fillRect(x, mid - 0.5, bar, 1);
+          addBar(C.empty, x, mid - 0.5, bar, 1, 0);
           continue;
         }
         let pk = 0;
@@ -324,8 +275,12 @@ export function Timeline({
         const done = t1 > p.doneFrom && t0 < shown;
         const played = x < playX;
         const inOn = !!onRegion && x + bar > onRegion.x0 && x < onRegion.x1;
-        g.fillStyle = inOn && done ? C.cueOn : done ? (played ? C.played : C.wave) : played ? C.pendingPlayed : C.pending;
-        drawBar(x, Math.max(1, amp(pk)));
+        const a = Math.max(1, amp(pk));
+        addBar(inOn && done ? C.cueOn : done ? (played ? C.played : C.wave) : played ? C.pendingPlayed : C.pending, x, mid - a, bar, a * 2, 1);
+      }
+      for (const [style, path] of paths) {
+        g.fillStyle = style;
+        g.fill(path);
       }
 
       // Each caption's text along its top and its number and length along its bottom, where there is room.
@@ -396,6 +351,102 @@ export function Timeline({
         g.fillRect(rx0, 0, rx1 - rx0, 2);
         g.fillRect(rx0, h - 2, rx1 - rx0, 2);
       }
+    };
+
+    const draw = () => {
+      raf = requestAnimationFrame(draw);
+      const p = props.current;
+      const dpr = window.devicePixelRatio || 1;
+      const w = c.clientWidth;
+      const h = c.clientHeight;
+      if (!w || !h) return;
+
+      shown += (p.decoded - shown) * 0.12;
+      if (Math.abs(p.decoded - shown) < 0.005) shown = p.decoded;
+      const t = p.media && !p.live ? p.media.currentTime : p.time;
+      const now = performance.now();
+
+      const target = p.zoomed ?? spanOf(p.range, p.editing, p.total);
+      const mode = `${p.editing}|${p.range?.start}|${p.range?.end}`;
+      if (!view || p.total !== lastTotal || still.matches) zoom = null;
+      else if (mode !== lastMode && (view[0] !== target[0] || view[1] !== target[1])) {
+        zoom = { from: view, to: target, at: now };
+      }
+      lastMode = mode;
+      lastTotal = p.total;
+      if (zoom) {
+        const k = Math.min(1, (now - zoom.at) / ZOOM_MS);
+        const e = 1 - Math.pow(1 - k, 3);
+        view = [zoom.from[0] + (zoom.to[0] - zoom.from[0]) * e, zoom.from[1] + (zoom.to[1] - zoom.from[1]) * e];
+        if (k >= 1) zoom = null;
+      } else view = target;
+
+      const dg = drag.current;
+      if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+        c.width = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
+      }
+
+      if (p.live) {
+        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        g.clearRect(0, 0, w, h);
+        const waveTop = 4;
+        const waveH = h - waveTop - 10;
+        const mid = waveTop + waveH / 2;
+        const bar = 2;
+        const step = 3;
+        const amp = (peak: number) => Math.max(1, Math.min(1, Math.sqrt(peak)) * (waveH / 2 - 2));
+        const drawBar = (x: number, a: number) => {
+          g.beginPath();
+          g.roundRect(x, mid - a, bar, a * 2, 1);
+          g.fill();
+        };
+
+          // Voice-memo strip: 0.1 s per bar, newest on the right.
+          const m = p.live;
+          const elapsed = (now - m.startedAt) / 1000;
+          const pps = step / m.chunkSeconds;
+          const offset = Math.min(0, w - 8 - elapsed * pps);
+          g.fillStyle = C.wave;
+          const first = Math.max(0, Math.floor(-offset / step) - 1);
+          for (let i = first; i < m.peaks.length; i++) {
+            const x = offset + i * step;
+            if (x > w) break;
+            // The newest bar eases in instead of popping.
+            const age = elapsed - (i + 1) * m.chunkSeconds;
+            const grow = Math.min(1, Math.max(0.2, 1 + age / 0.12));
+            drawBar(x, amp(m.peaks[i]) * grow);
+          }
+          const head = Math.min(w - 6, offset + elapsed * pps);
+          g.fillStyle = C.rec;
+          g.fillRect(head, 2, 2, h - 4);
+          return;
+      }
+
+      const [v0, v1] = view;
+      const playX = ((t - v0) / (v1 - v0)) * w;
+      // What the picture under the playhead depends on: the bars it has passed (one every 3 px) and the
+      // captions being heard. While playing these change a few times a second, the playhead every frame.
+      let on = "";
+      if (!dg) p.cues.forEach((cue, n) => void (t >= cue.start && t < cue.end && (on += `${n},`)));
+      const layerKey = `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${Math.floor(playX / 3)}|${on}|${p.peaks.length}|${p.total}|${p.cuesVersion}|${p.range?.start}|${p.range?.end}|${p.editing}|${v0}|${v1}|${p.cutsVersion}|${p.shots.length}|${p.cues.indexOf(p.selectedCue as Cue)}`;
+      const key = `${layerKey}|${t}|${!!p.media}`;
+      if (key === lastKey) return;
+      lastKey = key;
+      if (layerKey !== lastLayerKey) {
+        lastLayerKey = layerKey;
+        if (layer.width !== c.width || layer.height !== c.height) {
+          layer.width = c.width;
+          layer.height = c.height;
+        }
+        lg.setTransform(dpr, 0, 0, dpr, 0, 0);
+        lg.clearRect(0, 0, w, h);
+        paintStatic(lg, p, w, h, t, [v0, v1], dg);
+      }
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.clearRect(0, 0, c.width, c.height);
+      g.drawImage(layer, 0, 0);
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       if (t > 0 || p.media) {
         // Outside the span shown (a word outside the trim was clicked, say): held at the edge, faint.
