@@ -59,12 +59,9 @@ import { Transcript } from "./components/Transcript";
 import { Viewer } from "./components/Viewer";
 import type { DecodeOptions, DecodingMethod, LangChoice, SpeechLang, Word } from "./engine";
 import { buildCues, importedCues } from "./lib/cues";
-import { applyFixes, type FixId } from "./lib/fixes";
-import { CHECK_PROFILES, type CheckProfileId } from "./lib/subtitleCheck";
 import { replaceRange } from "./lib/edit";
 import { SideBySide } from "./components/SideBySide";
-import { offFrame, retime, shiftAll, shiftSpan, snapToFrames, spanAt } from "./lib/timing";
-import { joinAt, resetLines, splitAt, toggleBreak } from "./lib/lines";
+import { offFrame, shiftAll, snapToFrames } from "./lib/timing";
 import {
   alignText,
   applySpans,
@@ -96,7 +93,8 @@ import { useTabProgress } from "./lib/useTabProgress";
 import { shortCount, useStars } from "./lib/useStars";
 import { useSourceInfo } from "./lib/useSourceInfo";
 import { useWaveform } from "./lib/useWaveform";
-import { useShots } from "./lib/useShots";
+import { useAutoShots, useShots } from "./lib/useShots";
+import { useWordEdits } from "./lib/useWordEdits";
 import { snapToShots } from "./lib/shots";
 import { useLogo } from "./lib/logo";
 import { usePhoto } from "./lib/photo";
@@ -108,8 +106,6 @@ import { wordsIn } from "./lib/trim";
 import {
   bleepRanges,
   censorWords,
-  clearBleeps,
-  toggleWordsBleep,
 } from "./lib/bleep";
 import {
   DEFAULT_JUMP_CUT,
@@ -117,11 +113,6 @@ import {
   hasActiveCuts,
   keptLength,
   keptParts,
-  restoreAllCuts,
-  toggleAllFillers,
-  toggleAllGaps,
-  toggleGapCut,
-  toggleWordsCut,
   wordsOutside,
   wordsThrough,
   type JumpCut,
@@ -1014,22 +1005,16 @@ export function App() {
     () => censorWords(wordsOutside(dubTimed ?? liveWords, cuts), drawnCensor),
     [dubTimed, liveWords, cuts, drawnCensor],
   );
-  // Timeline blocks follow the grouping of the chosen caption style.
-  const groups = useMemo(
-    () =>
-      buildCues(
-        censorWords(captionWords, censor, false),
-        presetById(settings.preset).grouping,
-      ),
-    [captionWords, censor, settings.preset],
-  );
-  /** The subtitles SRT/VTT export would write, for the quality check. */
-  const checkedCues = useMemo(() => {
+  /** The subtitles SRT/VTT export would write: the timeline's regions, numbered as in the file. */
+  const subtitleLines = useMemo(() => {
     const w = censorWords(captionWords, censor, false);
-    if (!w.length) return null;
-    const all = importedCues(w) ?? buildCues(w);
-    return trim ? all.filter((c) => c.end > trim.start && c.start < trim.end) : all;
-  }, [captionWords, censor, trim]);
+    return importedCues(w) ?? buildCues(w);
+  }, [captionWords, censor]);
+  /** The same, within the trim, for the quality check. */
+  const checkedCues = useMemo(() => {
+    if (!subtitleLines.length) return null;
+    return trim ? subtitleLines.filter((c) => c.end > trim.start && c.start < trim.end) : subtitleLines;
+  }, [subtitleLines, trim]);
   const translationStale = useMemo(
     () => !!translation && translation.source !== sourceKey(words),
     [translation, words],
@@ -1073,23 +1058,7 @@ export function App() {
       resetBurn,
     ],
   );
-  // A caption block dragged on the timeline: its words follow (matched by time, as the blocks' indices differ from shown).
-  const onTimelineCueTime = useCallback(
-    (from: { start: number; end: number }, to: { start: number; end: number }) => {
-      const span = spanAt(shown, from.start, from.end);
-      if (!span) return;
-      const ds = to.start - from.start;
-      const de = to.end - from.end;
-      if (Math.abs(ds - de) < 0.001) commitWords(shiftSpan(shown, span.first, span.count, ds));
-      else commitWords(retime(shown, span.first, span.count, to.start, to.end));
-    },
-    [shown, commitWords],
-  );
-  const onEdit = useCallback(
-    (first: number, count: number, text: string) =>
-      commitWords(replaceRange(shown, first, count, text)),
-    [shown, commitWords],
-  );
+  const { onTimelineCueTime, onEdit, onToggleWords, onToggleBleep, onSplitLine, onMergeLine, onToggleBreak, onResetLines, onClearBleeps, onLinePos, onWordColor, onToggleGap, onFixSubtitles, previewFix, onToggleAllFillers, onToggleAllGaps, onRestoreManualCuts, onRetime, onShiftSpan } = useWordEdits(shown, commitWords, { jumpCut, lang, gapStart: span.start });
   // Side-by-side edits: the source and the translation each get their own undo entry, whatever is shown.
   const sideActive = sideBySide && !!translation;
   const onEditSource = useCallback(
@@ -1124,81 +1093,8 @@ export function App() {
     [job, translation, setTranslation, burner.state.status, resetBurn],
   );
   const canCutFromText = editable && !translated && !jumpCutUnavailable;
-  const onToggleWords = useCallback(
-    (indices: number[], force?: boolean) =>
-      commitWords(toggleWordsCut(shown, indices, jumpCut, force)),
-    [shown, jumpCut, commitWords],
-  );
   /** Censoring works on the spoken words: a translation has no sound of its own to bleep. */
   const canBleep = editable && !translated;
-  const onToggleBleep = useCallback(
-    (indices: number[], force?: boolean) =>
-      commitWords(toggleWordsBleep(shown, indices, force)),
-    [shown, commitWords],
-  );
-  // Lines split and merged by hand (words marked `cue`).
-  const onSplitLine = useCallback(
-    (index: number) => commitWords(splitAt(shown, index)),
-    [shown, commitWords],
-  );
-  const onMergeLine = useCallback(
-    (nextFirst: number) => commitWords(joinAt(shown, nextFirst)),
-    [shown, commitWords],
-  );
-  const onToggleBreak = useCallback(
-    (index: number) => commitWords(toggleBreak(shown, index)),
-    [shown, commitWords],
-  );
-  const onResetLines = useCallback(
-    () => commitWords(resetLines(shown)),
-    [shown, commitWords],
-  );
-  const onClearBleeps = useCallback(
-    () => commitWords(clearBleeps(shown)),
-    [shown, commitWords],
-  );
-  const onToggleGap = useCallback(
-    (index: number, force?: boolean) =>
-      commitWords(toggleGapCut(shown, index, jumpCut, force)),
-    [shown, jumpCut, commitWords],
-  );
-  const onFixSubtitles = useCallback(
-    (ids: FixId[], profileId: CheckProfileId) => {
-      const profile = CHECK_PROFILES.find((p) => p.id === profileId) ?? CHECK_PROFILES[0];
-      commitWords(applyFixes(shown, ids, profile, lang).words);
-    },
-    [shown, lang, commitWords],
-  );
-  const previewFix = useCallback(
-    (ids: FixId[], profileId: CheckProfileId) => {
-      const profile = CHECK_PROFILES.find((p) => p.id === profileId) ?? CHECK_PROFILES[0];
-      return Object.values(applyFixes(shown, ids, profile, lang).counts).reduce((a, b) => a + b, 0);
-    },
-    [shown, lang],
-  );
-  const onToggleAllFillers = useCallback(
-    () => commitWords(toggleAllFillers(shown, jumpCut)),
-    [shown, jumpCut, commitWords],
-  );
-  const onToggleAllGaps = useCallback(
-    () => commitWords(toggleAllGaps(shown, jumpCut, span.start)),
-    [shown, jumpCut, span.start, commitWords],
-  );
-  const onRestoreManualCuts = useCallback(
-    () => commitWords(restoreAllCuts(shown)),
-    [shown, commitWords],
-  );
-  // Hand-edited times: a line or a word placed or moved in what is shown.
-  const onRetime = useCallback(
-    (first: number, count: number, start: number, end: number) =>
-      commitWords(retime(shown, first, count, start, end)),
-    [shown, commitWords],
-  );
-  const onShiftSpan = useCallback(
-    (first: number, count: number, seconds: number) =>
-      commitWords(shiftSpan(shown, first, count, seconds)),
-    [shown, commitWords],
-  );
   /** Every caption moved: the transcript and its translation together, so they stay in step; one undo. */
   const onShiftAll = useCallback(
     (seconds: number) => {
@@ -1695,7 +1591,8 @@ export function App() {
   // Frame grid of a video source (exact average, e.g. 29.97002997; rounded only for display).
   const frameRate = sourceInfo?.video && sourceInfo.fps > 0 ? sourceInfo.fps : null;
   // Shot changes, looked for on request (every frame is decoded); subtitles near one can move onto it.
-  const shotFinder = useShots(job?.live || !sourceInfo?.video ? null : (job?.file ?? null));
+  const [autoShots, setAutoShots] = useAutoShots();
+  const shotFinder = useShots(job?.live || !sourceInfo?.video ? null : (job?.file ?? null), autoShots);
   const shotCuts = shotFinder.state.status === "done" || shotFinder.state.status === "running" ? shotFinder.state.cuts : NO_SHOTS;
   const shotSnap = useMemo(
     () => (shotFinder.state.status === "done" ? snapToShots(shown, shotFinder.state.cuts) : null),
@@ -1995,7 +1892,7 @@ export function App() {
   return (
     <div
       data-dragging={dragging || undefined}
-      className="group/shell grid h-full grid-rows-[46px_minmax(0,1fr)_64px_26px] max-[860px]:flex max-[860px]:h-auto max-[860px]:min-h-full max-[860px]:flex-col max-[860px]:*:flex-none"
+      className="group/shell grid h-full grid-rows-[46px_minmax(0,1fr)_96px_26px] max-[860px]:flex max-[860px]:h-auto max-[860px]:min-h-full max-[860px]:flex-col max-[860px]:*:flex-none"
     >
       {/* On phones only the title may shrink; buttons keep their size. */}
       <header className="flex items-center gap-2 border-b border-line-soft bg-pane pr-3 pl-3.5 select-none max-[860px]:h-11 max-[860px]:gap-1.5 max-[860px]:px-2.5 max-[860px]:*:shrink-0">
@@ -2369,6 +2266,8 @@ export function App() {
                 onResetLines={editable ? onResetLines : undefined}
                 onToggleBreak={editable ? onToggleBreak : undefined}
                 onClearBleeps={canBleep ? onClearBleeps : undefined}
+                onLinePos={editable ? onLinePos : undefined}
+                onWordColor={editable ? onWordColor : undefined}
                 cutSummary={jumpCutSummary}
               />
             ) : (
@@ -2631,6 +2530,8 @@ export function App() {
                   shots: shotFinder.state,
                   onFindShots: shotFinder.find,
                   onCancelShots: shotFinder.cancel,
+                  autoShots,
+                  onAutoShots: setAutoShots,
                   shotMoves: shotSnap?.count ?? 0,
                   onSnapShots: editable ? onSnapShots : undefined,
                 }
@@ -2756,7 +2657,7 @@ export function App() {
             doneFrom={job.range?.start ?? 0}
             time={player.time}
             media={player.el}
-            cues={groups}
+            cues={subtitleLines}
             live={job.recording ? liveMeter.current : null}
             onSeek={player.seek}
             range={trimming ? trimDraft : trim}

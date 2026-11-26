@@ -7,7 +7,7 @@
 import type { Word } from "../src/engine";
 import type { Cue } from "../src/lib/cues";
 import { importedCues } from "../src/lib/cues";
-import { toAss, toLrc, toSbv, toSrt, toTtml } from "../src/lib/exporters";
+import { toAss, toLrc, toSbv, toSrt, toTtml, toVtt } from "../src/lib/exporters";
 import { parseSubtitles } from "../src/lib/subtitles";
 
 let failed = 0;
@@ -129,6 +129,46 @@ for (const [name, out, file] of trips) {
   check("ASS: kaçışlı parantez geri okunur", parseSubtitles(esc, "a.ass")[0].text === "{a}");
 }
 check("TTML: XML kaçışı ve <br/>", toTtml([{ start: 0, end: 1, first: 0, words: [{ text: "a&b", start: 0, end: 1, cue: true }, ...Array.from({ length: 12 }, () => ({ text: "kelime", start: 0, end: 1 }))] }]).match(/a&amp;b.*<br\/>/s) !== null);
+
+// Rows broken in the file are kept as a hand-placed break (`br`) and written back the same way.
+{
+  const srt = "1\n00:00:00,000 --> 00:00:02,000\nBütün gün yataktayım,\nuyku yok\n";
+  const ws = parseSubtitles(srt, "a.srt");
+  check("SRT: satır kırılımı korunur", ws.findIndex((w) => w.br) === 3, JSON.stringify(ws.map((w) => [w.text, !!w.br])));
+  check("SRT: kırılım geri yazılır", toSrt(importedCues(ws)!).includes("yataktayım,\nuyku yok"), toSrt(importedCues(ws)!));
+  const ass = parseSubtitles("[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,bir iki\\Nüç dört\n", "a.ass");
+  check("ASS: \\N kırılım olur", ass[2].br === true && !ass[1].br);
+  const ttml = parseSubtitles('<tt><body><div><p begin="00:00:00.000" end="00:00:02.000">bir iki<br/>üç</p></div></body></tt>', "a.ttml");
+  check("TTML: <br/> kırılım olur", ttml[2].br === true);
+  const three = parseSubtitles("1\n00:00:00,000 --> 00:00:02,000\nbir\niki üç dört\nbeş\n", "a.srt");
+  check("üç satırda tek kırılım kalır", three.filter((w) => w.br).length === 1);
+  const one = parseSubtitles("1\n00:00:00,000 --> 00:00:02,000\ntek satır\n\n2\n00:00:02,000 --> 00:00:03,000\nsonraki\n", "a.srt");
+  check("tek satırda kırılım yok", !one.some((w) => w.br));
+  check("son kelime altyazının sonunda biter", one[1].end === 2 && one[2].start === 2);
+}
+
+// A line's own place and colours (`pos`, `color` on its words).
+{
+  const styled: Word[] = [
+    { text: "Üstte", start: 0, end: 0.5, cue: true, pos: "top" },
+    { text: "kırmızı", start: 0.5, end: 1, pos: "top", color: "#ff0000" },
+    { text: "alt", start: 2, end: 3, cue: true },
+  ];
+  const c = importedCues(styled)!;
+  const ass = toAss(c, undefined, { ...style, position: "bottom" });
+  check("ASS: satır başına \\an8", ass.includes(",,{\\an8}Üstte "), ass);
+  check("ASS: kelime rengi BGR, sonra stil rengine döner", ass.includes("{\\c&H0000FF&}kırmızı{\\c&H00CCFF&}"), ass);
+  check("ASS: konumsuz satıra etiket yok", /,,alt$/m.test(ass));
+  const srt = toSrt(c);
+  check("SRT: {\\an8} ve <font color>", srt.includes('{\\an8}Üstte <font color="#ff0000">kırmızı</font>'), srt);
+  check("VTT: line ayarı", toVtt(c).includes(" line:8%"));
+  const back = parseSubtitles(srt, "a.srt");
+  check("SRT: {\\an8} geri okunur", back[0].pos === "top" && back[1].pos === "top" && !back[2].pos && back[1].text === "kırmızı");
+  const backAss = parseSubtitles(ass, "a.ass");
+  check("ASS: {\\an8} geri okunur", backAss[0].pos === "top" && !backAss[2].pos, JSON.stringify(backAss));
+  const named = toAss(importedCues([{ ...styled[0], speaker: 0 }, styled[1]])!, ["Ayşe {x}"]);
+  check("ASS: konuşmacı adı kaçırılır, renk kelimede kalır", named.includes("Ayşe \\{x\\}: Üstte {\\c&H0000FF&}kırmızı"), named);
+}
 
 // SRT behaves as before.
 {

@@ -78,6 +78,26 @@ const fix = (ws: Word[], id: FixId, lang?: string) => applyFixes(ws, [id], P, la
   check("hiç düzeltme seçilmezse aynı dizi", none.words.length === 1 && none.words[0].text === " x ");
 }
 
+{
+  // 40 characters in 1 s (40 kr/sn) with room after: stays on until 17 kr/sn (40 / 17 ≈ 2.35 s).
+  const text = "bu altyazı çok hızlı okunuyor gerçekten";
+  const ws: Word[] = [
+    { text, start: 0, end: 1, cue: true },
+    { text: "sonraki", start: 10, end: 11, cue: true },
+  ];
+  const r = applyFixes(ws, ["fast"], P);
+  check("hızlı: süre okuma hızına göre uzar", Math.abs(r.words[0].end - text.length / P.maxCps) < 1e-6, String(r.words[0].end));
+  check("hızlı: sayılır", r.counts.fast === 1);
+  const tight: Word[] = [
+    { text, start: 0, end: 1, cue: true },
+    { text: "sonraki", start: 1.5, end: 2, cue: true },
+  ];
+  const t2 = applyFixes(tight, ["fast"], P);
+  check("hızlı: sonraki altyazıya boşluk bırakır", Math.abs(t2.words[0].end - (1.5 - P.minGap)) < 1e-6, String(t2.words[0].end));
+  const slow: Word[] = [{ text: "kısa", start: 0, end: 2, cue: true }];
+  check("hızlı: yavaş altyazıya dokunmaz", applyFixes(slow, ["fast"], P).words === slow);
+}
+
 if (failed) {
   console.log(`\n${failed} failed`);
   process.exit(1);

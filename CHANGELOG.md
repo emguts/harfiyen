@@ -2,7 +2,7 @@
 
 Yeni sürümler en üstte.
 
-## Yayınlanmamış
+## v0.7.0 (26 Kasım 2026)
 
 - **Satır zamanlarına yerleştirme:** Metni sese hizalama penceresinde yeni **Satır zamanlarına** modu var.
   Yapıştırılan metin (örneğin hazır bir çeviri) mevcut satırlara bire bir, satırların kendi zamanlarıyla yerleşir;
@@ -42,6 +42,26 @@ Yeni sürümler en üstte.
 - **Çeviri yan yana:** Çeviri varken transkriptin dil düğmelerinin yanındaki **Yan yana** ile kaynak ve çeviri satır
   satır yan yana görünür ve ikisi de buradan düzenlenir; çevirisi olmayan satıra da çeviri yazılabilir. Elle
   kaydırınca oynatma takibi birkaç saniye bekler.
+- **Altyazı düzenleyicisi gibi zaman çizelgesi:** Zaman çizelgesi daha yüksek. Her altyazı dalga formunun üstünde tam
+  boy bir bölge olarak görünür: üstünde metni, altında numarası ve süresi (SRT'deki numarayla aynı), şu an çalınan
+  altyazının dalga formu kendi renginde. Kenarlar her yükseklikten tutulup çekilerek süre değişir, altyazı her
+  yerinden tutulup kaydırılır (üstüne geldiği komşu kısalır, en az 0,05 sn kalır); altyazının üstüne tıklamak ya da
+  altyazıların dışında sürüklemek oynatma yerini değiştirir. Altta, yakınlaştıkça
+  sıklaşan bir zaman cetveli var. Kırpma modunda bölgeler soluk görünür. Bir altyazıya tıklayınca seçilir (beyaz
+  çerçeve, **Esc** bırakır). Bitişik iki altyazının ortak kenarında önce seçilen, seçim yoksa imlecin içinde olduğu
+  altyazı kırpılır; komşusu yerinde kalır, üstüne uzatılamaz.
+- **Altyazıya kendi yeri ve rengi:** Transkriptte kelime seçince araç çubuğundaki **Konum** ile o satır ekranın
+  üstüne, ortasına ya da altına alınır; **Renk** ile seçili kelimelere kendi rengi verilir (× ile kaldırılır). Videodaki
+  altyazı buna uyar. ASS'de `{\an8}` ve satır içi renk, SRT'de `{\an8}` ve `<font color>`, VTT'de `line:` olarak
+  yazılır; ASS ve SRT'deki `{\an8}` açılırken okunur.
+- **Bul ve değiştirde düzenli ifade:** Bul çubuğundaki **.\*** düğmesi aramayı düzenli ifadeye (regex) çevirir;
+  yerine yazılanda `$1`, `$2` grupları kullanılabilir. Hatalı ifadede sayaç "Hatalı" der.
+- **Hızlı altyazıları uzat:** **Sık hataları düzelt**'e yeni seçenek: okuma hızını aşan altyazıların bitişi, sonraki
+  altyazıya kadar yer varsa okuma hızına inene kadar uzatılır.
+- **Kesmeler kendiliğinden:** Video açılınca sahne kesmeleri arka planda kendiliğinden aranır; **Metin → Zamanlama**'da
+  kapatılabilir.
+- SRT, ASS, SBV ve TTML açılırken altyazının satır kırılımı korunur ve dışa aktarırken aynı yerden kırılır.
+- `npm run models` Windows'ta da çalışır: proje `.venv`'i ya da `python` kullanılır, dosyalar UTF-8 okunur.
 - Metni sese hizalama uzun metinlerde yaklaşık dört kat hızlandı.
 - Altyazı denetimi, alt alta gelen altyazıları yuvarlama farkı yüzünden artık "Çakışıyor" diye göstermiyor.
 

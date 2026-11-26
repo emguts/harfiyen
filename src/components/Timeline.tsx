@@ -135,8 +135,14 @@ export function Timeline({
   // Counts the cut lists seen, so a new one redraws without comparing them.
   const cutsSeen = useRef(0);
   const cutsVersion = useMemo(() => ++cutsSeen.current, [cuts]);
-  const props = useRef({ peaks, total, decoded, doneFrom, time, media, cues, live, range, editing, cuts, cutsVersion, shots, zoomed: [v0, v1] as [number, number] | null });
-  props.current = { peaks, total, decoded, doneFrom, time, media, cues, live, range, editing, cuts, cutsVersion, shots, zoomed: zoomed ? [v0, v1] : null };
+  // Likewise for the captions: an edit changes times or text without changing how many there are.
+  const cuesSeen = useRef(0);
+  const cuesVersion = useMemo(() => ++cuesSeen.current, [cues]);
+  // The caption clicked on the timeline, by its times: its edges come first when captions touch, and it is drawn marked.
+  const [selected, setSelected] = useState<CueSpan | null>(null);
+  const selectedCue = selected ? (cues.find((c) => sameSpan(c, selected)) ?? null) : null;
+  const props = useRef({ peaks, total, decoded, doneFrom, time, media, cues, cuesVersion, live, range, editing, cuts, cutsVersion, shots, selectedCue, zoomed: [v0, v1] as [number, number] | null });
+  props.current = { peaks, total, decoded, doneFrom, time, media, cues, cuesVersion, live, range, editing, cuts, cutsVersion, shots, selectedCue, zoomed: zoomed ? [v0, v1] : null };
   // The colours are read once per theme.
   const theme = useTheme();
 
@@ -152,8 +158,9 @@ export function Timeline({
       pendingPlayed: color("--wave-pending-played"),
       trim: color("--firuze"),
       empty: color("--line"),
-      cue: color("--raised"),
       cueOn: color("--cini"),
+      text: color("--fg"),
+      textSoft: color("--fg-3"),
       rec: color("--mercan"),
       dim: color("--dim"),
       playhead: color("--playhead"),
@@ -167,7 +174,8 @@ export function Timeline({
     let zoom: { from: [number, number]; to: [number, number]; at: number } | null = null;
     let lastMode = "";
     let lastTotal = 0;
-    const still = matchMedia("(prefers-reduced-motion: reduce)");
+    const font = css.fontFamily || "system-ui, sans-serif";
+    const still =matchMedia("(prefers-reduced-motion: reduce)");
 
     const draw = () => {
       raf = requestAnimationFrame(draw);
@@ -200,7 +208,7 @@ export function Timeline({
       const dg = drag.current;
       const key = p.live
         ? `live${now}`
-        : `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${t}|${p.peaks.length}|${p.total}|${p.cues.length}|${p.range?.start}|${p.range?.end}|${p.editing}|${view[0]}|${view[1]}|${p.cutsVersion}|${p.shots.length}`;
+        : `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${t}|${p.peaks.length}|${p.total}|${p.cuesVersion}|${p.range?.start}|${p.range?.end}|${p.editing}|${view[0]}|${view[1]}|${p.cutsVersion}|${p.shots.length}|${p.cues.indexOf(p.selectedCue as Cue)}`;
       if (key === lastKey) return;
       lastKey = key;
 
@@ -211,8 +219,11 @@ export function Timeline({
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
       g.clearRect(0, 0, w, h);
 
-      const waveH = h - 14;
-      const mid = 4 + waveH / 2;
+      // Tall enough: the bars sit between the captions' text strip and the ruler; short (phones), over the whole height.
+      const roomy = h >= 56 && !p.live;
+      const waveTop = roomy ? LABEL_PX : 4;
+      const waveH = h - waveTop - (roomy ? 12 : 10);
+      const mid = waveTop + waveH / 2;
       const bar = 2;
       const step = 3;
       const amp = (peak: number) => Math.max(1, Math.min(1, Math.sqrt(peak)) * (waveH / 2 - 2));
@@ -256,6 +267,46 @@ export function Timeline({
         g.fillStyle = "rgba(54, 194, 180, 0.14)";
         g.fillRect(rx0, 0, rx1 - rx0, h);
       }
+      // Captions as regions over the full height (behind the bars): where each one is on screen, its
+      // edges, and the one being heard (or dragged) stronger, its bars in the caption colour.
+      const spanOfCue = (cue: Cue): [number, number] =>
+        dg && cue.start === dg.from.start && cue.end === dg.from.end ? [dg.to.start, dg.to.end] : [cue.start, cue.end];
+      const regions: { cue: Cue; n: number; x0: number; x1: number; on: boolean; sel: boolean }[] = [];
+      p.cues.forEach((cue, n) => {
+        const [cs, ce] = spanOfCue(cue);
+        if (ce < v0 || cs > v1) return;
+        const moving = !!dg && cue.start === dg.from.start && cue.end === dg.from.end;
+        const sel = moving || cue === p.selectedCue;
+        regions.push({ cue, n, x0: X(cs), x1: Math.max(X(cs) + 2, X(ce)), on: moving || (!dg && t >= cs && t < ce), sel });
+      });
+      const fade = p.editing ? 0.45 : 1;
+      for (const r of regions) {
+        g.globalAlpha = (r.sel ? 0.28 : r.on ? 0.2 : 0.09) * fade;
+        g.fillStyle = C.cueOn;
+        g.fillRect(r.x0, 0, r.x1 - r.x0, h);
+        g.globalAlpha = (r.on ? 0.9 : 0.45) * fade;
+        g.fillRect(r.x0, 0, 1, h);
+        g.fillRect(r.x1 - 1, 0, 1, h);
+      }
+      // The selected caption (or the one dragged): framed, with a grip at each edge, drawn last so its
+      // edges are on top where captions touch.
+      const selR = regions.find((r) => r.sel);
+      if (selR && !p.editing) {
+        g.globalAlpha = 1;
+        g.fillStyle = C.text;
+        g.fillRect(selR.x0, 0, selR.x1 - selR.x0, 1.5);
+        g.fillRect(selR.x0, h - 1.5, selR.x1 - selR.x0, 1.5);
+        g.fillRect(selR.x0, 0, 2, h);
+        g.fillRect(selR.x1 - 2, 0, 2, h);
+        const gh = Math.min(22, h * 0.4);
+        g.beginPath();
+        g.roundRect(selR.x0 - 1, h / 2 - gh / 2, 5, gh, 2);
+        g.roundRect(selR.x1 - 4, h / 2 - gh / 2, 5, gh, 2);
+        g.fill();
+      }
+      g.globalAlpha = 1;
+      const onRegion = regions.find((r) => r.on);
+
       const known = p.peaks.length * PEAK_STEP;
       for (let x = 0; x < w; x += step) {
         const t0 = v0 + (x / w) * span;
@@ -272,23 +323,46 @@ export function Timeline({
         }
         const done = t1 > p.doneFrom && t0 < shown;
         const played = x < playX;
-        g.fillStyle = done ? (played ? C.played : C.wave) : played ? C.pendingPlayed : C.pending;
+        const inOn = !!onRegion && x + bar > onRegion.x0 && x < onRegion.x1;
+        g.fillStyle = inOn && done ? C.cueOn : done ? (played ? C.played : C.wave) : played ? C.pendingPlayed : C.pending;
         drawBar(x, Math.max(1, amp(pk)));
       }
 
-      // Caption blocks.
-      for (const cue of p.cues) {
-        const moving = !!dg && cue.start === dg.from.start && cue.end === dg.from.end;
-        const cs = moving ? dg!.to.start : cue.start;
-        const ce = moving ? dg!.to.end : cue.end;
-        if (ce < v0 || cs > v1) continue;
-        const x0 = X(cs);
-        const x1 = Math.max(x0 + 2, X(ce));
-        g.fillStyle = moving || (t >= cs && t <= ce + 0.3) ? C.cueOn : C.cue;
+      // Each caption's text along its top and its number and length along its bottom, where there is room.
+      g.textBaseline = "top";
+      for (const r of regions) {
+        const room = r.x1 - r.x0 - 6;
+        if (room < 18) continue;
+        g.save();
         g.beginPath();
-        g.roundRect(x0, h - 8, x1 - x0, 5, 2);
-        g.fill();
+        g.rect(r.x0 + 1, 0, r.x1 - r.x0 - 2, h);
+        g.clip();
+        g.globalAlpha = fade;
+        g.font = `600 10.5px ${font}`;
+        g.fillStyle = r.on ? C.text : C.textSoft;
+        g.fillText(r.cue.words.map((wd) => wd.text).join(" "), r.x0 + 4, 3);
+        if (room >= 46 && h >= 56) {
+          const [cs, ce] = spanOfCue(r.cue);
+          g.font = `500 9.5px ${font}`;
+          g.fillStyle = C.textSoft;
+          g.fillText(`#${r.n + 1}  ${(ce - cs).toFixed(2).replace(".", ",")}`, r.x0 + 4, h - 25);
+        }
+        g.restore();
       }
+
+      // A time ruler along the bottom: a tick every "nice" step at least 70 px apart, labelled.
+      const every = RULER_STEPS.find((s) => (s / span) * w >= 70) ?? RULER_STEPS[RULER_STEPS.length - 1];
+      g.font = `500 9px ${font}`;
+      g.textBaseline = "bottom";
+      for (let s = Math.ceil(v0 / every) * every; s <= v1; s += every) {
+        const x = Math.round(X(s)) + 0.5;
+        g.fillStyle = C.textSoft;
+        g.globalAlpha = 0.6;
+        g.fillRect(x - 0.5, h - 4, 1, 4);
+        g.globalAlpha = 0.75;
+        if (x + 3 < w - 30) g.fillText(every < 1 ? clockTenths(s) : clock(s), x + 3, h - 1);
+      }
+      g.globalAlpha = 1;
 
       // Shot changes: a short tick at the top.
       g.fillStyle = C.trim;
@@ -343,30 +417,61 @@ export function Timeline({
   };
 
   const dragOn = !!onCueTime && !live && !editing;
-  /** What lies under the pointer: a caption block's edge or body (the strip at the bottom), else null. */
+  /** A caption's left and right on the canvas, CSS px. */
+  const cueX = (cue: Cue, width: number): [number, number] => {
+    const x0 = ((cue.start - v0) / (v1 - v0)) * width;
+    return [x0, Math.max(x0 + 2, ((cue.end - v0) / (v1 - v0)) * width)];
+  };
+  /** The caption under a point of the canvas, at any height; null between captions. */
+  const cueAt = (clientX: number): Cue | null => {
+    const r = canvas.current!.getBoundingClientRect();
+    const x = clientX - r.left;
+    let found: Cue | null = null;
+    for (const cue of cues) {
+      if (cue.end < v0 || cue.start > v1) continue;
+      const [x0, x1] = cueX(cue, r.width);
+      // Where two touch, the one the point is further inside.
+      if (x >= x0 && x <= x1 && (!found || x > x0)) found = cue;
+    }
+    return found;
+  };
+  /**
+   * What lies under the pointer: a caption's edge or its body (anywhere in it: a press there that does
+   * not move is still a click that seeks and selects), else null. Where edges of touching captions
+   * meet, the selected caption's edge wins, then that of the caption the pointer is inside, so either
+   * one can be trimmed.
+   */
   const hitCue = (e: React.PointerEvent<HTMLElement>): { cue: Cue; mode: DragMode } | null => {
     if (!dragOn) return null;
     const r = canvas.current!.getBoundingClientRect();
     const y = e.clientY - r.top;
-    if (y < r.height - 12 || y > r.height) return null;
+    if (y < 0 || y > r.height) return null;
     const x = e.clientX - r.left;
-    const X = (s: number) => ((s - v0) / (v1 - v0)) * r.width;
+    const edges: { cue: Cue; mode: "start" | "end"; d: number; inside: boolean }[] = [];
     let body: Cue | null = null;
     for (const cue of cues) {
       if (cue.end < v0 || cue.start > v1) continue;
-      const x0 = X(cue.start);
-      const x1 = Math.max(x0 + 2, X(cue.end));
-      const d0 = Math.abs(x - x0);
-      const d1 = Math.abs(x - x1);
-      if (x1 - x0 >= 14) {
-        if (Math.min(d0, d1) <= EDGE_PX) return { cue, mode: d0 <= d1 ? "start" : "end" };
-      } else if (x < x0 && x0 - x <= EDGE_PX) return { cue, mode: "start" };
+      const [x0, x1] = cueX(cue, r.width);
       // A block too narrow for edges inside it is taken by its edges just outside it, and moved from inside.
-      else if (x > x1 && x - x1 <= EDGE_PX) return { cue, mode: "end" };
+      const narrow = x1 - x0 < 14;
+      const d0 = x - x0;
+      const d1 = x - x1;
+      const inside = x > x0 && x < x1;
+      if (narrow ? d0 < 0 && -d0 <= EDGE_PX : Math.abs(d0) <= EDGE_PX) edges.push({ cue, mode: "start", d: Math.abs(d0), inside });
+      if (narrow ? d1 > 0 && d1 <= EDGE_PX : Math.abs(d1) <= EDGE_PX) edges.push({ cue, mode: "end", d: Math.abs(d1), inside });
       if (!body && x >= x0 && x <= x1) body = cue;
+    }
+    if (edges.length) {
+      const pick =
+        edges.find((h) => h.cue === selectedCue) ??
+        edges.find((h) => h.inside) ??
+        edges.reduce((a, b) => (b.d < a.d ? b : a));
+      return { cue: pick.cue, mode: pick.mode };
     }
     return body ? { cue: body, mode: "move" } : null;
   };
+  // Where a press that hit no caption edge started: released there, it was a click (selects).
+  const pressX = useRef<number | null>(null);
   const setCursor = (el: HTMLElement, hit: { mode: DragMode } | null) => {
     el.style.cursor = drag.current
       ? drag.current.mode === "move"
@@ -381,6 +486,9 @@ export function Timeline({
   const dragTo = (clientX: number) => {
     const d = drag.current!;
     const r = canvas.current!.getBoundingClientRect();
+    // A caption is only moved once the pointer has gone a few pixels: less is a click (seek, select).
+    if (d.mode === "move" && !d.moved && Math.abs(clientX - d.x0) < MOVE_PX) return;
+    d.moved = true;
     const dt = ((clientX - d.x0) / r.width) * (v1 - v0);
     const { start, end } = d.from;
     let s = start;
@@ -424,6 +532,7 @@ export function Timeline({
           setCursor(e.currentTarget, null);
           return;
         }
+        pressX.current = e.clientX;
         seekAt(e.clientX);
       }}
       onPointerMove={(e) => {
@@ -433,18 +542,37 @@ export function Timeline({
       }}
       onPointerUp={(e) => {
         const d = drag.current;
-        if (!d) return;
+        if (!d) {
+          // A click (not a scrub) selects the caption under it, or clears the selection between captions.
+          const at = pressX.current;
+          pressX.current = null;
+          if (at !== null && Math.abs(e.clientX - at) <= 4 && dragOn) {
+            const cue = cueAt(e.clientX);
+            setSelected(cue ? { start: cue.start, end: cue.end } : null);
+          }
+          return;
+        }
         dragTo(e.clientX);
         endDrag();
         if (Math.abs(d.to.start - d.from.start) >= 0.01 || Math.abs(d.to.end - d.from.end) >= 0.01) {
           onCueTime?.(d.from, d.to);
-        } else seekAt(e.clientX); // a plain click still seeks
+          setSelected(d.to); // the caption dragged stays selected
+        } else {
+          seekAt(e.clientX); // a plain click still seeks, and selects
+          setSelected(d.from);
+        }
         setCursor(e.currentTarget, hitCue(e));
       }}
       onPointerCancel={endDrag}
       onKeyDown={(e) => {
         if (drag.current && e.key === "Escape") {
           endDrag();
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (selected && e.key === "Escape") {
+          setSelected(null);
           e.preventDefault();
           e.stopPropagation();
           return;
@@ -498,11 +626,21 @@ function clampView([a, b]: [number, number], b0: number, b1: number): [number, n
 /** A caption block's times, file seconds. */
 type CueSpan = { start: number; end: number };
 type DragMode = "start" | "end" | "move";
-type CueDrag = { from: CueSpan; to: CueSpan; mode: DragMode; x0: number };
+type CueDrag = { from: CueSpan; to: CueSpan; mode: DragMode; x0: number; moved?: boolean };
 
 /** Grab zone at a caption block's edges, CSS px; shortest block while dragged, seconds. */
 const EDGE_PX = 6;
 const MIN_CUE = 0.05;
+/** Height of the text strip along a caption's top, above the waveform, CSS px. */
+const LABEL_PX = 16;
+/** How far a caption's body is dragged before it moves, CSS px. */
+const MOVE_PX = 4;
+
+/** Ruler steps, seconds: the first at least 70 px apart is used. */
+const RULER_STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+
+/** "1:05.3": a clock time with tenths, for a zoomed-in ruler. */
+const clockTenths = (s: number) => `${clock(Math.floor(s))},${Math.floor((s * 10 + 1e-6) % 10)}`;
 
 /** How long the timeline takes to zoom to the trim and back, ms. */
 const ZOOM_MS = 260;
@@ -592,3 +730,6 @@ function TrimHandles({
     </>
   );
 }
+
+/** The same caption times, give or take rounding. */
+const sameSpan = (a: CueSpan, b: CueSpan) => Math.abs(a.start - b.start) < 1e-3 && Math.abs(a.end - b.end) < 1e-3;

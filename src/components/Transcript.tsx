@@ -4,6 +4,7 @@ import { buildCues, importedCues, READING_RULES, type Cue } from "../lib/cues";
 import { DEFAULT_JUMP_CUT, isFiller, isGapCut, isWordCut, wordGap, type JumpCut } from "../lib/cuts";
 import type { Match } from "../lib/find";
 import { clock, duration as fmtDuration } from "../lib/format";
+import { LINE_POSITIONS, type LinePos } from "../lib/lineStyle";
 import { speakerColor } from "../lib/speakers";
 import { IconBleep, IconCheck, IconClock, IconEdit, IconMerge, IconScissors, IconSplit, IconSpeaker, IconTrash, IconUndo } from "./icons";
 import { Menu, MenuGroup, MenuItem, MenuTitle } from "./Menu";
@@ -52,6 +53,10 @@ interface Props {
   onToggleBreak?: (index: number) => void;
   /** Takes the bleep off every word. */
   onClearBleeps?: () => void;
+  /** Puts the subtitles of the words at `indices` at `pos` on screen, or back where the style puts them. */
+  onLinePos?: (indices: number[], pos: LinePos | undefined) => void;
+  /** Colours the words at `indices`, or gives them the style's colour back. */
+  onWordColor?: (indices: number[], color: string | undefined) => void;
   cutSummary?: { count: number; before: number; after: number } | null;
 }
 
@@ -369,6 +374,7 @@ const CueRow = memo(function CueRow({
                           ? "Dolgu sesi · kesmek için Delete veya Alt+tıkla"
                           : undefined
                   }
+                  style={w.color && !wordCut && !w.bleep ? { textDecoration: `underline 2px ${w.color}`, textUnderlineOffset: 3 } : undefined}
                   className={`-mx-px inline-block cursor-pointer rounded-[4px] px-[3px] py-px transition-[background,color,opacity] duration-150 ease-[ease] hover:bg-raised motion-reduce:transition-none ${
                     i === active && !wordCut
                       ? "bg-cini font-[550] text-white shadow-[0_1px_4px_rgba(71,109,230,0.4)]"
@@ -478,6 +484,33 @@ const CueRow = memo(function CueRow({
   a.cue.words.length === b.cue.words.length &&
   a.cue.words.every((w, i) => w === b.cue.words[i]));
 
+/**
+ * A colour swatch that reports a colour once, when the picker is closed (the input's native
+ * "change"), not on every move while it is open: each pick is one undo step.
+ */
+function ColorInput({ value, onPick }: { value: string; onPick: (color: string) => void }) {
+  const ref = useRef<HTMLInputElement>(null);
+  const pick = useRef(onPick);
+  pick.current = onPick;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.value = value;
+    const onChange = () => pick.current(el.value);
+    el.addEventListener("change", onChange);
+    return () => el.removeEventListener("change", onChange);
+  }, [value]);
+  return (
+    <input
+      ref={ref}
+      type="color"
+      defaultValue={value}
+      className="h-3.5 w-3.5 cursor-pointer appearance-none rounded-sm border-0 bg-transparent p-0 [&::-webkit-color-swatch-wrapper]:p-0 [&::-webkit-color-swatch]:rounded-sm [&::-webkit-color-swatch]:border-0"
+      aria-label="Kelime rengi"
+    />
+  );
+}
+
 const CHIP_BTN =
   "inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium tabular-nums select-none transition-colors duration-150 [font-feature-settings:'tnum'_1]";
 
@@ -508,6 +541,8 @@ export function Transcript({
   onResetLines,
   onToggleBreak,
   onClearBleeps,
+  onLinePos,
+  onWordColor,
   cutSummary,
 }: Props) {
   // The playhead for "Şu an" buttons, without re-rendering rows as it moves.
@@ -770,11 +805,28 @@ export function Transcript({
     Array.from({ length: selCount }, (_, k) => selection[0] + k).every((idx) => words[idx]?.bleep);
   const canSplit = !!onSplitLine && selection !== null && selection[0] > 0 && selection[0] < words.length && !cues.some((c) => c.first === selection[0]);
   const hasCues = words.some((w) => w.cue || w.br);
+  const selIndices = useMemo(
+    () => (selection ? Array.from({ length: selCount }, (_, k) => selection[0] + k).filter((i) => i < words.length) : []),
+    [selection, selCount, words.length],
+  );
+  // A place on screen is the whole line's: every word of the lines the selection touches.
+  const selLines = useMemo(() => {
+    if (!selIndices.length) return [];
+    const lo = selIndices[0];
+    const hi = selIndices[selIndices.length - 1];
+    const out: number[] = [];
+    for (const c of cues) {
+      const last = c.first + c.words.length - 1;
+      if (last < lo || c.first > hi) continue;
+      for (let i = c.first; i <= last && i < words.length; i++) out.push(i);
+    }
+    return out;
+  }, [selIndices, cues, words.length]);
   const savedSec = cutSummary ? Math.max(0, cutSummary.before - cutSummary.after) : 0;
 
   return (
     <div>
-      {(onToggleWords || onToggleBleep || onSplitLine || onResetLines || onToggleBreak) && !running && words.length > 0 && (
+      {(onToggleWords || onToggleBleep || onSplitLine || onResetLines || onToggleBreak || onLinePos) && !running && words.length > 0 && (
         <div
           className="sticky top-0 z-10 flex flex-wrap items-center gap-1.5 border-b border-line-soft bg-pane/95 px-3 py-1.5 backdrop-blur-md"
           role="toolbar"
@@ -879,6 +931,48 @@ export function Transcript({
               <span aria-hidden>↵</span>
               <span>{words[selection[0]]?.br ? "Kırılımı kaldır" : "Alt satıra geç"}</span>
             </button>
+          )}
+
+          {selection && !cutMode && onLinePos && (
+            <label
+              className={`${CHIP_BTN} border-line bg-well text-fg-2 hover:border-line-strong hover:bg-raised hover:text-fg`}
+              title="Seçili kelimelerin altyazı satırlarını ekranda başka yere koy (dışa aktarılan ASS, SRT ve VTT de bunu taşır)"
+            >
+              <span>Konum</span>
+              <select
+                className="cursor-pointer bg-transparent text-fg outline-none"
+                value={selLines.length ? (words[selLines[0]]?.pos ?? "") : ""}
+                onChange={(e) => onLinePos(selLines, (e.target.value || undefined) as LinePos | undefined)}
+                aria-label="Altyazının ekrandaki yeri"
+              >
+                <option value="">Stildeki gibi</option>
+                {LINE_POSITIONS.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {selection && !cutMode && onWordColor && (
+            <span className={`${CHIP_BTN} border-line bg-well text-fg-2 hover:border-line-strong hover:bg-raised hover:text-fg`}>
+              <label className="inline-flex cursor-pointer items-center gap-1" title="Seçili kelimelere kendi rengini ver">
+                <ColorInput value={words[selection[0]]?.color ?? "#ffd166"} onPick={(c) => onWordColor(selIndices, c)} />
+                <span>Renk</span>
+              </label>
+              {selIndices.some((i) => words[i]?.color) && (
+                <button
+                  type="button"
+                  className="cursor-pointer text-fg-3 hover:text-fg"
+                  onClick={() => onWordColor(selIndices, undefined)}
+                  title="Rengi kaldır, stildeki renge dön"
+                  aria-label="Rengi kaldır"
+                >
+                  ×
+                </button>
+              )}
+            </span>
           )}
 
           {hasCues && onResetLines && (

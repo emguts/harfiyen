@@ -35,31 +35,90 @@ function offsets(words: Word[]): number[] {
   return out;
 }
 
+/** How a query is read. */
+export interface FindOptions {
+  /** Hits must not touch a letter or digit on either side. */
+  wholeWord?: boolean;
+  /** The query is a regular expression (JavaScript syntax, case-insensitive). */
+  regex?: boolean;
+}
+
+/** The query as a regular expression, or the reason it is not one. */
+export function compileQuery(query: string, regex: boolean): RegExp | string | null {
+  if (!regex) return null;
+  if (!query.trim()) return null;
+  try {
+    return new RegExp(query, "giu");
+  } catch (e) {
+    return (e as Error).message.replace(/^Invalid regular expression: /, "");
+  }
+}
+
+/** Character ranges of the hits in `text` (the joined transcript). */
+function ranges(text: string, query: string, opts: FindOptions, lang: string): [number, number][] {
+  const out: [number, number][] = [];
+  const keep = (from: number, to: number) => !opts.wholeWord || (!isWordChar(text[from - 1]) && !isWordChar(text[to]));
+  if (opts.regex) {
+    const re = compileQuery(query, true);
+    if (!(re instanceof RegExp)) return out;
+    for (const m of text.matchAll(re)) {
+      const from = m.index ?? 0;
+      const to = from + m[0].length;
+      if (to > from && keep(from, to)) out.push([from, to]);
+    }
+    return out;
+  }
+  const q = fold(squash(query), lang);
+  if (!q) return out;
+  const folded = fold(text, lang);
+  for (let from = folded.indexOf(q); from >= 0; ) {
+    const to = from + q.length;
+    if (!keep(from, to)) {
+      from = folded.indexOf(q, from + 1);
+      continue;
+    }
+    out.push([from, to]);
+    from = folded.indexOf(q, to);
+  }
+  return out;
+}
+
 /**
  * Every non-overlapping occurrence of `query`, ignoring case. A query may
  * span several words. With `wholeWord`, hits must not touch a letter or
- * digit on either side (so "Ali" finds "Ali'nin" but not "Alim").
+ * digit on either side (so "Ali" finds "Ali'nin" but not "Alim"). With
+ * `regex`, the query is a regular expression; an invalid one finds nothing.
  */
-export function findMatches(words: Word[], query: string, wholeWord = false, lang = "tr"): Match[] {
-  const q = fold(squash(query), lang);
-  if (!q || !words.length) return [];
-  const text = fold(words.map((w) => w.text).join(" "), lang);
+export function findMatches(words: Word[], query: string, opts: FindOptions | boolean = {}, lang = "tr"): Match[] {
+  const o = typeof opts === "boolean" ? { wholeWord: opts } : opts;
+  if (!words.length) return [];
+  const text = words.map((w) => w.text).join(" ");
   const starts = offsets(words);
   const out: Match[] = [];
   let w = 0;
-  for (let from = text.indexOf(q); from >= 0; ) {
-    const to = from + q.length;
-    if (wholeWord && (isWordChar(text[from - 1]) || isWordChar(text[to]))) {
-      from = text.indexOf(q, from + 1);
-      continue;
-    }
+  for (const [from, to] of ranges(text, query, o, lang)) {
     while (w + 1 < words.length && starts[w + 1] <= from) w++;
     let last = w;
     while (last + 1 < words.length && starts[last + 1] < to) last++;
     out.push({ first: w, last, from, to });
-    from = text.indexOf(q, to);
   }
   return out;
+}
+
+/** `$1`, `$&` and `$$` in a regex replacement, filled from the hit at `from`. */
+function expand(text: string, from: number, query: string, replacement: string): string {
+  let re: RegExp;
+  try {
+    re = new RegExp(query, "iuy");
+  } catch {
+    return replacement;
+  }
+  re.lastIndex = from;
+  const m = re.exec(text);
+  if (!m) return replacement;
+  return replacement.replace(/\$(\$|&|\d{1,2})/g, (all, g: string) =>
+    g === "$" ? "$" : g === "&" ? m[0] : +g < m.length ? (m[+g] ?? "") : all,
+  );
 }
 
 /** Capitalise the replacement when the text it replaces started with a capital. */
@@ -74,7 +133,14 @@ function keepCapital(found: string, replacement: string, lang: string): string {
  * Replace the given hits (from findMatches on the same words) with
  * `replacement`. Words left untouched keep their timing; see replaceRange.
  */
-export function replaceMatches(words: Word[], matches: Match[], replacement: string, lang = "tr"): Word[] {
+export function replaceMatches(
+  words: Word[],
+  matches: Match[],
+  replacement: string,
+  lang = "tr",
+  /** The regex query the hits came from, for `$1`-style groups in the replacement. */
+  regex?: string,
+): Word[] {
   if (!matches.length) return words;
   const text = words.map((w) => w.text).join(" ");
   const starts = offsets(words);
@@ -97,7 +163,8 @@ export function replaceMatches(words: Word[], matches: Match[], replacement: str
     let at = starts[first];
     let next = "";
     for (const m of g) {
-      next += text.slice(at, m.from) + keepCapital(text.slice(m.from, m.to), rep, lang);
+      const r = regex === undefined ? rep : squash(expand(text, m.from, regex, replacement));
+      next += text.slice(at, m.from) + keepCapital(text.slice(m.from, m.to), r, lang);
       at = m.to;
     }
     next += text.slice(at, starts[last] + words[last].text.length);

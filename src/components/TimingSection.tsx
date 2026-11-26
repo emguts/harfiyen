@@ -20,6 +20,8 @@ export function TimingSection({
   onCancelShots,
   shotMoves = 0,
   onSnapShots,
+  autoShots,
+  onAutoShots,
 }: {
   onShiftAll: ((seconds: number) => void) | null;
   /** The video's frame rate; unset (no video) hides the snap row. */
@@ -35,6 +37,9 @@ export function TimingSection({
   /** How many subtitle starts and ends onSnapShots would move onto a cut. */
   shotMoves?: number;
   onSnapShots?: () => void;
+  /** Shot changes are looked for as soon as a video opens. */
+  autoShots?: boolean;
+  onAutoShots?: (on: boolean) => void;
 }) {
   const note = "text-[11.5px] text-fg-3";
   return (
@@ -84,6 +89,12 @@ export function TimingSection({
                   ? "Bu videonun kareleri burada okunamadı"
                   : "Altyazıyı görüntünün değiştiği anlara oturtmak için"}
           </span>
+          {onAutoShots && (
+            <label className="flex basis-full items-center gap-1.5 text-[12px] text-fg-2">
+              <input type="checkbox" checked={!!autoShots} onChange={(e) => onAutoShots(e.target.checked)} />
+              Video açılınca kendiliğinden bul
+            </label>
+          )}
         </div>
       )}
       <Hint>

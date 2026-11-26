@@ -31,6 +31,10 @@ export interface Word {
   cutGap?: boolean;
   /** Replaced by a bleep in the sound and masked in the captions ("s****"). */
   bleep?: true;
+  /** Where its subtitle sits on screen, overriding the style's position; set on every word of the line. */
+  pos?: "top" | "middle" | "bottom";
+  /** Its own text colour ("#rrggbb"), overriding the style's. */
+  color?: string;
 }
 
 /**

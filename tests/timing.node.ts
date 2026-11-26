@@ -5,7 +5,7 @@
 // Exits non-zero on failure.
 
 import type { Word } from "../src/engine";
-import { formatTime, offFrame, parseTime, retime, shiftAll, shiftSpan, snapToFrames, spanAt } from "../src/lib/timing";
+import { formatTime, moveSpan, offFrame, parseTime, retime, shiftAll, shiftSpan, snapToFrames, spanAt } from "../src/lib/timing";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = "") {
@@ -105,6 +105,44 @@ check(
   check("en az bir kare", c[0].end - c[0].start >= 0.04 - 1e-9 && c[1].end - c[1].start >= 0.04 - 1e-9, times(c));
   check("sıra korunur", c[1].start >= c[0].start, times(c));
   check("fps yoksa dokunmaz", snapToFrames(a, 0) === a && offFrame(a, 0) === 0);
+}
+
+// Two captions that touch (the first ends where the second starts), as on the timeline.
+{
+  const t: Word[] = [
+    { text: "a", start: 0, end: 1, cue: true },
+    { text: "b", start: 1, end: 2, cue: true },
+  ];
+  const joined = retime(t, 1, 1, 1.5, 2);
+  check("bitişik: kelime düzenlemesinde komşu birlikte gelir", joined[0].end === 1.5);
+  const alone = retime(t, 1, 1, 1.5, 2, false);
+  check("bitişik: zaman çizelgesinde yalnız seçilen kırpılır", alone[0].end === 1 && alone[1].start === 1.5, JSON.stringify(alone));
+  const first = retime(t, 0, 1, 0, 0.6, false);
+  check("bitişik: öndekinin sonu kısalır, sonraki yerinde", first[0].end === 0.6 && first[1].start === 1);
+  const into = retime(t, 0, 1, 0, 1.4, false);
+  check("bitişik: komşunun üstüne uzamaz", into[0].end === 1 && into[1].start === 1);
+  const moved = shiftSpan(t, 1, 1, -0.3, false);
+  check("bitişik: kaydırma komşuya girmez", moved[1].start === 1 && moved[0].end === 1);
+
+  // Moving a caption on the timeline: the neighbour it moves onto gives way, the other stays.
+  const three: Word[] = [
+    { text: "a", start: 0, end: 1, cue: true },
+    { text: "b", start: 1, end: 2, cue: true },
+    { text: "c", start: 2, end: 3, cue: true },
+  ];
+  const left = moveSpan(three, 1, 1, -0.4);
+  check("taşı: sola, önceki kısalır, sonraki yerinde", left[1].start === 0.6 && left[1].end === 1.6 && left[0].end === 0.6 && left[2].start === 2, JSON.stringify(left));
+  const right = moveSpan(three, 1, 1, 0.3);
+  check("taşı: sağa, sonraki kısalır, önceki yerinde", right[1].start === 1.3 && right[2].start === 2.3 && right[0].end === 1, JSON.stringify(right));
+  const far = moveSpan(three, 1, 1, -5);
+  check("taşı: komşu en az MIN_SPAN kalır", far[0].end === 0.05 && far[1].start === 0.05 && far[1].end === 1.05, JSON.stringify(far));
+  const atZero = moveSpan(three, 0, 1, -1);
+  check("taşı: 0'dan önceye gitmez", atZero === three);
+  const free: Word[] = [
+    { text: "a", start: 0, end: 1, cue: true },
+    { text: "b", start: 3, end: 4, cue: true },
+  ];
+  check("taşı: boşlukta komşuya dokunmaz", moveSpan(free, 1, 1, -1)[0].end === 1);
 }
 
 if (failed) {

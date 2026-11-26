@@ -4,6 +4,7 @@
 
 import type { Word } from "../engine";
 import { buildCues, type Cue } from "../lib/cues";
+import { groupPos } from "../lib/lineStyle";
 import { hasDottedI, TRANSCRIPT_LANG } from "../lib/lang";
 import { speakerColor } from "../lib/speakers";
 import { loudWords } from "./emphasis";
@@ -328,7 +329,7 @@ export class CaptionRenderer {
         const isActive = i === active;
         // A censored word has no box or accent of its own: pixels or a bar stand in its place.
         const censored = !!g.words[i].bleep && (s.censor === "blur" || s.censor === "bar");
-        let color = s.textColor;
+        let color = g.words[i].color ?? s.textColor;
         ctx.globalAlpha = preset.effect === "karaoke" && i > active ? 0.45 : 1;
         ctx.save();
         if (size[i] !== 1) setFont(px * size[i]);
@@ -434,7 +435,9 @@ export class CaptionRenderer {
 
     // The caption stays where it would be without the name; the name goes above it.
     const margin = H > W ? 0.16 : 0.08; // keep clear of phone UI on vertical video
-    const y = s.position === "top" ? H * margin : s.position === "middle" ? (H - h) / 2 : H * (1 - margin) - h;
+    // A line placed by hand (`pos` on its words) goes there instead of the style's place.
+    const position = groupPos(g.words) ?? s.position;
+    const y = position === "top" ? H * margin : position === "middle" ? (H - h) / 2 : H * (1 - margin) - h;
     return {
       source: this.canvas,
       key,

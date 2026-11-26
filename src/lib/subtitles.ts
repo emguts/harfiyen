@@ -32,7 +32,13 @@ const clean = (s: string) =>
     .replace(/&(amp|lt|gt|quot|apos|nbsp);/g, (_, e: string) => ENTITIES[e])
     .replace(/&(lrm|rlm);|[‎‏]/g, "");
 
-type RawCue = { start: number; end: number; text: string };
+type RawCue = { start: number; end: number; text: string; pos?: Word["pos"] };
+
+/** Where an {\anN} tag (numpad layout, in ASS and in many SRT files) puts the line; bottom is the default. */
+const anPos = (s: string): Word["pos"] => {
+  const n = +(s.match(/\{[^}]*\\an([1-9])/)?.[1] ?? 0);
+  return n >= 7 ? "top" : n >= 4 ? "middle" : undefined;
+};
 
 /**
  * Words with times from cues. Each cue's words share its time in proportion
@@ -40,11 +46,28 @@ type RawCue = { start: number; end: number; text: string };
  * pushed back so words run forward. Throws when there is nothing to read.
  */
 function cuesToWords(raw: RawCue[]): Word[] {
-  const cues: { start: number; end: number; tokens: string[] }[] = [];
-  for (const { start, end, text } of raw) {
+  // `br`: the token that starts the cue's second row, when the file broke it in two (or more) rows.
+  const cues: { start: number; end: number; tokens: string[]; br: number; pos?: Word["pos"] }[] = [];
+  for (const { start, end, text, pos } of raw) {
     // Dialogue dashes and music notes are not words.
-    const tokens = text.split(/\s+/).filter((w) => w && !/^[-–—♪♫]+$/.test(w));
-    if (tokens.length && end > start) cues.push({ start, end, tokens });
+    const rows = text
+      .split("\n")
+      .map((r) => r.split(/\s+/).filter((w) => w && !/^[-–—♪♫]+$/.test(w)))
+      .filter((r) => r.length);
+    const tokens = rows.flat();
+    // A subtitle shows two rows: with more, the break kept is the one nearest the middle.
+    let br = -1;
+    if (rows.length > 1) {
+      const half = tokens.join(" ").length / 2;
+      let at = 0;
+      let chars = 0;
+      for (let r = 0; r < rows.length - 1; r++) {
+        at += rows[r].length;
+        chars += rows[r].join(" ").length + 1;
+        if (br < 0 || Math.abs(chars - half) < Math.abs(tokens.slice(0, br).join(" ").length + 1 - half)) br = at;
+      }
+    }
+    if (tokens.length && end > start) cues.push({ start, end, tokens, br, pos });
   }
   if (!cues.length) throw new Error("Bu dosyada okunabilir altyazı bulunamadı.");
 
@@ -58,9 +81,15 @@ function cuesToWords(raw: RawCue[]): Word[] {
     const total = weights.reduce((x, y) => x + y, 0);
     let t = lo;
     c.tokens.forEach((text, i) => {
-      const d = ((hi - lo) * weights[i]) / total;
-      words.push(i ? { text, start: t, end: t + d } : { text, start: t, end: t + d, cue: true });
-      t += d;
+      // The last word ends exactly at the cue's end: summed shares drift by rounding, and a cue ending a
+      // hair after the next one starts would read as an overlap.
+      const end = i === c.tokens.length - 1 ? hi : t + ((hi - lo) * weights[i]) / total;
+      const w: Word = { text, start: t, end };
+      if (!i) w.cue = true;
+      if (i === c.br) w.br = true;
+      if (c.pos) w.pos = c.pos;
+      words.push(w);
+      t = end;
     });
     last = hi;
   }
@@ -77,7 +106,8 @@ function srtCues(text: string): RawCue[] {
     const at = ls.findIndex((l) => ARROW.test(l));
     if (at < 0) continue; // Header, NOTE, STYLE or a stray line.
     const t = ls[at].match(ARROW)!;
-    out.push({ start: seconds(t[1], t[2], t[3], t[4]), end: seconds(t[5], t[6], t[7], t[8]), text: clean(ls.slice(at + 1).join(" ")) });
+    const body = ls.slice(at + 1).join("\n");
+    out.push({ start: seconds(t[1], t[2], t[3], t[4]), end: seconds(t[5], t[6], t[7], t[8]), text: clean(body), pos: anPos(body) });
   }
   return out;
 }
@@ -90,7 +120,7 @@ function sbvCues(text: string): RawCue[] {
   for (const block of norm(text).split(BLANK)) {
     const ls = block.trim().split("\n");
     const t = ls[0]?.match(SBV_ARROW);
-    if (t) out.push({ start: seconds(t[1], t[2], t[3], t[4]), end: seconds(t[5], t[6], t[7], t[8]), text: clean(ls.slice(1).join(" ")) });
+    if (t) out.push({ start: seconds(t[1], t[2], t[3], t[4]), end: seconds(t[5], t[6], t[7], t[8]), text: clean(ls.slice(1).join("\n")) });
   }
   return out;
 }
@@ -119,8 +149,9 @@ function assCues(text: string): RawCue[] {
       const body = [...f.slice(0, col.n - 1), f.slice(col.n - 1).join(",")];
       const start = assTime(body[col.start] ?? "");
       const end = assTime(body[col.end] ?? "");
-      const t = (body[col.text] ?? "").replace(/(?<!\\)\{[^}]*\}/g, "").replace(/\\[Nnh]/g, " ").replace(/\\([{}])/g, "$1");
-      if (!isNaN(start) && !isNaN(end)) out.push({ start, end, text: t });
+      const raw = body[col.text] ?? "";
+      const t = raw.replace(/(?<!\\)\{[^}]*\}/g, "").replace(/\\N/g, "\n").replace(/\\[nh]/g, " ").replace(/\\([{}])/g, "$1");
+      if (!isNaN(start) && !isNaN(end)) out.push({ start, end, text: t, pos: anPos(raw) });
     }
   }
   return out;
@@ -161,7 +192,7 @@ function ttmlCues(text: string): RawCue[] {
   if (typeof DOMParser !== "undefined") {
     const doc = new DOMParser().parseFromString(text, "application/xml");
     const flat = (n: Node): string =>
-      n.nodeType === 3 ? (n.textContent ?? "") : n.nodeName.replace(/^.*:/, "") === "br" ? " " : [...n.childNodes].map(flat).join("");
+      n.nodeType === 3 ? (n.textContent ?? "") : n.nodeName.replace(/^.*:/, "") === "br" ? "\n" : [...n.childNodes].map(flat).join("");
     if (!doc.getElementsByTagName("parsererror").length) {
       for (const p of Array.from(doc.getElementsByTagName("*")).filter((e) => e.localName === "p"))
         ps.push({ attr: (n) => p.getAttribute(n), text: flat(p) });
@@ -172,7 +203,7 @@ function ttmlCues(text: string): RawCue[] {
       const attrs = m[1];
       ps.push({
         attr: (n) => attrs.match(new RegExp(`(?:^|\\s)(?:\\w+:)?${n}\\s*=\\s*["']([^"']*)["']`))?.[1] ?? null,
-        text: m[2].replace(/<(?:\w+:)?br\s*\/?>/gi, " ").replace(/<[^>]*>/g, ""),
+        text: m[2].replace(/<(?:\w+:)?br\s*\/?>/gi, "\n").replace(/<[^>]*>/g, ""),
       });
     }
   }

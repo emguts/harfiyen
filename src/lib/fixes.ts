@@ -1,8 +1,8 @@
 import type { Word } from "../engine";
-import { buildCues, importedCues } from "./cues";
+import { buildCues, cueText, importedCues } from "./cues";
 import type { CheckProfile } from "./subtitleCheck";
 
-export type FixId = "spaces" | "punct" | "capital" | "overlap" | "short" | "gap";
+export type FixId = "spaces" | "punct" | "capital" | "overlap" | "short" | "gap" | "fast";
 
 export const FIXES: { id: FixId; name: string }[] = [
   { id: "spaces", name: "Fazla boşlukları sil" },
@@ -11,6 +11,7 @@ export const FIXES: { id: FixId; name: string }[] = [
   { id: "overlap", name: "Çakışan zamanları düzelt" },
   { id: "short", name: "Kısa altyazıları uzat" },
   { id: "gap", name: "Çok kısa boşlukları kapat" },
+  { id: "fast", name: "Hızlı altyazıları uzat" },
 ];
 
 const PUNCT_ONLY = /^[.,;:!?…)\]»”]+$/;
@@ -82,7 +83,7 @@ const linesOf = (words: Word[]) => importedCues(words) ?? buildCues(words);
 /** Moves the end of some lines' last word; `target` returns the new end or null to leave it. */
 function retimeEnds(
   words: Word[],
-  target: (end: number, start: number, next: { start: number } | undefined, lastStart: number) => number | null,
+  target: (end: number, start: number, next: { start: number } | undefined, lastStart: number, text: string) => number | null,
 ): Step {
   const lines = linesOf(words);
   let out: Word[] | null = null;
@@ -90,7 +91,7 @@ function retimeEnds(
   lines.forEach((line, i) => {
     const li = line.first + line.words.length - 1;
     const last = words[li];
-    const end = target(line.end, line.start, lines[i + 1], last.start);
+    const end = target(line.end, line.start, lines[i + 1], last.start, cueText(line));
     if (end === null || Math.abs(end - last.end) < EPS) return;
     out ??= words.slice();
     out[li] = { ...last, end };
@@ -120,6 +121,19 @@ const fixShort = (words: Word[], p: CheckProfile): Step =>
     return t > end + EPS ? t : null;
   });
 
+/**
+ * A line read faster than the profile allows stays on longer: its end moves on until the reading speed
+ * fits, as far as the next line (less the least gap) and the longest a line may stay.
+ */
+const fixFast = (words: Word[], p: CheckProfile): Step =>
+  retimeEnds(words, (end, start, next, _lastStart, text) => {
+    const chars = text.length;
+    if (!chars || chars / Math.max(end - start, 0.001) <= p.maxCps) return null;
+    const goal = Math.min(start + chars / p.maxCps, start + p.maxDuration);
+    const t = next ? Math.min(goal, next.start - p.minGap) : goal;
+    return t > end + EPS ? t : null;
+  });
+
 /** Applies the chosen fixes in a fixed order; the same array comes back when nothing changed. */
 export function applyFixes(
   words: Word[],
@@ -127,7 +141,7 @@ export function applyFixes(
   profile: CheckProfile,
   lang = "tr",
 ): { words: Word[]; counts: Record<FixId, number> } {
-  const counts: Record<FixId, number> = { spaces: 0, punct: 0, capital: 0, overlap: 0, short: 0, gap: 0 };
+  const counts: Record<FixId, number> = { spaces: 0, punct: 0, capital: 0, overlap: 0, short: 0, gap: 0, fast: 0 };
   let cur = words;
   const run = (id: FixId, f: () => Step) => {
     if (!ids.includes(id)) return;
@@ -141,5 +155,6 @@ export function applyFixes(
   run("overlap", () => fixOverlap(cur));
   run("gap", () => fixGap(cur, profile));
   run("short", () => fixShort(cur, profile));
+  run("fast", () => fixFast(cur, profile));
   return { words: cur, counts };
 }

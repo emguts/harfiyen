@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Word } from "../engine";
-import { findMatches, replaceMatches, squash, type Match } from "../lib/find";
+import { compileQuery, findMatches, replaceMatches, squash, type Match } from "../lib/find";
 import { IconChevron, IconClose } from "./icons";
 import { Button, IconButton } from "./ui";
 
@@ -12,6 +12,7 @@ export function useFind(words: Word[], lang: string) {
   const [query, setQuery] = useState("");
   const [replacement, setReplacement] = useState("");
   const [wholeWord, setWholeWord] = useState(false);
+  const [regex, setRegex] = useState(false);
   // The current hit is the first one at or after this offset (wrapping).
   // An offset rather than an index, so it survives edits and new queries.
   const [anchor, setAnchor] = useState(0);
@@ -19,9 +20,14 @@ export function useFind(words: Word[], lang: string) {
   const [focusTick, setFocusTick] = useState(0);
 
   const matches = useMemo(
-    () => (open ? findMatches(words, query, wholeWord, lang) : []),
-    [open, words, query, wholeWord, lang],
+    () => (open ? findMatches(words, query, { wholeWord, regex }, lang) : []),
+    [open, words, query, wholeWord, regex, lang],
   );
+  // Why a regex query finds nothing, when it does not compile.
+  const error = useMemo(() => {
+    const r = compileQuery(query, regex);
+    return typeof r === "string" ? r : "";
+  }, [query, regex]);
   const current = matches.length ? Math.max(0, matches.findIndex((m) => m.from >= anchor)) : -1;
 
   const show = useCallback(() => {
@@ -35,7 +41,7 @@ export function useFind(words: Word[], lang: string) {
 
   return {
     open, show, close, focusTick,
-    query, setQuery, replacement, setReplacement, wholeWord, setWholeWord,
+    query, setQuery, replacement, setReplacement, wholeWord, setWholeWord, regex, setRegex, error,
     matches, current, setAnchor, lang,
   };
 }
@@ -72,13 +78,15 @@ export function FindBar({
   const replaceOne = () => {
     const m = matches[current];
     if (!m) return;
-    onReplace(replaceMatches(words, [m], find.replacement, find.lang));
+    const next = replaceMatches(words, [m], find.replacement, find.lang, find.regex ? find.query : undefined);
+    onReplace(next);
     // Carry on after the inserted text, so a replacement holding the query is not found again.
-    setAnchor(m.from + squash(find.replacement).length);
+    const grown = next.map((w) => w.text).join(" ").length - words.map((w) => w.text).join(" ").length;
+    setAnchor(Math.max(m.from, m.to + grown));
   };
   const replaceAll = () => {
     if (!matches.length) return;
-    onReplace(replaceMatches(words, matches, find.replacement, find.lang));
+    onReplace(replaceMatches(words, matches, find.replacement, find.lang, find.regex ? find.query : undefined));
     setAnchor(0);
   };
   const keys = (onEnter: (shift: boolean) => void) => (e: React.KeyboardEvent) => {
@@ -92,6 +100,7 @@ export function FindBar({
   };
 
   const hasQuery = !!squash(find.query);
+  const toggle = (on: boolean) => (on ? "bg-line text-fg" : "");
   return (
     <div className="grid flex-none gap-1.5 border-b border-line-soft px-3.5 py-2" role="search">
       <div className="flex items-center gap-1.5">
@@ -101,6 +110,8 @@ export function FindBar({
           value={find.query}
           placeholder="Bul"
           aria-label="Transkriptte bul"
+          aria-invalid={!!find.error}
+          title={find.error || undefined}
           spellCheck={false}
           lang={find.lang}
           onChange={(e) => find.setQuery(e.target.value)}
@@ -112,16 +123,25 @@ export function FindBar({
           }`}
           aria-live="polite"
         >
-          {hasQuery ? (matches.length ? `${current + 1}/${matches.length}` : "Yok") : ""}
+          {hasQuery ? (find.error ? "Hatalı" : matches.length ? `${current + 1}/${matches.length}` : "Yok") : ""}
         </span>
         <IconButton
-          className={find.wholeWord ? "bg-line text-fg" : ""}
+          className={toggle(find.wholeWord)}
           onClick={() => find.setWholeWord(!find.wholeWord)}
           aria-pressed={find.wholeWord}
           title="Yalnızca tam kelime"
           aria-label="Yalnızca tam kelime"
         >
           <span className="text-[11px] font-semibold underline underline-offset-2">ab</span>
+        </IconButton>
+        <IconButton
+          className={toggle(find.regex)}
+          onClick={() => find.setRegex(!find.regex)}
+          aria-pressed={find.regex}
+          title="Düzenli ifade (regex): yerine yazılanda $1, $2 grupları kullanılabilir"
+          aria-label="Düzenli ifade"
+        >
+          <span className="font-mono text-[11px] font-semibold">.*</span>
         </IconButton>
         <IconButton className="disabled:opacity-40" onClick={() => go(-1)} disabled={!matches.length} title="Önceki (⇧Enter)" aria-label="Önceki">
           <span className="grid rotate-180">

@@ -214,7 +214,14 @@ self.addEventListener("fetch", (event) => {
   return {
     plugins: [react(), tailwindcss(), remoteWasm(), offlineSw()],
     define: { __APP_VERSION__: JSON.stringify(version), __BUILD_ID__: JSON.stringify(buildId) },
-    server: { headers: isolation, https, host: !!https },
+    server: {
+      headers: isolation,
+      https,
+      host: !!https,
+      // Not watched: models being rebuilt (`npm run models`) would reload the page on every file written,
+      // and a watched release/ keeps electron-builder from renaming its output folder on Windows (EPERM).
+      watch: { ignored: ["**/public/models/**", "**/release/**", "**/release-*/**", "**/.venv/**", "**/.cache/**"] },
+    },
     preview: { headers: isolation, https, host: !!https },
     optimizeDeps: { exclude: ["onnxruntime-web"] },
     worker: { format: "es", plugins: () => [remoteWasm()] },

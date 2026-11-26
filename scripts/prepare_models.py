@@ -44,6 +44,14 @@ public/models/mel-roformer/.
 Usage:  python scripts/prepare_models.py [--src DIR]
 """
 
+import subprocess
+import sys
+
+# The files read here are UTF-8, but Python on Windows reads text in the locale's code page
+# (cp1254 in Turkish) unless told otherwise: run again in UTF-8 mode.
+if not sys.flags.utf8_mode:
+    sys.exit(subprocess.call([sys.executable, "-X", "utf8", *sys.argv]))
+
 import argparse
 import collections
 import hashlib
@@ -506,6 +514,7 @@ def prepare_formatter(src: Path) -> None:
     print(f"formatter: {sum(cfg['files'].values()) / 1e6:.0f} MB")
 
 
+WHISPER_REPO = "onnx-community/whisper-large-v3-turbo_timestamped"
 WHISPER_OUT = ROOT / "public" / "models" / "whisper-large-v3-turbo"
 # Two choices in the app: fp16 encoder with q4f16 decoder ("Whisper Turbo"),
 # and q4f16 for both ("Whisper Turbo Hafif"); they share the decoder. The *_timestamped export also

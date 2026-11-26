@@ -218,7 +218,7 @@ export function Inspector({
   /** Rounds caption times to the frame grid; undefined when not editable. */
   onSnapFrames?: () => void;
   /** Shot changes: finding them and moving subtitles onto them (TimingSection's props); unset without a video. */
-  shots?: Pick<ComponentProps<typeof TimingSection>, "shots" | "onFindShots" | "onCancelShots" | "shotMoves" | "onSnapShots">;
+  shots?: Pick<ComponentProps<typeof TimingSection>, "shots" | "onFindShots" | "onCancelShots" | "shotMoves" | "onSnapShots" | "autoShots" | "onAutoShots">;
   /** The subtitles export would write, for the quality check; null without a transcript. */
   checkCues: Cue[] | null;
   /** Applies the chosen common subtitle fixes; undefined when not editable. */

@@ -37,6 +37,13 @@ export function replaceRange(words: Word[], first: number, count: number, text: 
     else j++;
   }
 
+  // New words take the place and colour the replaced words shared.
+  const shared = <K extends "pos" | "color">(k: K): Word[K] => (old.every((w) => w[k] === old[0][k]) ? old[0][k] : undefined);
+  const look: Pick<Word, "pos" | "color"> = {};
+  const pos = shared("pos");
+  const color = shared("color");
+  if (pos) look.pos = pos;
+  if (color) look.color = color;
   const out: Word[] = [];
   const spanStart = old[0].start;
   const spanEnd = old[old.length - 1].end;
@@ -60,7 +67,7 @@ export function replaceRange(words: Word[], first: number, count: number, text: 
     let t = lo;
     for (let m = j; m < k; m++) {
       const d = ((hi - lo) * weights[m - j]) / total;
-      out.push({ text: tokens[m], start: t, end: t + d });
+      out.push({ text: tokens[m], start: t, end: t + d, ...look });
       t += d;
     }
     j = k;

@@ -8,11 +8,33 @@ export type ShotsState =
   | { status: "done"; cuts: number[] }
   | { status: "error" };
 
+const AUTO_KEY = "harfiyen.autoShots";
+
+/** Whether shot changes are looked for as soon as a video opens (remembered; on unless turned off). */
+export function useAutoShots(): [boolean, (on: boolean) => void] {
+  const [auto, setAuto] = useState(() => {
+    try {
+      return localStorage.getItem(AUTO_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const set = useCallback((on: boolean) => {
+    setAuto(on);
+    try {
+      localStorage.setItem(AUTO_KEY, on ? "1" : "0");
+    } catch {
+      // Not remembered.
+    }
+  }, []);
+  return [auto, set];
+}
+
 /**
- * The video's shot changes, found in a worker when `find` is called (it decodes every frame, so not
- * by itself); forgotten when the file changes.
+ * The video's shot changes, found in a worker (it decodes every frame) when `find` is called, or by
+ * itself once per file with `auto`; forgotten when the file changes.
  */
-export function useShots(file: File | null): { state: ShotsState; find: () => void; cancel: () => void } {
+export function useShots(file: File | null, auto = false): { state: ShotsState; find: () => void; cancel: () => void } {
   const worker = useRef<Worker | null>(null);
   const nextId = useRef(1);
   const [state, setState] = useState<ShotsState>({ status: "idle" });
@@ -38,6 +60,14 @@ export function useShots(file: File | null): { state: ShotsState; find: () => vo
     };
     w.postMessage({ type: "read", id, file } satisfies ToShots);
   }, [file]);
+
+  // Once per file: a search stopped by hand is not started again until another file opens.
+  const autoFor = useRef<File | null>(null);
+  useEffect(() => {
+    if (!auto || !file || autoFor.current === file) return;
+    autoFor.current = file;
+    find();
+  }, [auto, file, find]);
 
   return { state, find, cancel };
 }

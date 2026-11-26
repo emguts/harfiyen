@@ -1,6 +1,7 @@
 import type { Word } from "../engine";
 import { buildCues, cueText, type Cue } from "./cues";
 import { stamp } from "./format";
+import { groupPos } from "./lineStyle";
 
 /** Split a cue into at most two balanced lines for subtitles. */
 export function twoLines(text: string, max = 42): string {
@@ -40,9 +41,33 @@ export function cueRows(c: Cue, prefix = ""): string {
 /** A cue as subtitle files write it: the speaker's name where it changes, in at most two rows. */
 export const cueBody = (cues: Cue[], i: number, speakers?: string[]) => cueRows(cues[i], lead(cues, i, speakers));
 
+/**
+ * `body` (a cue's text from cueBody) with `wrap` applied to each of the cue's words; the speaker's
+ * name before them is passed through `esc` only.
+ */
+function styleWords(body: string, c: Cue, wrap: (text: string, w: Word) => string, esc = (s: string) => s): string {
+  const parts = body.split(/([ \n])/);
+  const skip = Math.ceil(parts.length / 2) - c.words.length;
+  let n = 0;
+  return parts
+    .map((p, k) => {
+      if (k % 2) return p;
+      const i = n++ - skip;
+      return i >= 0 && c.words[i] ? wrap(esc(p), c.words[i]) : esc(p);
+    })
+    .join("");
+}
+
+/** SRT tags most players read: {\an8} for a line placed on top, {\an5} in the middle; <font color> for colour. */
+const SRT_ALIGN = { top: "{\\an8}", middle: "{\\an5}", bottom: "" };
+
 export function toSrt(cues: Cue[], speakers?: string[]): string {
   return cues
-    .map((c, i) => `${i + 1}\n${stamp(c.start, ",")} --> ${stamp(c.end, ",")}\n${cueBody(cues, i, speakers)}\n`)
+    .map((c, i) => {
+      const pos = groupPos(c.words);
+      const body = styleWords(cueBody(cues, i, speakers), c, (t, w) => (w.color ? `<font color="${w.color}">${t}</font>` : t));
+      return `${i + 1}\n${stamp(c.start, ",")} --> ${stamp(c.end, ",")}\n${pos ? SRT_ALIGN[pos] : ""}${body}\n`;
+    })
     .join("\n");
 }
 
@@ -52,7 +77,12 @@ export function toVtt(cues: Cue[], speakers?: string[]): string {
     const s = speakerOf(c);
     return speakers && s !== undefined ? `<v ${speakers[s].replace(/[<>&]/g, "")}>` : "";
   };
-  const body = cues.map((c) => `${stamp(c.start, ".")} --> ${stamp(c.end, ".")}\n${voice(c)}${cueRows(c)}\n`).join("\n");
+  // A line placed by hand sits where WebVTT's line setting puts it.
+  const line = (c: Cue) => {
+    const pos = groupPos(c.words);
+    return pos === "top" ? " line:8%" : pos === "middle" ? " line:50%" : "";
+  };
+  const body = cues.map((c) => `${stamp(c.start, ".")} --> ${stamp(c.end, ".")}${line(c)}\n${voice(c)}${cueRows(c)}\n`).join("\n");
   return `WEBVTT\n\n${body}`;
 }
 
@@ -152,10 +182,20 @@ export function toAss(cues: Cue[], speakers?: string[], style: AssStyle = DEFAUL
     "Default", style.font.replace(/,/g, " "), Math.round(style.size), assColor(style.color), assColor(style.color), assColor(style.outline),
     "&H80000000", style.bold ? -1 : 0, 0, 0, 0, 100, 100, 0, 0, 1, Math.max(1, Math.round(style.size / 18)), 0, align, 60, 60, 60, 1,
   ].join(",");
-  const events = cues.map(
-    (c, i) =>
-      `Dialogue: 0,${t(c.start)},${t(c.end)},Default,,0,0,0,,${cueBody(cues, i, speakers).replace(/[{}]/g, (b) => `\\${b}`).replace(/\n/g, "\\N")}`,
-  );
+  const ALIGN = { bottom: 2, middle: 5, top: 8 };
+  // ASS's inline colour is BGR without the alpha; a word's own colour ends by going back to the style's.
+  const inline = (hex: string) => `&H${assColor(hex).slice(4)}&`;
+  const events = cues.map((c, i) => {
+    const pos = groupPos(c.words);
+    const an = pos && pos !== style.position ? `{\\an${ALIGN[pos]}}` : "";
+    const body = styleWords(
+      cueBody(cues, i, speakers),
+      c,
+      (txt, w) => (w.color ? `{\\c${inline(w.color)}}${txt}{\\c${inline(style.color)}}` : txt),
+      (s) => s.replace(/[{}]/g, (b) => `\\${b}`),
+    ).replace(/\n/g, "\\N");
+    return `Dialogue: 0,${t(c.start)},${t(c.end)},Default,,0,0,0,,${an}${body}`;
+  });
   return [
     "[Script Info]",
     "ScriptType: v4.00+",
