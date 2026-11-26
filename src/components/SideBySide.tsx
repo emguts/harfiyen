@@ -166,9 +166,22 @@ export function SideBySide({ source, target, sourceLabel, targetLabel, time, pla
   if (active >= 0 && active === pairs.length - 1 && time > pairs[active].line.end + 0.25) active = -1;
 
   const list = useRef<HTMLUListElement>(null);
-  // Follow playback: keep the active row in view while playing.
+  // Follow playback: keep the active row in view while playing, but not for a few seconds after the reader
+  // scrolled by hand (as the transcript does). The list scrolls inside its panel ([data-scroll]).
+  const userScrolledAt = useRef(0);
   useEffect(() => {
-    if (!playing || active < 0) return;
+    const el = list.current?.closest("[data-scroll]");
+    if (!el) return;
+    const onUser = () => (userScrolledAt.current = Date.now());
+    el.addEventListener("wheel", onUser, { passive: true });
+    el.addEventListener("touchmove", onUser, { passive: true });
+    return () => {
+      el.removeEventListener("wheel", onUser);
+      el.removeEventListener("touchmove", onUser);
+    };
+  }, []);
+  useEffect(() => {
+    if (!playing || active < 0 || Date.now() - userScrolledAt.current < 4000) return;
     list.current?.children[active]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }, [active, playing]);
 

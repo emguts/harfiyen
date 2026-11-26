@@ -1,6 +1,6 @@
 import type { Cue } from "./cues";
 import { cueText } from "./cues";
-import { lead, twoLines } from "./exporters";
+import { cueRows, lead } from "./exporters";
 
 export type CheckProfileId = "standard" | "fast" | "kids";
 
@@ -45,9 +45,10 @@ export interface CueIssue {
 export function checkCues(cues: Cue[], profile: CheckProfile, speakers?: string[]): CueIssue[] {
   const out: CueIssue[] = [];
   cues.forEach((cue, i) => {
-    const text = lead(cues, i, speakers) + cueText(cue);
-    // Split as the export splits (42), then hold each line to the profile's limit.
-    const lines = twoLines(text).split("\n");
+    const name = lead(cues, i, speakers);
+    const text = name + cueText(cue);
+    // Split as the export splits (a hand-placed break, else balanced at 42), then hold each line to the profile's limit.
+    const lines = cueRows(cue, name).split("\n");
     const duration = cue.end - cue.start;
     const cps = text.length / Math.max(duration, 0.001);
     const longestLine = Math.max(...lines.map((l) => l.length));
@@ -58,7 +59,8 @@ export function checkCues(cues: Cue[], profile: CheckProfile, speakers?: string[
     if (duration < profile.minDuration) kinds.push("short");
     if (duration > profile.maxDuration) kinds.push("long");
     if (longestLine > profile.maxLine || lines.length > 2) kinds.push("line");
-    if (gapAfter !== null && gapAfter < 0) kinds.push("overlap");
+    // Within a millisecond counts as back to back: imported times add up with rounding errors.
+    if (gapAfter !== null && gapAfter < -0.001) kinds.push("overlap");
     // Back-to-back cues (no gap at all) are chained on purpose; only a sliver of a gap flickers.
     else if (gapAfter !== null && gapAfter > 0.001 && gapAfter < profile.minGap) kinds.push("gap");
     if (kinds.length) out.push({ index: i, cue, kinds, cps, duration, longestLine, lines: lines.length, gapAfter });

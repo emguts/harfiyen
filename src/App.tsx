@@ -64,7 +64,7 @@ import { CHECK_PROFILES, type CheckProfileId } from "./lib/subtitleCheck";
 import { replaceRange } from "./lib/edit";
 import { SideBySide } from "./components/SideBySide";
 import { offFrame, retime, shiftAll, shiftSpan, snapToFrames, spanAt } from "./lib/timing";
-import { joinAt, resetLines, splitAt } from "./lib/lines";
+import { joinAt, resetLines, splitAt, toggleBreak } from "./lib/lines";
 import {
   alignText,
   applySpans,
@@ -96,6 +96,8 @@ import { useTabProgress } from "./lib/useTabProgress";
 import { shortCount, useStars } from "./lib/useStars";
 import { useSourceInfo } from "./lib/useSourceInfo";
 import { useWaveform } from "./lib/useWaveform";
+import { useShots } from "./lib/useShots";
+import { snapToShots } from "./lib/shots";
 import { useLogo } from "./lib/logo";
 import { usePhoto } from "./lib/photo";
 import { useGroundPreview } from "./lib/groundPreview";
@@ -202,6 +204,8 @@ const LANG_BTN =
 /** Welcome-screen buttons: long file names are cut; full width on phones. */
 const DROP_BTN =
   "min-w-0 max-w-full truncate max-[480px]:h-11 max-[480px]:w-full [&_svg]:mr-1.5";
+/** No shot changes found (yet): one empty list, so the timeline does not redraw for a new one. */
+const NO_SHOTS: number[] = [];
 const ACCEPT = `audio/*,video/*,.mkv,.mov,.m4a,.flac,.ogg,.opus,${SUBTITLE_EXTS},${PROJECT_EXT}`;
 
 type PickerWindow = Window & {
@@ -1141,6 +1145,10 @@ export function App() {
     (nextFirst: number) => commitWords(joinAt(shown, nextFirst)),
     [shown, commitWords],
   );
+  const onToggleBreak = useCallback(
+    (index: number) => commitWords(toggleBreak(shown, index)),
+    [shown, commitWords],
+  );
   const onResetLines = useCallback(
     () => commitWords(resetLines(shown)),
     [shown, commitWords],
@@ -1686,6 +1694,16 @@ export function App() {
   const badCodec = undecodable(sourceInfo);
   // Frame grid of a video source (exact average, e.g. 29.97002997; rounded only for display).
   const frameRate = sourceInfo?.video && sourceInfo.fps > 0 ? sourceInfo.fps : null;
+  // Shot changes, looked for on request (every frame is decoded); subtitles near one can move onto it.
+  const shotFinder = useShots(job?.live || !sourceInfo?.video ? null : (job?.file ?? null));
+  const shotCuts = shotFinder.state.status === "done" || shotFinder.state.status === "running" ? shotFinder.state.cuts : NO_SHOTS;
+  const shotSnap = useMemo(
+    () => (shotFinder.state.status === "done" ? snapToShots(shown, shotFinder.state.cuts) : null),
+    [shotFinder.state, shown],
+  );
+  const onSnapShots = useCallback(() => {
+    if (shotSnap?.count) commitWords(shotSnap.words);
+  }, [shotSnap, commitWords]);
   const offFrameCount = useMemo(() => (frameRate ? offFrame(shown, frameRate) : 0), [shown, frameRate]);
   const onSnapFrames = useCallback(() => {
     if (frameRate) commitWords(snapToFrames(shown, frameRate));
@@ -2170,7 +2188,7 @@ export function App() {
                   </button>
                 ))}
                 <button
-                  className={LANG_BTN}
+                  className={`${LANG_BTN} whitespace-nowrap`}
                   aria-pressed={sideActive}
                   title="Çeviriyi transkriptle yan yana, satır satır düzenle"
                   disabled={job?.status === "running"}
@@ -2349,6 +2367,7 @@ export function App() {
                 onSplitLine={editable ? onSplitLine : undefined}
                 onMergeLine={editable ? onMergeLine : undefined}
                 onResetLines={editable ? onResetLines : undefined}
+                onToggleBreak={editable ? onToggleBreak : undefined}
                 onClearBleeps={canBleep ? onClearBleeps : undefined}
                 cutSummary={jumpCutSummary}
               />
@@ -2606,6 +2625,17 @@ export function App() {
           frameRate={frameRate}
           offFrame={offFrameCount}
           onSnapFrames={editable ? onSnapFrames : undefined}
+          shots={
+            frameRate
+              ? {
+                  shots: shotFinder.state,
+                  onFindShots: shotFinder.find,
+                  onCancelShots: shotFinder.cancel,
+                  shotMoves: shotSnap?.count ?? 0,
+                  onSnapShots: editable ? onSnapShots : undefined,
+                }
+              : undefined
+          }
           checkCues={editable ? checkedCues : null}
           onFix={editable ? onFixSubtitles : undefined}
           previewFix={editable ? previewFix : undefined}
@@ -2733,6 +2763,7 @@ export function App() {
             onRange={trimming ? setTrimDraft : undefined}
             cuts={cuts}
             onCueTime={editable ? onTimelineCueTime : undefined}
+            shots={shotCuts}
           />
         ) : (
           <div className={TIMELINE} />

@@ -48,6 +48,8 @@ interface Props {
   onMergeLine?: (nextFirst: number) => void;
   /** Back to automatic lines. */
   onResetLines?: () => void;
+  /** Starts the second row of the selected word's subtitle at it, or takes that break off (Shift+Enter). */
+  onToggleBreak?: (index: number) => void;
   /** Takes the bleep off every word. */
   onClearBleeps?: () => void;
   cutSummary?: { count: number; before: number; after: number } | null;
@@ -316,6 +318,11 @@ const CueRow = memo(function CueRow({
                     </button>{" "}
                   </>
                 )}
+                {w.br && i > 0 && (
+                  <span className="mr-0.5 text-[11px] text-fg-3 select-none" title="Altyazının ikinci satırı burada başlar" aria-label="satır kırılımı">
+                    ↵
+                  </span>
+                )}
                 <span
                   data-word-index={idx}
                   onPointerDown={
@@ -499,6 +506,7 @@ export function Transcript({
   onSplitLine,
   onMergeLine,
   onResetLines,
+  onToggleBreak,
   onClearBleeps,
   cutSummary,
 }: Props) {
@@ -618,6 +626,22 @@ export function Transcript({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onSplitLine, selection, words.length, cues]);
+
+  // Shift+Enter puts the subtitle's row break before the selected word (or takes it off).
+  useEffect(() => {
+    if (!onToggleBreak || !selection) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" || !e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.tagName === "BUTTON" || t.isContentEditable)) return;
+      if (selection[0] <= 0 || selection[0] >= words.length) return;
+      e.preventDefault();
+      onToggleBreak(selection[0]);
+      window.getSelection()?.removeAllRanges();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onToggleBreak, selection, words.length]);
 
   // Delete / Backspace cuts (or restores) the selected word or range of words.
   useEffect(() => {
@@ -745,12 +769,12 @@ export function Transcript({
     selCount > 0 &&
     Array.from({ length: selCount }, (_, k) => selection[0] + k).every((idx) => words[idx]?.bleep);
   const canSplit = !!onSplitLine && selection !== null && selection[0] > 0 && selection[0] < words.length && !cues.some((c) => c.first === selection[0]);
-  const hasCues = words.some((w) => w.cue);
+  const hasCues = words.some((w) => w.cue || w.br);
   const savedSec = cutSummary ? Math.max(0, cutSummary.before - cutSummary.after) : 0;
 
   return (
     <div>
-      {(onToggleWords || onToggleBleep || onSplitLine || onResetLines) && !running && words.length > 0 && (
+      {(onToggleWords || onToggleBleep || onSplitLine || onResetLines || onToggleBreak) && !running && words.length > 0 && (
         <div
           className="sticky top-0 z-10 flex flex-wrap items-center gap-1.5 border-b border-line-soft bg-pane/95 px-3 py-1.5 backdrop-blur-md"
           role="toolbar"
@@ -838,6 +862,22 @@ export function Transcript({
             >
               <IconSplit size={12} />
               <span>Buradan böl</span>
+            </button>
+          )}
+
+          {selection && !cutMode && onToggleBreak && (
+            <button
+              type="button"
+              disabled={selection[0] <= 0 || cues.some((c) => c.first === selection[0])}
+              onClick={() => {
+                onToggleBreak(selection[0]);
+                window.getSelection()?.removeAllRanges();
+              }}
+              title="Altyazının ikinci satırını seçili kelimeden başlat ya da bu kırılımı kaldır (Shift+Enter)"
+              className={`${CHIP_BTN} border-line bg-well text-fg-2 hover:border-line-strong hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-45`}
+            >
+              <span aria-hidden>↵</span>
+              <span>{words[selection[0]]?.br ? "Kırılımı kaldır" : "Alt satıra geç"}</span>
             </button>
           )}
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { TimeRange } from "../lib/useTranscriber";
 import type { Cue } from "../lib/cues";
 import { clock } from "../lib/format";
@@ -45,6 +45,7 @@ export function Timeline({
   onRange,
   cuts = NO_CUTS,
   onCueTime,
+  shots = NO_SHOTS,
 }: {
   peaks: Float32Array;
   duration: number;
@@ -66,6 +67,8 @@ export function Timeline({
   cuts?: TimeRange[];
   /** Caption blocks can be dragged (edges or body); called once on release with the old and new times. */
   onCueTime?: (from: CueSpan, to: CueSpan) => void;
+  /** Shot changes found in the video, file seconds: a tick at each. */
+  shots?: number[];
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   // The caption block being dragged: read by the draw loop, so it is drawn at its preview position.
@@ -73,16 +76,67 @@ export function Timeline({
   // Bumped on every preview change so the loop redraws.
   const dragVersion = useRef(0);
   const total = Math.max(duration, decoded, peaks.length * PEAK_STEP, 1);
-  // The span shown: the trim once it is kept, the whole file while it is edited (or with none).
-  const [v0, v1] = spanOf(range, !!onRange, total);
+  // The span the timeline covers: the trim once it is kept, the whole file while it is edited (or with none).
+  const [b0, b1] = spanOf(range, !!onRange, total);
+  // Zoomed in (Ctrl/⌘ + wheel): the part of that span shown; null shows all of it.
+  const [zoomed, setZoomed] = useState<[number, number] | null>(null);
+  const [v0, v1] = zoomed && !onRange ? clampView(zoomed, b0, b1) : [b0, b1];
+  // A new span (a trim kept or edited, another file) starts unzoomed.
+  useEffect(() => setZoomed(null), [b0, b1]);
+  // While zoomed and playing, the view pages along with the playhead.
+  useEffect(() => {
+    if (!zoomed || !media) return;
+    let raf = 0;
+    const follow = () => {
+      raf = requestAnimationFrame(follow);
+      if (media.paused || drag.current) return;
+      const t = media.currentTime;
+      const [a, b] = clampView(zoomed, b0, b1);
+      if (t > b || t < a) {
+        const len = b - a;
+        setZoomed(clampView([t - len * 0.1, t + len * 0.9], b0, b1));
+      }
+    };
+    raf = requestAnimationFrame(follow);
+    return () => cancelAnimationFrame(raf);
+  }, [zoomed, media, b0, b1]);
+  // Ctrl/⌘ + wheel zooms around the pointer; the wheel alone pans while zoomed. Not passive, so the page does not zoom or scroll.
+  const box = useRef<HTMLDivElement>(null);
+  // The trim handles are placed on the whole file, so there is no zooming while the trim is edited.
+  const viewRef = useRef({ v0, v1, b0, b1, off: !!live || !!onRange });
+  viewRef.current = { v0, v1, b0, b1, off: !!live || !!onRange };
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const { v0, v1, b0, b1, off } = viewRef.current;
+      if (off) return;
+      const r = el.getBoundingClientRect();
+      const span = v1 - v0;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const at = v0 + ((e.clientX - r.left) / r.width) * span;
+        const len = Math.min(b1 - b0, Math.max(MIN_VIEW, span * Math.exp(e.deltaY * 0.002)));
+        if (len >= b1 - b0 - 1e-6) return setZoomed(null);
+        const k = (at - v0) / span;
+        setZoomed(clampView([at - k * len, at - k * len + len], b0, b1));
+      } else if (span < b1 - b0 - 1e-6) {
+        e.preventDefault();
+        const d = ((Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) / r.width) * span;
+        setZoomed(clampView([v0 + d, v1 + d], b0, b1));
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   // Latest props for the animation loop, which never restarts.
   const editing = !!onRange;
   // Counts the cut lists seen, so a new one redraws without comparing them.
   const cutsSeen = useRef(0);
   const cutsVersion = useMemo(() => ++cutsSeen.current, [cuts]);
-  const props = useRef({ peaks, total, decoded, doneFrom, time, media, cues, live, range, editing, cuts, cutsVersion });
-  props.current = { peaks, total, decoded, doneFrom, time, media, cues, live, range, editing, cuts, cutsVersion };
+  const props = useRef({ peaks, total, decoded, doneFrom, time, media, cues, live, range, editing, cuts, cutsVersion, shots, zoomed: [v0, v1] as [number, number] | null });
+  props.current = { peaks, total, decoded, doneFrom, time, media, cues, live, range, editing, cuts, cutsVersion, shots, zoomed: zoomed ? [v0, v1] : null };
   // The colours are read once per theme.
   const theme = useTheme();
 
@@ -128,7 +182,7 @@ export function Timeline({
       const t = p.media && !p.live ? p.media.currentTime : p.time;
       const now = performance.now();
 
-      const target = spanOf(p.range, p.editing, p.total);
+      const target = p.zoomed ?? spanOf(p.range, p.editing, p.total);
       const mode = `${p.editing}|${p.range?.start}|${p.range?.end}`;
       if (!view || p.total !== lastTotal || still.matches) zoom = null;
       else if (mode !== lastMode && (view[0] !== target[0] || view[1] !== target[1])) {
@@ -146,7 +200,7 @@ export function Timeline({
       const dg = drag.current;
       const key = p.live
         ? `live${now}`
-        : `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${t}|${p.peaks.length}|${p.total}|${p.cues.length}|${p.range?.start}|${p.range?.end}|${p.editing}|${view[0]}|${view[1]}|${p.cutsVersion}`;
+        : `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${t}|${p.peaks.length}|${p.total}|${p.cues.length}|${p.range?.start}|${p.range?.end}|${p.editing}|${view[0]}|${view[1]}|${p.cutsVersion}|${p.shots.length}`;
       if (key === lastKey) return;
       lastKey = key;
 
@@ -236,6 +290,13 @@ export function Timeline({
         g.fill();
       }
 
+      // Shot changes: a short tick at the top.
+      g.fillStyle = C.trim;
+      for (const s of p.shots) {
+        if (s < v0 || s > v1) continue;
+        g.fillRect(Math.round(X(s)) - 0.5, 0, 1.5, 5);
+      }
+
       // The jump cuts: dimmed, an edge at each so cuts side by side stay apart (not while the trim is edited).
       if (!p.editing) {
         for (const cut of p.cuts) {
@@ -297,8 +358,11 @@ export function Timeline({
       const x1 = Math.max(x0 + 2, X(cue.end));
       const d0 = Math.abs(x - x0);
       const d1 = Math.abs(x - x1);
-      // Blocks too narrow for two edges move as a whole.
-      if (x1 - x0 >= 14 && Math.min(d0, d1) <= EDGE_PX) return { cue, mode: d0 <= d1 ? "start" : "end" };
+      if (x1 - x0 >= 14) {
+        if (Math.min(d0, d1) <= EDGE_PX) return { cue, mode: d0 <= d1 ? "start" : "end" };
+      } else if (x < x0 && x0 - x <= EDGE_PX) return { cue, mode: "start" };
+      // A block too narrow for edges inside it is taken by its edges just outside it, and moved from inside.
+      else if (x > x1 && x - x1 <= EDGE_PX) return { cue, mode: "end" };
       if (!body && x >= x0 && x <= x1) body = cue;
     }
     return body ? { cue: body, mode: "move" } : null;
@@ -340,7 +404,9 @@ export function Timeline({
 
   return (
     <div
+      ref={box}
       className={`${TIMELINE} ${live ? "cursor-default" : ""}`}
+      title={live ? undefined : zoomed ? "Ctrl/⌘ + tekerlek: yakınlaştır · tekerlek: kaydır · 0: hepsini göster" : "Ctrl/⌘ + tekerlek ile yakınlaştır"}
       role="slider"
       tabIndex={live ? -1 : 0}
       aria-label="Zaman çizelgesi"
@@ -384,6 +450,11 @@ export function Timeline({
           return;
         }
         if (live) return;
+        if (e.key === "0" && zoomed) {
+          setZoomed(null);
+          e.preventDefault();
+          return;
+        }
         if (e.key === "ArrowRight") onSeek(Math.min(v1, time + 5));
         else if (e.key === "ArrowLeft") onSeek(Math.max(v0, time - 5));
         else return;
@@ -412,6 +483,17 @@ function spanOf(range: TimeRange | null, editing: boolean, total: number): [numb
 }
 
 const NO_CUTS: TimeRange[] = [];
+const NO_SHOTS: number[] = [];
+
+/** Shortest span the timeline zooms in to, seconds. */
+const MIN_VIEW = 2;
+
+/** A zoomed view kept inside [b0, b1], its length kept. */
+function clampView([a, b]: [number, number], b0: number, b1: number): [number, number] {
+  const len = Math.min(b - a, b1 - b0);
+  const s = Math.max(b0, Math.min(a, b1 - len));
+  return [s, s + len];
+}
 
 /** A caption block's times, file seconds. */
 type CueSpan = { start: number; end: number };

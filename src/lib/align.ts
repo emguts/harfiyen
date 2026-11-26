@@ -58,14 +58,33 @@ export const normalize = (s: string) =>
     .replace(/ı/g, "i")
     .replace(/[^\p{L}\p{N}]/gu, "");
 
-function editDistance(a: string, b: string) {
-  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+// Two rows reused by every editDistance call; they grow with the longest word seen.
+let rowA = new Int32Array(64);
+let rowB = new Int32Array(64);
+
+/** Levenshtein distance; once every way through is past `limit`, stops and returns limit + 1. */
+function editDistance(a: string, b: string, limit = Infinity) {
+  if (rowA.length <= b.length) {
+    rowA = new Int32Array(b.length * 2 + 1);
+    rowB = new Int32Array(b.length * 2 + 1);
+  }
+  let prev = rowA;
+  let cur = rowB;
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
   for (let i = 1; i <= a.length; i++) {
-    const cur = [i];
+    cur[0] = i;
+    let low = i;
+    const ca = a.charCodeAt(i - 1);
     for (let j = 1; j <= b.length; j++) {
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      const sub = prev[j - 1] + (ca === b.charCodeAt(j - 1) ? 0 : 1);
+      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, sub);
+      cur[j] = v;
+      if (v < low) low = v;
     }
+    if (low > limit) return limit + 1;
+    const t = prev;
     prev = cur;
+    cur = t;
   }
   return prev[b.length];
 }
@@ -75,6 +94,16 @@ export function similarity(a: string, b: string) {
   if (!a || !b) return 0;
   if (a === b) return 1;
   return 1 - editDistance(a, b) / Math.max(a.length, b.length);
+}
+
+/** similarity(a, b), or 0 when it is below `min` (worked out only as far as needed to know). */
+function similarityAtLeast(a: string, b: string, min: number) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const len = Math.max(a.length, b.length);
+  const d = editDistance(a, b, Math.floor((1 - min) * len));
+  const s = 1 - d / len;
+  return s >= min ? s : 0;
 }
 
 /**
@@ -87,14 +116,24 @@ function matchNormalized(a: string[], b: string[]): number[] {
   const N = a.length;
   const M = b.length;
   const W = M + 1;
-  // Speech says the same words again and again: each pair is compared once.
-  const seen = new Map<string, number>();
-  const sim = (x: string, y: string) => {
+  // Speech says the same words again and again: each pair of distinct spellings is compared once.
+  const ids = new Map<string, number>();
+  const idOf = (w: string) => {
+    let id = ids.get(w);
+    if (id === undefined) ids.set(w, (id = ids.size));
+    return id;
+  };
+  const ai = a.map(idOf);
+  const bi = b.map(idOf);
+  const seen = new Map<number, number>();
+  const sim = (x: number, y: number) => {
+    const sx = a[x];
+    const sy = b[y];
     // Lengths this far apart cannot reach MIN_SIM.
-    if (Math.min(x.length, y.length) < MIN_SIM * Math.max(x.length, y.length)) return 0;
-    const key = `${x}\0${y}`;
+    if (Math.min(sx.length, sy.length) < MIN_SIM * Math.max(sx.length, sy.length)) return 0;
+    const key = ai[x] * ids.size + bi[y];
     let v = seen.get(key);
-    if (v === undefined) seen.set(key, (v = similarity(x, y)));
+    if (v === undefined) seen.set(key, (v = similarityAtLeast(sx, sy, MIN_SIM)));
     return v;
   };
   const score = new Float32Array((N + 1) * W);
@@ -107,7 +146,7 @@ function matchNormalized(a: string[], b: string[]): number[] {
     for (let j = 1; j <= M; j++) {
       // Words spelled too differently never match: a part in another language
       // must not claim lines just because skipping costs more.
-      const s = sim(a[i - 1], b[j - 1]);
+      const s = sim(i - 1, j - 1);
       const diag = s >= MIN_SIM ? score[(i - 1) * W + j - 1] + 2 * s - 1 : -Infinity;
       const up = score[(i - 1) * W + j] - GAP_TEXT;
       const left = score[i * W + j - 1] - GAP_HEARD;

@@ -26,9 +26,23 @@ export function lead(cues: Cue[], i: number, speakers?: string[]): string {
   return `${speakers[s]}: `;
 }
 
+/**
+ * A cue's text in at most two rows: where a word carries `br` (a break placed by hand) when one does,
+ * else balanced by twoLines. `prefix` (a speaker's name) goes before the first row.
+ */
+export function cueRows(c: Cue, prefix = ""): string {
+  const at = c.words.findIndex((w, k) => k > 0 && w.br);
+  if (at < 0) return twoLines(prefix + cueText(c));
+  const join = (ws: Word[]) => ws.map((w) => w.text).join(" ");
+  return `${prefix}${join(c.words.slice(0, at))}\n${join(c.words.slice(at))}`;
+}
+
+/** A cue as subtitle files write it: the speaker's name where it changes, in at most two rows. */
+export const cueBody = (cues: Cue[], i: number, speakers?: string[]) => cueRows(cues[i], lead(cues, i, speakers));
+
 export function toSrt(cues: Cue[], speakers?: string[]): string {
   return cues
-    .map((c, i) => `${i + 1}\n${stamp(c.start, ",")} --> ${stamp(c.end, ",")}\n${twoLines(lead(cues, i, speakers) + cueText(c))}\n`)
+    .map((c, i) => `${i + 1}\n${stamp(c.start, ",")} --> ${stamp(c.end, ",")}\n${cueBody(cues, i, speakers)}\n`)
     .join("\n");
 }
 
@@ -38,7 +52,7 @@ export function toVtt(cues: Cue[], speakers?: string[]): string {
     const s = speakerOf(c);
     return speakers && s !== undefined ? `<v ${speakers[s].replace(/[<>&]/g, "")}>` : "";
   };
-  const body = cues.map((c) => `${stamp(c.start, ".")} --> ${stamp(c.end, ".")}\n${voice(c)}${twoLines(cueText(c))}\n`).join("\n");
+  const body = cues.map((c) => `${stamp(c.start, ".")} --> ${stamp(c.end, ".")}\n${voice(c)}${cueRows(c)}\n`).join("\n");
   return `WEBVTT\n\n${body}`;
 }
 
@@ -74,8 +88,6 @@ export function download(name: string, text: string, type: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-
-const cueBody = (cues: Cue[], i: number, speakers?: string[]) => twoLines(lead(cues, i, speakers) + cueText(cues[i]));
 
 /** YouTube's SBV: "H:MM:SS.mmm,H:MM:SS.mmm". */
 export function toSbv(cues: Cue[], speakers?: string[]): string {

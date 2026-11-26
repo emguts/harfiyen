@@ -6,7 +6,9 @@
 
 import type { Word } from "../src/engine";
 import { importedCues } from "../src/lib/cues";
-import { materializeLines, joinAt, mergeWithNext, resetLines, splitAt } from "../src/lib/lines";
+import { materializeLines, joinAt, mergeWithNext, resetLines, splitAt, toggleBreak } from "../src/lib/lines";
+import { buildCues as cuesOf } from "../src/lib/cues";
+import { cueRows } from "../src/lib/exporters";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = "") {
@@ -75,6 +77,17 @@ const starts = (ws: Word[]) => ws.flatMap((w, i) => (w.cue ? [i] : [])).join(","
   check("joinAt: sınır yoksa aynen", joinAt(j, 1) === j);
   const sp = splitAt(mk().map((w, i) => ({ ...w, speaker: i < 2 ? 0 : 1 })), 2);
   check("joinAt: konuşmacılar arası birleşmez", joinAt(sp, 2) === sp);
+}
+
+{
+  const b = toggleBreak(mk(), 1);
+  check("kırılım: kelimeye br konur", !!b[1].br && !b[0].br);
+  check("kırılım: satırın ilk kelimesinde bir şey olmaz", toggleBreak(mk(), 0) === mk() || !toggleBreak(mk(), 0).some((w) => w.br));
+  const moved = toggleBreak(b, 2);
+  check("kırılım: altyazıda tek kırılım kalır", !moved[1].br && !!moved[2].br);
+  check("kırılım: ikinci kez kaldırır", !toggleBreak(b, 1)[1].br);
+  check("kırılım: dışa aktarmada orada bölünür", cueRows(cuesOf(b)[0]) === "bir\niki üç",JSON.stringify(cueRows(cuesOf(b)[0])));
+  check("kırılım: sıfırla kaldırır", !resetLines(b).some((w) => w.br));
 }
 
 if (failed) {

@@ -268,7 +268,8 @@ export class CaptionRenderer {
     widths.forEach((w, i) => {
       const cur = lines[lines.length - 1];
       const add = (cur.length ? space + wordPad * 2 : 0) + w + wordPad * 2;
-      if (cur.length && lineW + add > maxW) {
+      // A break placed by hand (`br`) always starts a new line.
+      if (cur.length && (lineW + add > maxW || g.words[i].br)) {
         lines.push([i]);
         lineW = w + wordPad * 2;
       } else {

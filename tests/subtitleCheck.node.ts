@@ -55,6 +55,13 @@ check("uzun", kinds([cue(0, 8, 40)]) === "long", kinds([cue(0, 8, 40)]));
   check("boşluk etiketi", issueLabel(gap, "gap") === "Boşluk 50 ms", issueLabel(gap, "gap"));
 }
 
+{
+  // Back-to-back cues whose times add up a hair past each other (rounding) do not overlap.
+  const a: Cue = { start: 0, end: 2.0000000001, first: 0, words: [{ text: "merhaba dünya", start: 0, end: 2.0000000001 }] };
+  const b: Cue = { start: 2, end: 4, first: 1, words: [{ text: "nasılsın bugün", start: 2, end: 4 }] };
+  check("yuvarlama farkı çakışma sayılmaz", checkCues([a, b], CHECK_PROFILES[0]).length === 0);
+}
+
 if (failed) {
   console.log(`\n${failed} failed`);
   process.exit(1);

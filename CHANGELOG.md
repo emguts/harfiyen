@@ -27,13 +27,23 @@ Yeni sürümler en üstte.
   bölünür; satırın **Sonrakiyle birleştir** düğmesi iki satırı birleştirir. Bölünen ve birleştirilen satırlar SRT, VTT
   ve altyazıda da öyle kalır; **Satırları otomatiğe döndür** ile otomatik satırlara dönülür.
 - **Zaman çizelgesinde sürükle:** Zaman çizelgesindeki altyazı blokları kenarından çekilerek uzatılıp kısaltılır,
-  ortasından tutulup kaydırılır. **Esc** sürüklemeyi bırakır.
+  ortasından tutulup kaydırılır. **Esc** sürüklemeyi bırakır. Çok kısa blokların kenarı hemen dışından tutulur.
+- **Zaman çizelgesinde yakınlaştırma:** **Ctrl/⌘ + tekerlek** imlecin olduğu yere yakınlaştırır, tekerlek
+  yakınlaşmışken kaydırır, **0** hepsini gösterir. Oynatırken görünüm oynatma çizgisini izler.
+- **Satır içi kırılım:** Bir kelime seçip **Alt satıra geç** (ya da **Shift+Enter**) ile altyazının ikinci satırı o
+  kelimeden başlar; transkriptte ↵ ile gösterilir. SRT, VTT, ASS, SBV, TTML ve videodaki altyazı bu kırılıma uyar.
+- **Kesmelere oturt:** **Metin → Zamanlama**'daki **Sahne kesmelerini bul** videonun görüntüsünün değiştiği anları
+  bulur ve zaman çizelgesinde işaretler; **Kesmelere oturt**, kesmeye 0,3 sn'den yakın başlangıç ve bitişleri tam o
+  ana taşır.
 - **Kareye oturt:** **Metin → Zamanlama**'daki düğme başlangıç ve bitişleri videonun karelerine yuvarlar; kaç zamanın
   kare dışında olduğu yanında yazar.
 - **Yeni altyazı biçimleri:** ASS/SSA, SBV (YouTube), LRC (şarkı sözü) ve TTML/DFXP dosyaları açılır. ASS, SBV, LRC ve
   TTML olarak da dışa aktarılır; ASS altyazının yazı tipini, boyutunu, rengini ve konumunu taşır.
 - **Çeviri yan yana:** Çeviri varken transkriptin dil düğmelerinin yanındaki **Yan yana** ile kaynak ve çeviri satır
-  satır yan yana görünür ve ikisi de buradan düzenlenir; çevirisi olmayan satıra da çeviri yazılabilir.
+  satır yan yana görünür ve ikisi de buradan düzenlenir; çevirisi olmayan satıra da çeviri yazılabilir. Elle
+  kaydırınca oynatma takibi birkaç saniye bekler.
+- Metni sese hizalama uzun metinlerde yaklaşık dört kat hızlandı.
+- Altyazı denetimi, alt alta gelen altyazıları yuvarlama farkı yüzünden artık "Çakışıyor" diye göstermiyor.
 
 ## v0.6.0 (7 Kasım 2026)
 

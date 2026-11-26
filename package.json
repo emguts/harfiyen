@@ -27,6 +27,7 @@
     "test:fixes": "tsx tests/fixes.node.ts",
     "test:formats": "tsx tests/formats.node.ts",
     "test:lines": "tsx tests/lines.node.ts",
+    "test:shots": "tsx tests/shots.node.ts",
     "test:check": "tsx tests/subtitleCheck.node.ts",
     "test:align": "tsx tests/align.node.ts",
     "test:cuts": "tsx tests/cuts.node.ts",

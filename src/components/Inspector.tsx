@@ -121,6 +121,7 @@ export function Inspector({
   frameRate,
   offFrame,
   onSnapFrames,
+  shots,
   checkCues,
   onFix,
   previewFix,
@@ -216,6 +217,8 @@ export function Inspector({
   offFrame?: number;
   /** Rounds caption times to the frame grid; undefined when not editable. */
   onSnapFrames?: () => void;
+  /** Shot changes: finding them and moving subtitles onto them (TimingSection's props); unset without a video. */
+  shots?: Pick<ComponentProps<typeof TimingSection>, "shots" | "onFindShots" | "onCancelShots" | "shotMoves" | "onSnapShots">;
   /** The subtitles export would write, for the quality check; null without a transcript. */
   checkCues: Cue[] | null;
   /** Applies the chosen common subtitle fixes; undefined when not editable. */
@@ -399,7 +402,7 @@ export function Inspector({
                 </Hint>
               )}
             </Section>
-            <TimingSection onShiftAll={onShiftAll} fps={frameRate} offFrame={offFrame} onSnapFrames={onSnapFrames} />
+            <TimingSection onShiftAll={onShiftAll} fps={frameRate} offFrame={offFrame} onSnapFrames={onSnapFrames} {...shots} />
             <CheckSection
               cues={checkCues}
               speakers={speakers.speakers?.names}
