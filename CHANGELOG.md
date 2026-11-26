@@ -2,6 +2,22 @@
 
 Yeni sürümler en üstte.
 
+## Yayınlanmamış
+
+- **Satır zamanlarına yerleştirme:** Metni sese hizalama penceresinde yeni **Satır zamanlarına** modu var.
+  Yapıştırılan metin (örneğin hazır bir çeviri) mevcut satırlara bire bir, satırların kendi zamanlarıyla yerleşir;
+  ses yeniden hizalanmaz. Pencere mevcut ve yapıştırılan satır sayısını gösterir, sayılar tutmazsa kaç satır fazla ya
+  da eksik olduğunu söyler. **Çeviri olarak ekle** ile metin, seçilen dilde çeviri olarak eklenir.
+- **MCP sunucusunda ekran kartı:** Windows'ta Whisper ve vokal ayırma DirectML ile ekran kartında çalışır; ekran
+  kartı yoksa işlemciye geçer (`HARFIYEN_EP` ile seçilebilir). Whisper hizalama iyileştirmesi, dalga formu, kırpma
+  algılama, iş bekleme ve yeni model kaynakları eklendi.
+- **MCP ile altyazılı videoda yenilikler:** İki dilli altyazı (ikinci satırda çeviri), albüm kapağı kartı, döngüde
+  arka plan videosu ve tek kare önizleme (`previewAt`).
+- **Daha az yer kaplayan MCP çıktısı:** Araç tanımları kısaldı (parametre adları aynı). `get_transcript` JSON'da
+  kelimeleri `[metin, başlangıç, bitiş, konuşmacı?]` dizileri olarak döndürür; 790 kelimelik bir transkript 60 bin
+  karakterden (kesiliyordu) 17 bine indi. Araç sonuçları yalnızca ilk 15 satırı önizler, sunucu talimatları araçların
+  olağan sırasını anlatır.
+
 ## v0.6.0 (7 Kasım 2026)
 
 - **Metinden kurgu:** Transkriptte kelime seçip **Delete** (ya da **Alt+tıkla**) ile videodan kesilir. **Kurgu**
