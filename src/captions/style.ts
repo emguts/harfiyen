@@ -2,6 +2,7 @@ import type { Censor } from "../lib/bleep";
 import type { CueRules } from "../lib/cues";
 import type { AuraPaletteId, AuraStyleId } from "../render/aura";
 import { DEFAULT_KINETIC, type KineticSettings } from "../render/kinetic";
+import type { PhotoBackdrop, PhotoLayout } from "../render/photoLayout";
 import type { FontId } from "./fonts";
 
 export type VideoPicture = "video" | "blur" | "hidden";
@@ -16,6 +17,10 @@ export const shownPicture = (s: CaptionSettings, video: boolean): "video" | "blu
  */
 export const shownPhoto = (s: CaptionSettings, have: boolean): "video" | "blur" | null =>
   have && s.photo && !(s.kinetic?.on && s.kinetic.backdrop === "stage") ? (s.photoBlur ? "blur" : "video") : null;
+
+/** A still photo framed on a ground, the captions below it; null when the photo covers the frame. */
+export const photoLayoutOf = (s: CaptionSettings): PhotoLayout | null =>
+  s.photoFrame && !s.photoBlur ? { backdrop: s.photoFrame, color: s.photoFrameColor ?? "#000000" } : null;
 
 export type PresetId =
   | "klasik"
@@ -102,6 +107,10 @@ export interface CaptionSettings {
   photo?: boolean;
   /** The photo blurred and darker, so any text reads on it. */
   photoBlur?: boolean;
+  /** A still photo framed on this ground, the captions below it, instead of covering the frame. Missing: it covers it. */
+  photoFrame?: PhotoBackdrop;
+  /** The ground for photoFrame "solid" (#rrggbb). Missing: black. */
+  photoFrameColor?: string;
   /** Settings the user changed by hand: switching preset keeps them. Missing before there was this. */
   overrides?: StyleKey[];
 }
@@ -139,6 +148,8 @@ export interface Preset {
     | "picture"
     | "photo"
     | "photoBlur"
+    | "photoFrame"
+    | "photoFrameColor"
     | "overrides"
   >;
 }
@@ -379,6 +390,8 @@ export const settingsFor = (id: PresetId, prev?: CaptionSettings): CaptionSettin
     picture: prev?.picture ?? "video",
     photo: prev?.photo ?? false,
     photoBlur: prev?.photoBlur ?? false,
+    photoFrame: prev?.photoFrame,
+    photoFrameColor: prev?.photoFrameColor,
     ...presetById(id).defaults,
     ...Object.fromEntries(overrides.map((k) => [k, prev![k]])),
     overrides,
@@ -391,7 +404,7 @@ export const withOverrides = (s: CaptionSettings, patch: Partial<CaptionSettings
   return { ...s, ...patch, overrides: [...new Set([...(s.overrides ?? []), ...touched])] };
 };
 
-export const DEFAULT_SETTINGS = settingsFor("karaoke");
+export const DEFAULT_SETTINGS = settingsFor("sade");
 
 export const TEXT_COLORS = ["#ffffff", "#ffd60a", "#16222b"];
 export const ACCENT_COLORS = ["#ffd60a", "#5ce1e6", "#7ed957", "#ff5a5f", "#2347c5"];

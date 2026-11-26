@@ -2,6 +2,20 @@
 
 Yeni sürümler en üstte.
 
+## v0.7.1 (26 Kasım 2026)
+
+- **Çerçeveli fotoğraf:** Sahne sekmesinde Medya seçiliyken fotoğraf için yeni **Çerçeve** görünümü var. Fotoğrafın
+  tamamı üstte, yuvarlak köşeli durur; altyazı altındaki zemine iner, böylece fotoğrafın renkleri yazıyı bozmaz. Zemin
+  üç türlü olabilir: **Renginden** (fotoğrafın baskın renginin koyusu), **Tek renk** (seçilen renk) ya da **Bulanık**
+  (fotoğrafın kendisi bulanık ve koyu). MCP'de `photo_frame` (`tint`, `solid`, `blur`) ve `photo_frame_color` ile
+  seçilir.
+- **Varsayılan altyazı Sade:** Yeni kurulumda altyazı kutusuz, hafif gölgeli beyaz yazıyla başlar (önce Karaoke idi).
+  Daha önce seçilmiş stil değişmez.
+- **Düzeltme:** Boş bir dökümde ilk kelimeler gelince (yazıya dökme bitince) uygulama boş ekrana düşüyordu; düzeldi.
+- **Düzeltme:** Dublajın süreleri gösterilirken zaman çizelgesinde blok sürüklenmez (asıl altyazının sürelerine
+  yazılıyordu). Sonradan eklenen hızlı düzeltmeler, eski kayıtlı seçimlerde de açık gelir. Regex aramada Türkçe İ/ı
+  doğru eşleşir (`istanbul`, "İstanbul"u bulur).
+
 ## v0.7.0 (26 Kasım 2026)
 
 - **Satır zamanlarına yerleştirme:** Metni sese hizalama penceresinde yeni **Satır zamanlarına** modu var.

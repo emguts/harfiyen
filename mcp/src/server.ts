@@ -54,6 +54,10 @@ import type { Transcript } from "./transcript";
 // stdout carries the protocol: anything printed there would corrupt it.
 console.log = console.error;
 
+/** photo_frame as the app keeps it: "off" (or nothing asked and none in the project) is no frame. */
+const frameOf = (asked: string | undefined, project: string | undefined) =>
+  ((asked ?? project) === "off" ? undefined : (asked ?? project)) as "tint" | "solid" | "blur" | undefined;
+
 // The package's own version: package.json sits one level up from both src/server.ts and dist/server.js.
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
 /** Sent once at the start: the usual order of the tools, so the model does not find it out by trial. */
@@ -1079,6 +1083,11 @@ server.registerTool(
       aura_style: z.enum(["aura", "halo", "spektrum", "kure", "akis"]).optional(),
       photo_file: z.string().optional().describe("Aura yerine arka plan resmi ya da döngüsel sessiz video"),
       photo_blur: z.boolean().optional(),
+      photo_frame: z
+        .enum(["off", "tint", "solid", "blur"])
+        .optional()
+        .describe("Resmin tamamı üstte, altyazı altındaki zeminde (yalnız resim): tint görselin koyu rengi, solid photo_frame_color, blur bulanık resim"),
+      photo_frame_color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional().describe("photo_frame solid için zemin (#000000)"),
       cover_file: z.string().optional().describe("Ortada albüm kapağı görseli"),
       cover_size: z.number().min(0.15).max(0.75).optional().describe("Kısa kenarın payı (0,44)"),
       logo_file: z.string().optional(),
@@ -1207,6 +1216,8 @@ server.registerTool(
         a.aura_style,
         a.photo_file,
         a.photo_blur,
+        a.photo_frame,
+        a.photo_frame_color,
         a.cover_file,
         a.cover_size,
         a.logo_file,
@@ -1236,6 +1247,9 @@ server.registerTool(
       }
       if (!a.photo_file && a.photo_blur !== undefined) {
         early.push("photo_blur için photo_file da verilmeli.");
+      }
+      if (!a.photo_file && (a.photo_frame !== undefined || a.photo_frame_color !== undefined)) {
+        early.push("photo_frame ve photo_frame_color için photo_file da verilmeli.");
       }
       if (!chrome && a.weight !== undefined) early.push("weight yalnızca Chrome yolunda var; ffmpeg yolunda yalnızca bold açık ya da kapalıdır.");
       const family = a.font_file ? undefined : (a.font ?? undefined);
@@ -1279,7 +1293,7 @@ server.registerTool(
                 opacity: a.logo_opacity ?? look.logo?.opacity ?? 1,
               }
             : undefined,
-          photo: a.photo_file ? { blur: a.photo_blur ?? look.photoBlur } : undefined,
+          photo: a.photo_file ? { blur: a.photo_blur ?? look.photoBlur, frame: frameOf(a.photo_frame, look.photoFrame), frameColor: a.photo_frame_color ?? look.photoFrameColor } : undefined,
           aspect: opts.aspect,
           fit: a.fit,
           backdrop: a.backdrop,
@@ -1313,7 +1327,7 @@ server.registerTool(
                 opacity: a.logo_opacity ?? look.logo?.opacity ?? 1,
               }
             : undefined,
-          photo: a.photo_file ? { file: abs(a.photo_file), blur: a.photo_blur ?? look.photoBlur } : undefined,
+          photo: a.photo_file ? { file: abs(a.photo_file), ...{ blur: a.photo_blur ?? look.photoBlur, frame: frameOf(a.photo_frame, look.photoFrame), frameColor: a.photo_frame_color ?? look.photoFrameColor } } : undefined,
           cover: a.cover_file ? { file: abs(a.cover_file), size: a.cover_size ?? 0.44 } : undefined,
         };
         if (a.bold !== undefined) early.push("bold Chrome yolunda yok; kalınlık için weight (100–900) kullanılır.");

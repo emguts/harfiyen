@@ -5,7 +5,7 @@
 // changes, never while playing.
 
 import { useEffect, useRef, useState } from "react";
-import { shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
+import { photoLayoutOf, shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
 import { historyAt, paletteById, usesHistory, type AuraLevels } from "../render/aura";
 import { createCompositor, type Compositor, type Picture } from "../render/compositor";
 
@@ -71,6 +71,7 @@ export function useGroundPreview({
   const ground = shownPic ?? photoPic;
   const palette = settings.aura;
   const style = settings.auraStyle ?? "aura";
+  const layoutKey = JSON.stringify(photoLayoutOf(settings));
   const [url, setUrl] = useState<string | null>(null);
   // Let go of the last still when a new one replaces it, and when the cards go for good.
   const shown = useRef<string | null>(null);
@@ -99,7 +100,7 @@ export function useGroundPreview({
       height = Math.round(video.videoHeight * k);
       picture = video;
     } else if (photoPic && photo) {
-      picture = { kind: "photo", image: photo };
+      picture = { kind: "photo", image: photo, layout: JSON.parse(layoutKey) };
     } else {
       picture = {
         kind: "aura",
@@ -125,7 +126,7 @@ export function useGroundPreview({
     return () => {
       live = false;
     };
-  }, [active, shownPic, photoPic, ground, video, src, photo, palette, style, frameTick]);
+  }, [active, shownPic, photoPic, ground, video, src, photo, palette, style, frameTick, layoutKey]);
 
   return { url, ground };
 }

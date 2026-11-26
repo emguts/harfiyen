@@ -38,7 +38,7 @@ export interface ChromeStyle {
   /** Corner logo image and its placement. */
   logo?: { file: string; corner: Corner; size: number; opacity: number };
   /** Background photo in place of the aura, and whether to blur and darken it. */
-  photo?: { file: string; blur?: boolean };
+  photo?: { file: string; blur?: boolean; frame?: "tint" | "solid" | "blur"; frameColor?: string };
   /** Centered album cover card drawn over the aura/background. */
   cover?: { file: string; size: number };
 }
@@ -156,7 +156,14 @@ export async function renderChrome(
   const patch: Record<string, unknown> = {
     ...c.patch,
     ...(noPicture ? { picture: "hidden" } : c.picture && { picture: c.picture }),
-    ...(c.photo ? { photo: true, ...(c.photo.blur !== undefined && { photoBlur: c.photo.blur }) } : { photo: false }),
+    ...(c.photo
+      ? {
+          photo: true,
+          ...(c.photo.blur !== undefined && { photoBlur: c.photo.blur }),
+          photoFrame: c.photo.frame,
+          ...(c.photo.frameColor && { photoFrameColor: c.photo.frameColor }),
+        }
+      : { photo: false }),
     ...(o.hidden !== undefined && { hidden: o.hidden }),
     ...(o.emphasis && { voiceEmphasis: true }),
   };

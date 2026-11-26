@@ -1,7 +1,7 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { loadCaptionFont } from "../captions/fonts";
 import { CaptionRenderer } from "../captions/renderer";
-import { shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
+import { photoLayoutOf, shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
 import type { Word } from "../engine";
 import { ASPECTS, cropFor, dragCrop, framing, wholeCrop, type Aspect, type Crop } from "../lib/crop";
 import { clock } from "../lib/format";
@@ -17,6 +17,7 @@ import {
   type AuraLevels,
 } from "../render/aura";
 import { createCompositor, type Compositor, type PhotoFrame } from "../render/compositor";
+import type { PhotoLayout } from "../render/photoLayout";
 import { backdropFor, KineticRenderer } from "../render/kinetic";
 import type { LogoLayer } from "../render/logoLayer";
 import { CropOverlay } from "./CropOverlay";
@@ -162,6 +163,8 @@ export function Viewer({
   // Without one, the user's photo may stand in for the aura; the ground is whichever of the two is drawn.
   const photoPic = shownPic ? null : shownPhoto(settings, !!photo);
   const ground = shownPic ?? photoPic;
+  /** The photo framed or not, as a string so the draw loop restarts only when it changes. */
+  const layoutKey = JSON.stringify(photoLayoutOf(settings));
   const ownPicture = isVideo && !live && picture !== AUDIO_FRAME;
   // A video used for its sound is framed as an audio stage is: its aura in a frame of the shape picked.
   const hasPicture = ownPicture && !!shownPic;
@@ -342,8 +345,8 @@ export function Viewer({
     /** A video frame has been drawn: from then on a seek keeps it up until the new one is decoded. */
     let drawn = false;
     const cropKey = `${placement ? JSON.stringify(placement) : ""}|${shownLogo ? `${shownLogo.corner}${shownLogo.size}${shownLogo.opacity}` : ""}`;
-    const photoFrame: PhotoFrame | null =
-      photoPic && photo ? { kind: "photo", image: photo, video: bgVideo } : null;
+    const layout = JSON.parse(layoutKey) as PhotoLayout | null;
+    const photoFrame: PhotoFrame | null = photoPic && photo ? { kind: "photo", image: photo, video: bgVideo, layout } : null;
     const loop = () => {
       const dpr = window.devicePixelRatio || 1;
       const fit = Math.min(1, (st.clientWidth * dpr) / frame.w, (st.clientHeight * dpr) / frame.h);
@@ -420,7 +423,7 @@ export function Viewer({
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [compositor, el, isVideo, frame, live, liveLevels, placement, shownLogo, blurred, ground, photoPic, photo, bgVideo]);
+  }, [compositor, el, isVideo, frame, live, liveLevels, placement, shownLogo, blurred, ground, photoPic, photo, bgVideo, layoutKey]);
 
   useEffect(() => {
     const on = () => setFullscreen(document.fullscreenElement === stage.current);

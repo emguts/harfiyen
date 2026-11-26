@@ -92,7 +92,7 @@ yazı tipleri). Chrome yalnızca video yazmak için gerekir; yazıya döküm, ç
 
 - `engine: auto` (varsayılan): Chrome kuruluysa Chrome, değilse ffmpeg ve libass; cevapta ffmpeg'in uygulamadan farklı çizebileceği not edilir.
 - `engine: chrome`: Chrome şart, yoksa hata. `engine: ffmpeg`: Chrome'a hiç gitmez.
-- `preset: cam`, `text_background: glass`, `kinetic`, `kinetic_backdrop`, `picture: aura` / `blur`, `aura`, `aura_style`, `photo_file`, `logo_file` yalnızca Chrome ile çizilir; Chrome yoksa hata verir.
+- `preset: cam`, `text_background: glass`, `kinetic`, `kinetic_backdrop`, `picture: aura` / `blur`, `aura`, `aura_style`, `photo_file`, `photo_frame`, `logo_file` yalnızca Chrome ile çizilir; Chrome yoksa hata verir.
 - Stil, proje ve `preset` verilmediyse `sade` ile başlanır (ffmpeg yolundaki varsayılanla aynı). Projedeki ayarlar olduğu gibi kullanılır.
 
 Kadraj, seslendirme (`original_volume`), boşluk kesme, `hidden` (yazısız video), `crf`, `width` ve `font_file` iki yolda da çalışır. Kaynak video sayfaya

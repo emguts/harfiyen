@@ -19,6 +19,8 @@ export interface Look {
   logo?: Partial<LogoSettings> & { on: boolean };
   photo?: boolean;
   photoBlur?: boolean;
+  photoFrame?: "tint" | "solid" | "blur";
+  photoFrameColor?: string;
   /** The project uses a font the user added from a file, which is not inside the project file. */
   missingFont?: boolean;
   aspect?: Aspect;
@@ -133,6 +135,8 @@ export function lookOf(app: Record<string, unknown> | undefined): Look {
     if (s.photo === true) {
       look.photo = true;
       look.photoBlur = s.photoBlur === true;
+      if (s.photoFrame === "tint" || s.photoFrame === "solid" || s.photoFrame === "blur") look.photoFrame = s.photoFrame;
+      if (typeof s.photoFrameColor === "string") look.photoFrameColor = s.photoFrameColor;
     }
   }
 
@@ -168,7 +172,7 @@ export interface AppLookUpdate {
   emphasis?: boolean;
   speakerNames?: boolean;
   logo?: { corner: Corner; size: number; opacity: number };
-  photo?: { blur?: boolean };
+  photo?: { blur?: boolean; frame?: "tint" | "solid" | "blur"; frameColor?: string };
   aspect?: Aspect;
   fit?: "fill" | "fit";
   backdrop?: "black" | "blur";
@@ -202,6 +206,8 @@ export function saveLookToApp(prev: Record<string, unknown> | undefined, u: AppL
   if (u.photo) {
     s.photo = true;
     if (u.photo.blur !== undefined) s.photoBlur = u.photo.blur;
+    s.photoFrame = u.photo.frame;
+    if (u.photo.frameColor !== undefined) s.photoFrameColor = u.photo.frameColor;
   }
   if (u.logo) {
     s.logo = { on: true, corner: u.logo.corner, size: u.logo.size, opacity: u.logo.opacity };

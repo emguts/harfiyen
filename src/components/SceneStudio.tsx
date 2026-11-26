@@ -4,7 +4,8 @@ import type { GroundPreview } from "../lib/groundPreview";
 import { removePhoto, setPhotoFile, usePhoto } from "../lib/photo";
 import { AURA_PALETTES, AURA_STYLES, paletteById, type AuraPaletteId, type AuraStyleId } from "../render/aura";
 import { DEFAULT_KINETIC, kineticPaletteById } from "../render/kinetic";
-import { STUDIO } from "./CaptionStudio";
+import { STUDIO, Swatches } from "./CaptionStudio";
+import { PHOTO_BACKDROPS } from "../render/photoLayout";
 import { KineticControls } from "./KineticStudio";
 import { OPT, OPT_TITLE, Select } from "./Select";
 import { Hint, LinkButton, RowGroup, RowLabel, Section } from "./ui";
@@ -54,9 +55,12 @@ const PICTURES: { value: "video" | "blur"; label: string; note: string; kinetic:
   },
 ];
 
-/** The photo or background video as it is or blurred (a picture's "video" and "blur"). */
+/** The photo or background video as it is or blurred (a picture's "video" and "blur"), or a photo framed. */
+type PhotoLook = "net" | "blur" | "frame";
 const PHOTO_LOOKS: {
-  blur: boolean;
+  id: PhotoLook;
+  /** Not for a background video. */
+  still?: boolean;
   label: string;
   note: string;
   kinetic: string;
@@ -64,7 +68,7 @@ const PHOTO_LOOKS: {
   videoKinetic: string;
 }[] = [
   {
-    blur: false,
+    id: "net",
     label: "Net",
     note: "Fotoğraf kareyi kaplar, taşan kısmı kesilir.",
     kinetic: "Fotoğraf kareyi kaplar, üstünde paletin zemininden ince bir perde.",
@@ -72,14 +76,29 @@ const PHOTO_LOOKS: {
     videoKinetic: "Video sessizce döngüde oynar; üstünde paletin zemininden ince bir perde.",
   },
   {
-    blur: true,
+    id: "blur",
     label: "Bulanık",
     note: "Fotoğraf bulanık ve koyu; yazı her fotoğrafta okunur.",
     kinetic: "Fotoğraf bulanık ve koyu; yazı her fotoğrafta okunur.",
     videoNote: "Video bulanık, koyu ve sessiz döngüde; yazı her görüntüde okunur.",
     videoKinetic: "Video bulanık, koyu ve sessiz döngüde; yazı her görüntüde okunur.",
   },
+  {
+    id: "frame",
+    still: true,
+    label: "Çerçeve",
+    note: "Fotoğrafın tamamı üstte, altyazı altındaki zeminde; renkler yazıyı bozmaz.",
+    kinetic: "Fotoğrafın tamamı ortada, zeminin üstünde.",
+    videoNote: "",
+    videoKinetic: "",
+  },
 ];
+
+/** Ground colours offered for a framed photo. */
+const FRAME_COLORS = ["#000000", "#14181f", "#1d2b44", "#3a1f2b", "#f4efe6"];
+
+const photoLookOf = (s: CaptionSettings, still: boolean): PhotoLook =>
+  s.photoBlur ? "blur" : s.photoFrame && still ? "frame" : "net";
 
 const CHOICE =
   "h-[26px] rounded-ui border border-line bg-raised text-[12px] text-fg-2 hover:not-disabled:text-fg aria-pressed:border-cini aria-pressed:text-fg-strong disabled:opacity-45";
@@ -251,23 +270,59 @@ export function SceneStudio({
                     Kaldır
                   </LinkButton>
                 </div>
-                <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Medyanın görünümü">
-                  {PHOTO_LOOKS.map((l) => (
+                <div
+                  className={`grid gap-1.5 ${photo.kind === "image" ? "grid-cols-3" : "grid-cols-2"}`}
+                  role="group"
+                  aria-label="Medyanın görünümü"
+                >
+                  {PHOTO_LOOKS.filter((l) => !l.still || photo.kind === "image").map((l) => (
                     <button
-                      key={l.label}
+                      key={l.id}
                       type="button"
                       className={CHOICE}
-                      aria-pressed={!!settings.photoBlur === l.blur}
-                      onClick={() => onChange({ ...settings, photoBlur: l.blur })}
+                      aria-pressed={photoLookOf(settings, photo.kind === "image") === l.id}
+                      onClick={() =>
+                        onChange({
+                          ...settings,
+                          photoBlur: l.id === "blur",
+                          photoFrame: l.id === "frame" ? (settings.photoFrame ?? "tint") : undefined,
+                        })
+                      }
                     >
                       {l.label}
                     </button>
                   ))}
                 </div>
+                {photoLookOf(settings, photo.kind === "image") === "frame" && (
+                  <>
+                    <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="Çerçevenin zemini">
+                      {PHOTO_BACKDROPS.map((b) => (
+                        <button
+                          key={b.value}
+                          type="button"
+                          className={CHOICE}
+                          title={b.note}
+                          aria-pressed={settings.photoFrame === b.value}
+                          onClick={() => onChange({ ...settings, photoFrame: b.value })}
+                        >
+                          {b.label}
+                        </button>
+                      ))}
+                    </div>
+                    {settings.photoFrame === "solid" && (
+                      <Swatches
+                        label="Zemin"
+                        colors={FRAME_COLORS}
+                        value={settings.photoFrameColor ?? "#000000"}
+                        onChange={(c) => onChange({ ...settings, photoFrameColor: c })}
+                      />
+                    )}
+                  </>
+                )}
                 <Hint>
                   {video && "Görüntü kullanılmaz, yalnız sesi. "}
                   {(() => {
-                    const look = PHOTO_LOOKS.find((l) => l.blur === !!settings.photoBlur)!;
+                    const look = PHOTO_LOOKS.find((l) => l.id === photoLookOf(settings, photo.kind === "image"))!;
                     if (photo.kind === "video") return mode === "kinetic" ? look.videoKinetic : look.videoNote;
                     return mode === "kinetic" ? look.kinetic : look.note;
                   })()}{" "}

@@ -3,6 +3,7 @@ import type { Placement, Rect } from "../lib/crop";
 import { AURA_SHADER, AURA_UNIFORM_BYTES, auraUniforms, type AuraFrame } from "./aura";
 import { GlassBlur } from "./glass";
 import { logoRect, type LogoLayer } from "./logoLayer";
+import { drawCover, drawFramedPhoto, type PhotoLayout } from "./photoLayout";
 
 // Draws a video picture with its caption on top. The same code renders the
 // on-screen player (HTMLVideoElement -> <canvas>) and the burn-in encoder
@@ -25,6 +26,8 @@ export interface PhotoFrame {
   kind: "photo";
   image: ImageBitmap;
   video?: HTMLVideoElement | VideoFrame | null;
+  /** A still photo framed on a ground (photoLayout.ts) instead of covering the frame; a video still covers it. */
+  layout?: PhotoLayout | null;
 }
 
 export type Picture = VideoFrame | HTMLVideoElement | AuraFrame | PhotoFrame | null;
@@ -129,22 +132,6 @@ const isPhoto = (p: Picture): p is PhotoFrame => !!p && "kind" in p && p.kind ==
 const pictureReady = (p: Picture): p is VideoFrame | HTMLVideoElement =>
   !!p && !isAura(p) && !isPhoto(p) && (!("readyState" in p) || (p.readyState >= 2 && p.videoWidth > 0));
 
-/** An image or video frame drawn over the whole of a W×H frame, its overflow cut off evenly on both sides. */
-function drawCover(
-  g: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
-  image: ImageBitmap | VideoFrame | HTMLVideoElement,
-  W: number,
-  H: number,
-) {
-  const iw = "videoWidth" in image ? image.videoWidth : "displayWidth" in image ? image.displayWidth : image.width;
-  const ih = "videoHeight" in image ? image.videoHeight : "displayHeight" in image ? image.displayHeight : image.height;
-  const s = Math.max(W / iw, H / ih);
-  const w = iw * s;
-  const h = ih * s;
-  g.imageSmoothingQuality = "high";
-  g.drawImage(image, (W - w) / 2, (H - h) / 2, w, h);
-}
-
 class GpuCompositor implements Compositor {
   readonly kind = "webgpu" as const;
   private ctx: GPUCanvasContext;
@@ -168,7 +155,7 @@ class GpuCompositor implements Compositor {
    * The photo as it covers this canvas, drawn at its size on a 2D canvas (which scales it down
    * smoothly, the GPU sampler would not) and uploaded once for each image and size.
    */
-  private photo: { image: ImageBitmap; w: number; h: number; texture: GPUTexture; bind: GPUBindGroup } | null = null;
+  private photo: { image: ImageBitmap; key: string; w: number; h: number; texture: GPUTexture; bind: GPUBindGroup } | null = null;
   private photoBuffer: GPUBuffer;
   private photoPlaceBuffer: GPUBuffer;
   private auraPipeline: GPURenderPipeline;
@@ -287,13 +274,15 @@ class GpuCompositor implements Compositor {
   }
 
   /** The photo's bind group, covering this canvas. */
-  private photoBind(image: ImageBitmap): GPUBindGroup {
+  private photoBind(image: ImageBitmap, layout: PhotoLayout | null): GPUBindGroup {
     const { width: W, height: H } = this.canvas;
     const p = this.photo;
-    if (p && p.image === image && p.w === W && p.h === H) return p.bind;
+    const key = layout ? `${layout.backdrop}${layout.color}` : "";
+    if (p && p.image === image && p.key === key && p.w === W && p.h === H) return p.bind;
     p?.texture.destroy();
     const sized = new OffscreenCanvas(W, H);
-    drawCover(sized.getContext("2d")!, image, W, H);
+    if (layout) drawFramedPhoto(sized.getContext("2d")!, image, W, H, layout);
+    else drawCover(sized.getContext("2d")!, image, W, H);
     const texture = this.device.createTexture({
       size: [W, H],
       format: "rgba8unorm",
@@ -308,7 +297,7 @@ class GpuCompositor implements Compositor {
         { binding: 3, resource: texture.createView() },
       ],
     });
-    this.photo = { image, w: W, h: H, texture, bind };
+    this.photo = { image, key, w: W, h: H, texture, bind };
     return bind;
   }
 
@@ -346,7 +335,7 @@ class GpuCompositor implements Compositor {
       pass.draw(3);
     } else if (isPhoto(picture)) {
       let external: GPUExternalTexture | null = null;
-      const vid = picture.video && pictureReady(picture.video) ? picture.video : null;
+      const vid = !picture.layout && picture.video && pictureReady(picture.video) ? picture.video : null;
       if (vid) {
         try {
           external = d.importExternalTexture({ source: vid });
@@ -378,7 +367,7 @@ class GpuCompositor implements Compositor {
         pass.draw(3);
       } else {
         pass.setPipeline(this.overlayPipeline);
-        pass.setBindGroup(0, this.photoBind(picture.image));
+        pass.setBindGroup(0, this.photoBind(picture.image, picture.layout ?? null));
         pass.draw(6);
       }
       drawn = true;
@@ -553,6 +542,7 @@ class CanvasCompositor implements Compositor {
   /** The photo or background video over the whole canvas, or the picture as placed. */
   private drawGround(picture: PhotoFrame | VideoFrame | HTMLVideoElement) {
     if (isPhoto(picture)) {
+      if (picture.layout) return drawFramedPhoto(this.g, picture.image, this.canvas.width, this.canvas.height, picture.layout);
       const src = picture.video && pictureReady(picture.video) ? picture.video : picture.image;
       drawCover(this.g, src, this.canvas.width, this.canvas.height);
     } else this.drawPicture(picture);

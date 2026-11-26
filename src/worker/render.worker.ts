@@ -45,7 +45,7 @@ import {
 import { historyAt, levelsAt, paletteById, usesHistory, type AuraLevels } from "../render/aura";
 import { addUserFont, loadCaptionFont, type UserFont } from "../captions/fonts";
 import { CaptionRenderer, type CaptionImage } from "../captions/renderer";
-import { shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
+import { photoLayoutOf, shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
 import type { Word } from "../engine";
 import { bleepPlanes } from "../lib/bleep";
 import { isKept, keptLength, keptParts, toFile, toOutput, type Kept } from "../lib/cuts";
@@ -729,7 +729,7 @@ async function burnAudio(
       try {
         compositor.render(
           ground && photo
-            ? { kind: "photo", image: photo, video: bgFrame }
+            ? { kind: "photo", image: photo, video: bgFrame, layout: photoLayoutOf(settings) }
             : {
                 kind: "aura",
                 time: at,
@@ -781,7 +781,7 @@ async function burnAudio(
       try {
         compositor.render(
           ground && photo
-            ? { kind: "photo", image: photo, video: bgFrame }
+            ? { kind: "photo", image: photo, video: bgFrame, layout: photoLayoutOf(settings) }
             : {
                 kind: "aura",
                 time: at,

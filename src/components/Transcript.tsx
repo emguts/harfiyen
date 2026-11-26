@@ -805,23 +805,21 @@ export function Transcript({
     Array.from({ length: selCount }, (_, k) => selection[0] + k).every((idx) => words[idx]?.bleep);
   const canSplit = !!onSplitLine && selection !== null && selection[0] > 0 && selection[0] < words.length && !cues.some((c) => c.first === selection[0]);
   const hasCues = words.some((w) => w.cue || w.br);
-  const selIndices = useMemo(
-    () => (selection ? Array.from({ length: selCount }, (_, k) => selection[0] + k).filter((i) => i < words.length) : []),
-    [selection, selCount, words.length],
-  );
+  // Plain values, not hooks: this is after the early return above.
+  const selIndices = selection
+    ? Array.from({ length: selCount }, (_, k) => selection[0] + k).filter((i) => i < words.length)
+    : [];
   // A place on screen is the whole line's: every word of the lines the selection touches.
-  const selLines = useMemo(() => {
-    if (!selIndices.length) return [];
+  const selLines: number[] = [];
+  if (selIndices.length) {
     const lo = selIndices[0];
     const hi = selIndices[selIndices.length - 1];
-    const out: number[] = [];
     for (const c of cues) {
       const last = c.first + c.words.length - 1;
       if (last < lo || c.first > hi) continue;
-      for (let i = c.first; i <= last && i < words.length; i++) out.push(i);
+      for (let i = c.first; i <= last && i < words.length; i++) selLines.push(i);
     }
-    return out;
-  }, [selIndices, cues, words.length]);
+  }
   const savedSec = cutSummary ? Math.max(0, cutSummary.before - cutSummary.after) : 0;
 
   return (
