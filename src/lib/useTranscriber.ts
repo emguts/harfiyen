@@ -10,6 +10,7 @@ import { MicError, startMicrophone, type Microphone } from "./microphone";
 import type { Speakers } from "./speakers";
 import { readStorage, writeStorage } from "./storage";
 import { unloadAndTerminate } from "./terminateWorker";
+import { watchWorker } from "./useIdleWorker";
 import type { Translation } from "./translation";
 
 /** Unload and terminate the idle ASR worker after 20s so its WASM/WebGPU memory is reclaimed quickly. */
@@ -198,6 +199,8 @@ export function useTranscriber() {
   const workerModel = useRef<ModelId>(model);
   const cpuReason = useRef<string | undefined>(undefined);
   const onGpuFailure = useRef(() => {});
+  /** The worker failed to load or died: `message` says so. */
+  const onWorkerCrash = useRef((_message: string) => {});
   const mic = useRef<Microphone | null>(null);
   /** A microphone start waiting for the model; bumping the ticket abandons it. */
   const [liveWaiting, setLiveWaiting] = useState(false);
@@ -294,6 +297,9 @@ export function useTranscriber() {
   const spawn = useCallback(() => {
     const w = new Worker(new URL("../worker/asr.worker.ts", import.meta.url), { type: "module" });
     workerRef.current = w;
+    watchWorker(w, (message) => {
+      if (workerRef.current === w) onWorkerCrash.current(message);
+    });
     w.onmessage = async (ev: MessageEvent<FromWorker>) => {
       // A replaced worker may still have messages in flight.
       if (workerRef.current !== w) return;
@@ -905,6 +911,19 @@ export function useTranscriber() {
     } else if (j?.status === "running" && j.file) {
       transcribe(j.options, j.range);
       return;
+    }
+  };
+
+  // The worker could not load (a chunk gone after an update, say) or crashed: whatever waited on it
+  // ends with an error instead of running forever. The next request starts a fresh worker.
+  onWorkerCrash.current = (message) => {
+    const j = jobRef.current;
+    restartWorker(workerProvider.current);
+    setEngineState({ phase: "error", message });
+    if (j?.status === "running") {
+      if (j.live) void stopLive();
+      clearBuffers();
+      update(j.id, (x) => ({ ...x, status: "error", tentative: [], error: message }));
     }
   };
 

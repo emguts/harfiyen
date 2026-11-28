@@ -29,6 +29,14 @@ const LIVE_NAME = "Canlı kayıt";
 const saveable = (j: Job | null): j is Job =>
   !!j && (j.status === "done" || j.status === "cancelled" || j.status === "idle") && (j.words.length > 0 || !!j.file);
 
+/** What to tell the user when a project could not be written to the browser's storage. */
+export function saveErrorMessage(e: unknown): string {
+  const name = e instanceof DOMException || e instanceof Error ? e.name : "";
+  if (name === "QuotaExceededError")
+    return "Proje kaydedilemedi: tarayıcının depolama alanı dolu. Eski projeleri silip yer aç ya da projeyi dosya olarak dışa aktar.";
+  return "Proje kaydedilemedi: bu tarayıcı projeleri saklamıyor olabilir (gizli pencere?). Projeyi dosya olarak dışa aktararak koruyabilirsin.";
+}
+
 /** Saves the current job as a project as it changes, and opens saved ones. */
 export function useProjects(
   job: Job | null,
@@ -38,6 +46,8 @@ export function useProjects(
   jumpCut: JumpCut | null,
 ) {
   const [projects, setProjects] = useState<Project[]>([]);
+  /** Why the last save failed; null once one succeeds. */
+  const [saveError, setSaveError] = useState<string | null>(null);
   /** The project behind the active job (inactive jobs are evicted on switch). */
   const byJob = useRef(new Map<number, Project>());
   /** The media already stored for the active job's project (inactive jobs are evicted on switch). */
@@ -194,8 +204,12 @@ export function useProjects(
           project.media = snapshot.media;
           project.storage = snapshot.storage;
           remember(snapshot);
+          setSaveError(null);
         })
-        .catch(() => {});
+        .catch((e: unknown) => {
+          console.warn("[harfiyen] project not saved", e);
+          setSaveError(saveErrorMessage(e));
+        });
     };
     pendingSave.current = { jobId: id, run };
     saveTimer.current = setTimeout(() => {
@@ -276,7 +290,10 @@ export function useProjects(
       p.name = name;
       p.updatedAt = Date.now();
       remember(p);
-      await saveProject({ ...p }).catch(() => {});
+      await saveProject({ ...p }).then(
+        () => setSaveError(null),
+        (e: unknown) => setSaveError(saveErrorMessage(e)),
+      );
     },
     [remember],
   );
@@ -304,5 +321,5 @@ export function useProjects(
     return p ? projectToFile(p) : null;
   }, [job]);
 
-  return { projects, current, saveable: saveable(job), noteHandle, open, fromHandle, bind, remove, rename, importFile, exportText };
+  return { projects, saveError, current, saveable: saveable(job), noteHandle, open, fromHandle, bind, remove, rename, importFile, exportText };
 }

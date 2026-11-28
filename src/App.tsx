@@ -264,6 +264,7 @@ export function App() {
 
   const {
     projects: saved,
+    saveError,
     current,
     saveable,
     noteHandle,
@@ -1073,7 +1074,7 @@ export function App() {
         modelCached={cachedModels.has(model)}
         job={job}
         burn={burner.state}
-        notice={notice}
+        notice={notice ?? saveError}
         punct={punct}
         vocals={vocalsState}
         liveWaiting={liveWaiting}

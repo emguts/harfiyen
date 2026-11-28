@@ -7,7 +7,7 @@ import { RATE } from "../tts/ema";
 import { splitSentences } from "./translation";
 import { isMtLang } from "../engine/languages";
 import type { DubLang, DubLine, DubOverflow, FromTts, ToTts, Voice, VoiceModel } from "../worker/tts.worker";
-import { unloadAndTerminate } from "./terminateWorker";
+import { useIdleWorker } from "./useIdleWorker";
 
 export type { DubLang, DubOverflow, Voice, VoiceModel };
 export const DEFAULT_VOICE: Voice = { lang: "tr", model: "ema", style: "M3", pitch: 0, seed: 0 };
@@ -286,11 +286,8 @@ export interface DubResult {
 
 /** Reads the transcript aloud with the chosen voice model in its own worker, one line at a time. */
 export function useDubber() {
-  const worker = useRef<Worker | null>(null);
-  const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dubBusy = useRef(false);
   const previewBusy = useRef(false);
-  const jobId = useRef(0);
   const pending = useRef<{
     words: Word[];
     lines: SpokenLine[];
@@ -306,28 +303,6 @@ export function useDubber() {
   const sample = useRef<HTMLAudioElement | null>(null);
   const [preview, setPreview] = useState<PreviewState>({ status: "idle" });
 
-  const clearIdle = useCallback(() => {
-    if (idleTimer.current !== null) {
-      clearTimeout(idleTimer.current);
-      idleTimer.current = null;
-    }
-  }, []);
-
-  const armIdle = useCallback(() => {
-    clearIdle();
-    if (!worker.current || dubBusy.current || previewBusy.current) return;
-    idleTimer.current = setTimeout(() => {
-      idleTimer.current = null;
-      if (dubBusy.current || previewBusy.current) return;
-      const w = worker.current;
-      worker.current = null;
-      if (w) {
-        w.onmessage = null;
-        unloadAndTerminate(w);
-      }
-    }, IDLE_MS);
-  }, [clearIdle]);
-
   const stopSample = useCallback(() => {
     const a = sample.current;
     if (!a) return;
@@ -339,13 +314,12 @@ export function useDubber() {
     if (src) URL.revokeObjectURL(src);
   }, []);
 
-  const ensureWorker = useCallback(() => {
-    clearIdle();
-    if (worker.current) return worker.current;
-    const w = new Worker(new URL("../worker/tts.worker.ts", import.meta.url), { type: "module" });
-    w.onmessage = (ev: MessageEvent<FromTts>) => {
-      if (worker.current !== w) return;
-      const m = ev.data;
+  const { jobId, ensure, post, armIdle } = useIdleWorker<FromTts>({
+    create: () => new Worker(new URL("../worker/tts.worker.ts", import.meta.url), { type: "module" }),
+    idleMs: IDLE_MS,
+    unload: true,
+    isBusy: () => dubBusy.current || previewBusy.current,
+    onMessage: (m) => {
       if (m.type === "unloaded") return;
       if (m.jobId < 0) {
         if (m.jobId !== -previewId.current) return;
@@ -424,26 +398,27 @@ export function useDubber() {
           armIdle();
           break;
       }
-    };
-    worker.current = w;
-    return w;
-  }, [stopSample, clearIdle, armIdle]);
-
-  useEffect(
-    () => () => {
-      clearIdle();
+    },
+    onCrash: (message) => {
+      jobId.current++;
+      previewId.current++;
+      const running = dubBusy.current;
       dubBusy.current = false;
       previewBusy.current = false;
       pending.current = null;
-      const w = worker.current;
-      worker.current = null;
-      if (w) {
-        w.onmessage = null;
-        unloadAndTerminate(w);
-      }
+      if (running) setState({ status: "error", message });
+      setPreview((p) => (p.status === "playing" ? p : { status: "idle" }));
+    },
+  });
+
+  useEffect(
+    () => () => {
+      dubBusy.current = false;
+      previewBusy.current = false;
+      pending.current = null;
       stopSample();
     },
-    [stopSample, clearIdle],
+    [stopSample],
   );
 
   // Free the previous result when it is replaced.
@@ -461,14 +436,14 @@ export function useDubber() {
       onDone?: (r: DubResult) => void,
     ) => {
       if (dubBusy.current) {
-        worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToTts);
+        post({ type: "cancel", jobId: jobId.current } satisfies ToTts);
       }
       const id = ++jobId.current;
       dubBusy.current = true;
       const lines = dubLines(words, bySentence);
       pending.current = { words, lines, duration, end, voice, onDone };
       setState({ status: "running", done: 0, total: 0 });
-      ensureWorker().postMessage({
+      ensure().postMessage({
         type: "dub",
         jobId: id,
         lines: lines.map(({ start, end, text }) => ({ start, end, text })),
@@ -477,7 +452,7 @@ export function useDubber() {
         voice,
       } satisfies ToTts);
     },
-    [ensureWorker],
+    [ensure],
   );
 
   /** Reads the first line of `words` with `voice`; a second call while one runs stops it. */
@@ -485,7 +460,7 @@ export function useDubber() {
     (words: Word[], voice: Voice, bySentence: boolean, sampleText?: string) => {
       stopSample();
       if (previewBusy.current) {
-        worker.current?.postMessage({ type: "cancel", jobId: -previewId.current } satisfies ToTts);
+        post({ type: "cancel", jobId: -previewId.current } satisfies ToTts);
         previewBusy.current = false;
       }
       const id = ++previewId.current;
@@ -499,13 +474,13 @@ export function useDubber() {
       const text = dubLines(source, bySentence)[0]?.text.trim() || SAMPLE[voice.lang];
       previewBusy.current = true;
       setPreview({ status: "running" });
-      ensureWorker().postMessage({ type: "preview", jobId: -id, text, voice } satisfies ToTts);
+      ensure().postMessage({ type: "preview", jobId: -id, text, voice } satisfies ToTts);
     },
-    [ensureWorker, stopSample, preview.status, armIdle],
+    [ensure, stopSample, preview.status, armIdle],
   );
 
   const cancel = useCallback(() => {
-    worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToTts);
+    post({ type: "cancel", jobId: jobId.current } satisfies ToTts);
     jobId.current++;
     dubBusy.current = false;
     pending.current = null;
@@ -515,7 +490,7 @@ export function useDubber() {
 
   const reset = useCallback(() => {
     if (dubBusy.current) {
-      worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToTts);
+      post({ type: "cancel", jobId: jobId.current } satisfies ToTts);
       dubBusy.current = false;
     }
     jobId.current++;
@@ -528,7 +503,7 @@ export function useDubber() {
   const restore = useCallback(
     (d: StoredDub, words: Word[], bySentence: boolean) => {
       if (dubBusy.current) {
-        worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToTts);
+        post({ type: "cancel", jobId: jobId.current } satisfies ToTts);
         dubBusy.current = false;
       }
       jobId.current++;

@@ -5,6 +5,7 @@ import type { Word } from "../engine";
 import type { LogoLayer } from "../render/logoLayer";
 import type { DubMix } from "../tts/dub";
 import type { Encode, FromRender, ToRender } from "../worker/render.worker";
+import { useIdleWorker } from "./useIdleWorker";
 
 /** Terminate the idle render worker after 20s so WebGPU/encoder/WASM buffers are reclaimed. */
 const IDLE_MS = 20_000;
@@ -62,38 +63,15 @@ function useWakeLock(on: boolean) {
 
 /** Writes captions into the video in a dedicated WebGPU worker, straight to disk. */
 export function useBurner() {
-  const worker = useRef<Worker | null>(null);
-  const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const busy = useRef(false);
-  const jobId = useRef(0);
   const startedAt = useRef(0);
   const [state, setState] = useState<BurnState>({ status: "idle" });
 
-  const clearIdle = useCallback(() => {
-    if (idleTimer.current !== null) {
-      clearTimeout(idleTimer.current);
-      idleTimer.current = null;
-    }
-  }, []);
-
-  const armIdle = useCallback(() => {
-    clearIdle();
-    if (!worker.current || busy.current) return;
-    idleTimer.current = setTimeout(() => {
-      idleTimer.current = null;
-      if (busy.current) return;
-      worker.current?.terminate();
-      worker.current = null;
-    }, IDLE_MS);
-  }, [clearIdle]);
-
-  const ensureWorker = useCallback(() => {
-    clearIdle();
-    if (worker.current) return worker.current;
-    const w = new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" });
-    w.onmessage = (ev: MessageEvent<FromRender>) => {
-      if (worker.current !== w) return;
-      const m = ev.data;
+  const { jobId, ensure, post, armIdle, clearIdle } = useIdleWorker<FromRender>({
+    create: () => new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" }),
+    idleMs: IDLE_MS,
+    isBusy: () => busy.current,
+    onMessage: (m) => {
       if (m.jobId !== jobId.current) return;
       switch (m.type) {
         case "progress": {
@@ -125,19 +103,20 @@ export function useBurner() {
           armIdle();
           break;
       }
-    };
-    worker.current = w;
-    return w;
-  }, [clearIdle, armIdle]);
+    },
+    onCrash: (message) => {
+      jobId.current++;
+      const running = busy.current;
+      busy.current = false;
+      if (running) setState({ status: "error", message });
+    },
+  });
 
   useEffect(
     () => () => {
-      clearIdle();
       busy.current = false;
-      worker.current?.terminate();
-      worker.current = null;
     },
-    [clearIdle],
+    [],
   );
   useWakeLock(state.status === "running");
 
@@ -206,7 +185,7 @@ export function useBurner() {
           encode,
           handle,
         };
-        ensureWorker().postMessage(msg, [...(ownLogo ? [ownLogo.image] : []), ...(ownPhoto ? [ownPhoto] : [])]);
+        ensure().postMessage(msg, [...(ownLogo ? [ownLogo.image] : []), ...(ownPhoto ? [ownPhoto] : [])]);
       } catch (e) {
         ownLogo?.image.close();
         ownPhoto?.close();
@@ -217,16 +196,16 @@ export function useBurner() {
         }
       }
     },
-    [ensureWorker, clearIdle, armIdle],
+    [ensure, jobId, clearIdle, armIdle],
   );
 
   const cancel = useCallback(() => {
-    worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToRender);
+    post({ type: "cancel", jobId: jobId.current } satisfies ToRender);
     jobId.current++;
     busy.current = false;
     setState({ status: "idle" });
     armIdle();
-  }, [armIdle]);
+  }, [post, jobId, armIdle]);
 
   const reset = useCallback(() => setState({ status: "idle" }), []);
 
