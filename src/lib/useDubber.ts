@@ -7,9 +7,13 @@ import { RATE } from "../tts/ema";
 import { splitSentences } from "./translation";
 import { isMtLang } from "../engine/languages";
 import type { DubLang, DubLine, DubOverflow, FromTts, ToTts, Voice, VoiceModel } from "../worker/tts.worker";
+import { unloadAndTerminate } from "./terminateWorker";
 
 export type { DubLang, DubOverflow, Voice, VoiceModel };
 export const DEFAULT_VOICE: Voice = { lang: "tr", model: "ema", style: "M3", pitch: 0, seed: 0 };
+
+/** Unload and terminate the idle TTS worker after 30s so its ONNX/WebGPU/WASM memory is reclaimed. */
+const IDLE_MS = 30_000;
 
 /** Only Supertonic reads a language other than Turkish; a saved voice from before languages reads Turkish. */
 export function fitVoice(v: Voice): Voice {
@@ -102,12 +106,71 @@ interface SpokenLine extends DubLine {
   count: number;
 }
 
+type StoredClip = StoredDub["clips"][number];
+
+function floatToInt16(src: Float32Array): Int16Array {
+  const out = new Int16Array(src.length);
+  for (let i = 0; i < src.length; i++) {
+    const v = src[i];
+    out[i] = Math.round((v < -1 ? -1 : v > 1 ? 1 : v) * 32767);
+  }
+  return out;
+}
+
+function int16ToFloat(src: Int16Array): Float32Array {
+  const out = new Float32Array(src.length);
+  for (let i = 0; i < src.length; i++) out[i] = src[i] / 32768;
+  return out;
+}
+
+/** Build a 16-bit WAV directly from Int16 clips without expanding to Float32. */
+function dubWavInt16(clips: StoredClip[], duration: number): Blob {
+  const last = clips.at(-1);
+  const end = Math.max(duration, last ? last.start + last.audio.length / RATE : 0);
+  const n = Math.ceil(end * RATE);
+  const head = new DataView(new ArrayBuffer(44));
+  const str = (o: number, s: string) => {
+    for (let i = 0; i < s.length; i++) head.setUint8(o + i, s.charCodeAt(i));
+  };
+  str(0, "RIFF");
+  head.setUint32(4, 36 + 2 * n, true);
+  str(8, "WAVEfmt ");
+  head.setUint32(16, 16, true);
+  head.setUint16(20, 1, true);
+  head.setUint16(22, 1, true);
+  head.setUint32(24, RATE, true);
+  head.setUint32(28, RATE * 2, true);
+  head.setUint16(32, 2, true);
+  head.setUint16(34, 16, true);
+  str(36, "data");
+  head.setUint32(40, 2 * n, true);
+  const parts: BlobPart[] = [head];
+  const step = 60 * RATE;
+  for (let base = 0; base < n; base += step) {
+    const frames = Math.min(step, n - base);
+    const pcm = new Int16Array(frames);
+    for (const c of clips) {
+      const at = Math.round(c.start * RATE) - base;
+      if (at >= frames) break;
+      if (at + c.audio.length <= 0) continue;
+      const src = Math.max(0, -at);
+      pcm.set(c.audio.subarray(src, Math.min(c.audio.length, frames - at)), at + src);
+    }
+    parts.push(pcm);
+  }
+  return new Blob(parts, { type: "audio/wav" });
+}
+
 /**
  * The words as the dub says them: each line's words moved and stretched, in proportion, onto the span its clip
  * takes. A translated line's words share its span by length, so they keep doing so. Words the dub has no clip
  * for keep their times.
  */
-function timeToDub(words: Word[], lines: SpokenLine[], clips: DubClip[]): Word[] {
+function timeToDub(
+  words: Word[],
+  lines: SpokenLine[],
+  clips: { line: number; start: number; audio: { length: number } }[],
+): Word[] {
   const out = words.slice();
   for (const c of clips) {
     const l = lines[c.line];
@@ -136,8 +199,32 @@ export function dubKey(words: Word[]): string {
   return `${words.length}:${(h >>> 0).toString(16)}`;
 }
 
+/**
+ * Backing Int16 clip arrays for each finished `DubState`, halving idle RAM vs retaining Float32 clips
+ * permanently while still exposing `DubClip[]` lazily when a video export reads `dub.clips`.
+ */
+const pcm16ByState = new WeakMap<object, StoredClip[]>();
+
+function makeDoneState(
+  pcm16: StoredClip[],
+  rest: Omit<Extract<DubState, { status: "done" }>, "status" | "clips" | "spans">,
+): Extract<DubState, { status: "done" }> {
+  const spans = pcm16.map((c) => ({ start: c.start, end: c.start + c.audio.length / RATE }));
+  const done: Extract<DubState, { status: "done" }> = {
+    status: "done",
+    ...rest,
+    spans,
+    get clips(): DubClip[] {
+      return pcm16.map((c) => ({ line: c.line, start: c.start, audio: int16ToFloat(c.audio) }));
+    },
+  };
+  pcm16ByState.set(done, pcm16);
+  return done;
+}
+
 /** A finished dub as the project keeps it: the speech in 16 bits, half the room. */
 export function storedDub(d: Extract<DubState, { status: "done" }>): StoredDub {
+  const existing = pcm16ByState.get(d);
   return {
     voice: d.voice,
     key: d.key,
@@ -145,11 +232,13 @@ export function storedDub(d: Extract<DubState, { status: "done" }>): StoredDub {
     duration: d.duration,
     overflow: d.overflow,
     elapsed: d.elapsed,
-    clips: d.clips.map((c) => ({
-      line: c.line,
-      start: c.start,
-      audio: Int16Array.from(c.audio, (v) => Math.round(Math.max(-1, Math.min(1, v)) * 32767)),
-    })),
+    clips:
+      existing ??
+      d.clips.map((c) => ({
+        line: c.line,
+        start: c.start,
+        audio: floatToInt16(c.audio),
+      })),
   };
 }
 
@@ -172,6 +261,8 @@ export type DubState =
   | {
       status: "done";
       clips: DubClip[];
+      /** Precomputed clip time ranges, avoiding lazy Float32 expansion when checking jump-cut overlaps. */
+      spans: { start: number; end: number }[];
       url: string;
       key: string;
       duration: number;
@@ -196,6 +287,9 @@ export interface DubResult {
 /** Reads the transcript aloud with the chosen voice model in its own worker, one line at a time. */
 export function useDubber() {
   const worker = useRef<Worker | null>(null);
+  const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dubBusy = useRef(false);
+  const previewBusy = useRef(false);
   const jobId = useRef(0);
   const pending = useRef<{
     words: Word[];
@@ -212,24 +306,58 @@ export function useDubber() {
   const sample = useRef<HTMLAudioElement | null>(null);
   const [preview, setPreview] = useState<PreviewState>({ status: "idle" });
 
+  const clearIdle = useCallback(() => {
+    if (idleTimer.current !== null) {
+      clearTimeout(idleTimer.current);
+      idleTimer.current = null;
+    }
+  }, []);
+
+  const armIdle = useCallback(() => {
+    clearIdle();
+    if (!worker.current || dubBusy.current || previewBusy.current) return;
+    idleTimer.current = setTimeout(() => {
+      idleTimer.current = null;
+      if (dubBusy.current || previewBusy.current) return;
+      const w = worker.current;
+      worker.current = null;
+      if (w) {
+        w.onmessage = null;
+        unloadAndTerminate(w);
+      }
+    }, IDLE_MS);
+  }, [clearIdle]);
+
   const stopSample = useCallback(() => {
     const a = sample.current;
     if (!a) return;
-    a.pause();
-    URL.revokeObjectURL(a.src);
     sample.current = null;
+    a.pause();
+    const src = a.src;
+    a.removeAttribute("src");
+    a.load();
+    if (src) URL.revokeObjectURL(src);
   }, []);
 
   const ensureWorker = useCallback(() => {
+    clearIdle();
     if (worker.current) return worker.current;
     const w = new Worker(new URL("../worker/tts.worker.ts", import.meta.url), { type: "module" });
     w.onmessage = (ev: MessageEvent<FromTts>) => {
+      if (worker.current !== w) return;
       const m = ev.data;
+      if (m.type === "unloaded") return;
       if (m.jobId < 0) {
         if (m.jobId !== -previewId.current) return;
         if (m.type === "download") setPreview({ status: "download", loaded: m.loaded, total: m.total });
-        else if (m.type === "error") setPreview({ status: "idle" });
-        else if (m.type === "preview") {
+        else if (m.type === "error" || m.type === "cancelled") {
+          previewBusy.current = false;
+          setPreview({ status: "idle" });
+          armIdle();
+        } else if (m.type === "preview") {
+          previewBusy.current = false;
+          armIdle();
+          stopSample();
           const a = new Audio(URL.createObjectURL(dubWav([{ line: 0, start: 0, audio: m.audio }], m.audio.length / RATE)));
           a.onended = () => {
             stopSample();
@@ -250,47 +378,72 @@ export function useDubber() {
           setState({ status: "running", done: m.done, total: m.total });
           break;
         case "done": {
-          const { words, lines, duration, end, voice, onDone } = pending.current!;
+          const p = pending.current;
+          pending.current = null;
+          dubBusy.current = false;
+          armIdle();
+          if (!p) break;
+          const { words, lines, duration, end, voice, onDone } = p;
           const last = m.clips.at(-1);
           const totalDuration = Math.max(duration, last ? last.start + last.audio.length / RATE : 0);
-          const wav = dubWav(m.clips, totalDuration);
+          const pcm16: StoredClip[] = m.clips.map((c) => ({
+            line: c.line,
+            start: c.start,
+            audio: floatToInt16(c.audio),
+          }));
+          const wav = dubWavInt16(pcm16, totalDuration);
           const url = URL.createObjectURL(wav);
-          const timed = timeToDub(words, lines, m.clips);
+          const timed = timeToDub(words, lines, pcm16);
           const key = end > 0 ? dubKey(words) : dubKey(timed);
           const finalEnd = end > 0 ? end : totalDuration;
-          setState({
-            status: "done",
-            clips: m.clips,
-            url,
-            key,
-            duration: totalDuration,
-            timed,
-            voice,
-            end: finalEnd,
-            overflow: m.overflow,
-            elapsed: m.elapsed,
-          });
+          setState(
+            makeDoneState(pcm16, {
+              url,
+              key,
+              duration: totalDuration,
+              timed,
+              voice,
+              end: finalEnd,
+              overflow: m.overflow,
+              elapsed: m.elapsed,
+            }),
+          );
           onDone?.({ clips: m.clips, wav, duration: totalDuration, timed, voice, elapsed: m.elapsed });
           break;
         }
         case "cancelled":
+          pending.current = null;
+          dubBusy.current = false;
           setState({ status: "idle" });
+          armIdle();
           break;
         case "error":
+          pending.current = null;
+          dubBusy.current = false;
           setState({ status: "error", message: m.message });
+          armIdle();
           break;
       }
     };
     worker.current = w;
     return w;
-  }, [stopSample]);
+  }, [stopSample, clearIdle, armIdle]);
 
   useEffect(
     () => () => {
-      worker.current?.terminate();
+      clearIdle();
+      dubBusy.current = false;
+      previewBusy.current = false;
+      pending.current = null;
+      const w = worker.current;
+      worker.current = null;
+      if (w) {
+        w.onmessage = null;
+        unloadAndTerminate(w);
+      }
       stopSample();
     },
-    [stopSample],
+    [stopSample, clearIdle],
   );
 
   // Free the previous result when it is replaced.
@@ -307,7 +460,11 @@ export function useDubber() {
       bySentence: boolean,
       onDone?: (r: DubResult) => void,
     ) => {
+      if (dubBusy.current) {
+        worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToTts);
+      }
       const id = ++jobId.current;
+      dubBusy.current = true;
       const lines = dubLines(words, bySentence);
       pending.current = { words, lines, duration, end, voice, onDone };
       setState({ status: "running", done: 0, total: 0 });
@@ -327,55 +484,74 @@ export function useDubber() {
   const listen = useCallback(
     (words: Word[], voice: Voice, bySentence: boolean, sampleText?: string) => {
       stopSample();
+      if (previewBusy.current) {
+        worker.current?.postMessage({ type: "cancel", jobId: -previewId.current } satisfies ToTts);
+        previewBusy.current = false;
+      }
       const id = ++previewId.current;
       // A sample already on its way is dropped when it arrives: its id is out of date.
       if (preview.status !== "idle") {
         setPreview({ status: "idle" });
+        armIdle();
         return;
       }
       const source = sampleText?.trim() ? wordsFromText(sampleText) : words;
       const text = dubLines(source, bySentence)[0]?.text.trim() || SAMPLE[voice.lang];
+      previewBusy.current = true;
       setPreview({ status: "running" });
       ensureWorker().postMessage({ type: "preview", jobId: -id, text, voice } satisfies ToTts);
     },
-    [ensureWorker, stopSample, preview.status],
+    [ensureWorker, stopSample, preview.status, armIdle],
   );
 
   const cancel = useCallback(() => {
     worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToTts);
     jobId.current++;
+    dubBusy.current = false;
+    pending.current = null;
     setState({ status: "idle" });
-  }, []);
+    armIdle();
+  }, [armIdle]);
 
   const reset = useCallback(() => {
+    if (dubBusy.current) {
+      worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToTts);
+      dubBusy.current = false;
+    }
     jobId.current++;
+    pending.current = null;
     setState({ status: "idle" });
-  }, []);
+    armIdle();
+  }, [armIdle]);
 
   /** A dub kept with the project; `words` are those it should read now, for its captions' times. */
-  const restore = useCallback((d: StoredDub, words: Word[], bySentence: boolean) => {
-    jobId.current++;
-    const clips: DubClip[] = d.clips.map((c) => ({
-      line: c.line,
-      start: c.start,
-      audio: Float32Array.from(c.audio, (v) => v / 32768),
-    }));
-    // Out of date (the words changed since): shown as such, its captions not used.
-    const timed = d.key === dubKey(words) ? timeToDub(words, dubLines(words, bySentence), clips) : words;
-    setState({
-      status: "done",
-      clips,
-      url: URL.createObjectURL(dubWav(clips, d.duration)),
-      key: d.key,
-      duration: d.duration,
-      timed,
-      restored: true,
-      voice: d.voice,
-      end: d.end,
-      overflow: d.overflow,
-      elapsed: d.elapsed,
-    });
-  }, []);
+  const restore = useCallback(
+    (d: StoredDub, words: Word[], bySentence: boolean) => {
+      if (dubBusy.current) {
+        worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToTts);
+        dubBusy.current = false;
+      }
+      jobId.current++;
+      pending.current = null;
+      // Out of date (the words changed since): shown as such, its captions not used.
+      const timed = d.key === dubKey(words) ? timeToDub(words, dubLines(words, bySentence), d.clips) : words;
+      setState(
+        makeDoneState(d.clips, {
+          url: URL.createObjectURL(dubWavInt16(d.clips, d.duration)),
+          key: d.key,
+          duration: d.duration,
+          timed,
+          restored: true,
+          voice: d.voice,
+          end: d.end,
+          overflow: d.overflow,
+          elapsed: d.elapsed,
+        }),
+      );
+      armIdle();
+    },
+    [armIdle],
+  );
 
   return { state, dub, cancel, reset, restore, preview, listen };
 }
@@ -417,6 +593,7 @@ export function useDubPlayback(
       events.forEach((e) => el.removeEventListener(e, sync));
       dub.pause();
       dub.removeAttribute("src");
+      dub.load();
       playing.current = null;
     };
   }, [el, url, on]);

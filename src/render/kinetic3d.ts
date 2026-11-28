@@ -10,7 +10,7 @@ import { captionStack, fontById, type FontId } from "../captions/fonts";
 import type { Word } from "../engine";
 import type { Cue } from "../lib/cues";
 import { hasDottedI } from "../lib/lang";
-import type { KineticPalette } from "./kinetic";
+import type { KineticPalette } from "./kinetic/types";
 
 const VERT = `#version 300 es
 precision highp float;
@@ -120,11 +120,21 @@ void main() {
 
 interface MeshBuffers {
   vao: WebGLVertexArrayObject;
+  buffers: WebGLBuffer[];
   count: number;
 }
 
 function hexRgb(hex: string): [number, number, number] {
-  const n = parseInt(hex.slice(1), 16);
+  const clean = hex.startsWith("#") ? hex.slice(1) : hex;
+  if (clean.length === 3) {
+    return [
+      (parseInt(clean[0] + clean[0], 16) || 0) / 255,
+      (parseInt(clean[1] + clean[1], 16) || 0) / 255,
+      (parseInt(clean[2] + clean[2], 16) || 0) / 255,
+    ];
+  }
+  const n = parseInt(clean.slice(0, 6), 16);
+  if (Number.isNaN(n)) return [0, 0, 0];
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 }
 
@@ -311,10 +321,16 @@ export class Kinetic3DStage {
     };
     const link = (vs: string, fs: string) => {
       const prog = gl.createProgram()!;
-      gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
-      gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
+      const v = compile(gl.VERTEX_SHADER, vs);
+      const f = compile(gl.FRAGMENT_SHADER, fs);
+      gl.attachShader(prog, v);
+      gl.attachShader(prog, f);
       gl.linkProgram(prog);
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) console.warn("[harfiyen] kinetic3d link", gl.getProgramInfoLog(prog));
+      gl.detachShader(prog, v);
+      gl.detachShader(prog, f);
+      gl.deleteShader(v);
+      gl.deleteShader(f);
       return prog;
     };
     const prog = link(VERT, FRAG);
@@ -332,9 +348,12 @@ export class Kinetic3DStage {
       indices: Uint32Array;
     }): MeshBuffers => {
       const vao = gl.createVertexArray()!;
+      const buffers: WebGLBuffer[] = [];
       gl.bindVertexArray(vao);
       const attrib = (loc: number, size: number, arr: Float32Array) => {
-        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        const buf = gl.createBuffer()!;
+        buffers.push(buf);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
         gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
         gl.enableVertexAttribArray(loc);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
@@ -342,10 +361,12 @@ export class Kinetic3DStage {
       attrib(0, 3, data.positions);
       attrib(1, 2, data.uvs);
       attrib(2, 3, data.normals);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+      const ibuf = gl.createBuffer()!;
+      buffers.push(ibuf);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibuf);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.STATIC_DRAW);
       gl.bindVertexArray(null);
-      return { vao, count: data.indices.length };
+      return { vao, buffers, count: data.indices.length };
     };
 
     const knot = buildKnot(6, KNOT_TUBE, 720, KNOT_FACES);
@@ -490,7 +511,7 @@ export class Kinetic3DStage {
     loud: Set<Word>,
   ) {
     const { gl, prog, u } = this;
-    if (!gl || !prog || !u || !this.knotMesh) return;
+    if (!gl || !prog || !u || !this.knotMesh || gl.isContextLost()) return;
 
     if (this.glCanvas.width !== W) this.glCanvas.width = W;
     if (this.glCanvas.height !== H) this.glCanvas.height = H;
@@ -551,5 +572,42 @@ export class Kinetic3DStage {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
     targetCtx.drawImage(this.glCanvas, 0, 0, W, H);
+  }
+
+  /** Releases all WebGL2 GPU resources, loses the context, and zeroes scratch canvases. */
+  destroy() {
+    const gl = this.gl;
+    if (gl && !gl.isContextLost()) {
+      if (this.dof) {
+        gl.deleteFramebuffer(this.dof.msaa);
+        gl.deleteFramebuffer(this.dof.resolve);
+        gl.deleteTexture(this.dof.color);
+        gl.deleteTexture(this.dof.depth);
+        for (const b of this.dof.buffers) gl.deleteRenderbuffer(b);
+      }
+      if (this.knotTex) gl.deleteTexture(this.knotTex);
+      if (this.knotMesh) {
+        gl.deleteVertexArray(this.knotMesh.vao);
+        for (const b of this.knotMesh.buffers) gl.deleteBuffer(b);
+      }
+      if (this.postVao) gl.deleteVertexArray(this.postVao);
+      if (this.prog) gl.deleteProgram(this.prog);
+      if (this.dofProg) gl.deleteProgram(this.dofProg);
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    }
+    this.gl = null;
+    this.prog = null;
+    this.u = null;
+    this.dofProg = null;
+    this.dofU = null;
+    this.postVao = null;
+    this.dof = null;
+    this.knotTex = null;
+    this.knotMesh = null;
+    this.lastKnotKey = "";
+    this.glCanvas.width = 0;
+    this.glCanvas.height = 0;
+    this.knotCanvas.width = 0;
+    this.knotCanvas.height = 0;
   }
 }

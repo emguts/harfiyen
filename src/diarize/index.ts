@@ -59,8 +59,20 @@ export class SpeakerEmbedder {
     for (let d = 0; d < 80; d++) mean[d] /= frames;
     for (let t = 0; t < frames; t++) for (let d = 0; d < 80; d++) x[t * 80 + d] -= mean[d];
     const name = this.session.inputNames[0];
-    const out = await this.session.run({ [name]: new this.ort.Tensor("float32", x, [1, frames, 80]) });
-    return unit(out[this.session.outputNames[0]].data as Float32Array);
+    const inTensor = new this.ort.Tensor("float32", x, [1, frames, 80]);
+    let outTensor: OrtWeb.Tensor | undefined;
+    try {
+      const out = await this.session.run({ [name]: inTensor });
+      outTensor = out[this.session.outputNames[0]];
+      return unit(outTensor.data as Float32Array);
+    } finally {
+      inTensor.dispose?.();
+      outTensor?.dispose?.();
+    }
+  }
+
+  async release(): Promise<void> {
+    await this.session.release?.();
   }
 }
 
@@ -251,6 +263,104 @@ export async function diarize(
     if (i % 8 === 0) o.onProgress?.(i / windows.length);
   }
   o.onProgress?.(1);
+  return assignSpeakers(prints, windows, local, o);
+}
+
+/**
+ * Streaming diarization: computes speaker embeddings window-by-window as 16 kHz mono PCM
+ * chunks arrive, retaining only a small sliding fbank window (<1 MB) instead of the entire file.
+ */
+export async function diarizeStream(
+  embedder: SpeakerEmbedder,
+  chunks: AsyncIterable<Float32Array> | Iterable<Float32Array>,
+  offset: number,
+  words: Word[],
+  o: DiarizeOptions & { onReadSeconds?: (sec: number) => void } = {},
+): Promise<number[] | null> {
+  if (!words.length) return [];
+  const local = words.map((w) => ({ ...w, start: w.start - offset, end: w.end - offset }));
+  const windows = windowsOf(local, Infinity);
+  const prints: Float32Array[] = [];
+
+  const fb = new OnlineFbank(80);
+  // Sliding buffer of fbank frames; ring[0] is absolute frame `bufStart`.
+  let ring = new Float32Array(FPS * 10 * 80);
+  let bufStart = 0;
+  let totalFrames = 0;
+  let nextWin = 0;
+  let readSec = 0;
+
+  const pushFrames = () => {
+    fb.compute((f) => {
+      const used = totalFrames - bufStart;
+      if ((used + 1) * 80 > ring.length) {
+        const next = new Float32Array(ring.length * 2);
+        next.set(ring.subarray(0, used * 80));
+        ring = next;
+      }
+      ring.set(f, used * 80);
+      totalFrames++;
+    });
+  };
+
+  const drainReady = async (eof: boolean): Promise<boolean> => {
+    while (nextWin < windows.length) {
+      if (o.isCancelled?.()) return false;
+      const w = windows[nextWin];
+      const a = Math.max(0, Math.floor(w.start * FPS));
+      const wantB = Math.max(a + 10, Math.round(w.end * FPS));
+      if (!eof && totalFrames < wantB) break;
+      const b = Math.min(totalFrames, wantB);
+      if (b > a && a >= bufStart) {
+        const slice = ring.subarray((a - bufStart) * 80, (b - bufStart) * 80);
+        prints.push(await embedder.embed(slice, b - a));
+      } else {
+        // Degenerate tail past EOF: clamp into whatever frames exist.
+        const ca = Math.max(bufStart, Math.min(a, Math.max(bufStart, totalFrames - 10)));
+        const cb = Math.max(ca + 1, totalFrames);
+        const slice = ring.subarray((ca - bufStart) * 80, (cb - bufStart) * 80);
+        prints.push(await embedder.embed(slice, cb - ca));
+      }
+      if (nextWin % 8 === 0) o.onProgress?.(nextWin / windows.length);
+      nextWin++;
+    }
+    // Discard frames safely behind the next window (2 s margin covers any overlapping short window).
+    if (!eof && nextWin < windows.length) {
+      const keepFrom = Math.max(bufStart, Math.floor((windows[nextWin].start - 2) * FPS));
+      const drop = Math.min(keepFrom - bufStart, totalFrames - bufStart);
+      if (drop >= FPS * 2) {
+        const remain = totalFrames - bufStart - drop;
+        ring.copyWithin(0, drop * 80, (remain + drop) * 80);
+        bufStart += drop;
+      }
+    }
+    return true;
+  };
+
+  for await (const pcm of chunks) {
+    if (o.isCancelled?.()) return null;
+    fb.acceptWaveform(pcm);
+    pushFrames();
+    readSec += pcm.length / 16000;
+    o.onReadSeconds?.(readSec);
+    if (!(await drainReady(false))) return null;
+  }
+  fb.inputFinished();
+  pushFrames();
+  // Clamp any final window's end to actual audio length.
+  const totalSec = totalFrames / FPS;
+  for (const w of windows) if (w.end > totalSec) w.end = totalSec;
+  if (!(await drainReady(true))) return null;
+  o.onProgress?.(1);
+  return assignSpeakers(prints, windows, local, o);
+}
+
+function assignSpeakers(
+  prints: Float32Array[],
+  windows: Window[],
+  local: Word[],
+  o: DiarizeOptions,
+): number[] {
 
   // Clustering is quadratic: a long file clusters an even sample of its windows.
   const step = Math.max(1, prints.length / MAX_CLUSTER);

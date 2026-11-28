@@ -18,11 +18,14 @@ const H = 27;
 const POST_EVERY = 250;
 
 let current = 0;
+let queue: Promise<void> = Promise.resolve();
 
 async function read(id: number, file: File) {
+  if (id !== current) return;
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   try {
     const track = await input.getPrimaryVideoTrack();
+    if (id !== current) return;
     if (!track || !(await track.canDecode())) throw new Error("no video");
     const duration = (await input.computeDuration()) || 1;
     const sink = new CanvasSink(track, { width: W, height: H, fit: "fill", poolSize: 2 });
@@ -56,5 +59,5 @@ self.onmessage = (e: MessageEvent<ToShots>) => {
     return;
   }
   current = m.id;
-  void read(m.id, m.file);
+  queue = queue.then(() => read(m.id, m.file));
 };

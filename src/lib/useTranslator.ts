@@ -4,6 +4,10 @@ import type { FromMt, ToMt } from "../worker/mt.worker";
 import { isMtLang } from "../engine/languages";
 import { mtRoute } from "../models";
 import { placeTranslation, sourceKey, splitSentences, type Translation, type TranslationLang } from "./translation";
+import { unloadAndTerminate } from "./terminateWorker";
+
+/** Unload and terminate the idle translation worker after 20s so its ONNX/WASM heap is reclaimed. */
+const IDLE_MS = 20_000;
 
 export type TranslateState =
   | { status: "idle" }
@@ -31,16 +35,42 @@ export const translationLang = (from: string): TranslationLang => (from === "en"
 /** Translates the transcript into its other language in its own worker, a sentence at a time. */
 export function useTranslator() {
   const worker = useRef<Worker | null>(null);
+  const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jobId = useRef(0);
   const pending = useRef<{ words: Word[]; lang: TranslationLang; onDone: (t: Translation) => void } | null>(null);
   const sentences = useRef<ReturnType<typeof splitSentences>>([]);
   const [state, setState] = useState<TranslateState>({ status: "idle" });
 
+  const clearIdle = useCallback(() => {
+    if (idleTimer.current !== null) {
+      clearTimeout(idleTimer.current);
+      idleTimer.current = null;
+    }
+  }, []);
+
+  const armIdle = useCallback(() => {
+    clearIdle();
+    if (!worker.current || pending.current) return;
+    idleTimer.current = setTimeout(() => {
+      idleTimer.current = null;
+      if (pending.current) return;
+      const w = worker.current;
+      worker.current = null;
+      if (w) {
+        w.onmessage = null;
+        unloadAndTerminate(w);
+      }
+    }, IDLE_MS);
+  }, [clearIdle]);
+
   const ensureWorker = useCallback(() => {
+    clearIdle();
     if (worker.current) return worker.current;
     const w = new Worker(new URL("../worker/mt.worker.ts", import.meta.url), { type: "module" });
     w.onmessage = (ev: MessageEvent<FromMt>) => {
+      if (worker.current !== w) return;
       const m = ev.data;
+      if (m.type === "unloaded") return;
       if (m.jobId !== jobId.current) return;
       switch (m.type) {
         case "download":
@@ -50,29 +80,53 @@ export function useTranslator() {
           setState({ status: "running", done: m.done, total: m.total });
           break;
         case "done": {
-          const { words, lang, onDone } = pending.current!;
+          const p = pending.current;
+          const s = sentences.current;
           pending.current = null;
+          sentences.current = [];
           setState({ status: "idle" });
-          onDone({
-            lang,
-            words: placeTranslation(words, sentences.current, m.texts),
-            source: sourceKey(words),
-          });
+          armIdle();
+          if (p) {
+            p.onDone({
+              lang: p.lang,
+              words: placeTranslation(p.words, s, m.texts),
+              source: sourceKey(p.words),
+            });
+          }
           break;
         }
         case "cancelled":
+          pending.current = null;
+          sentences.current = [];
           setState({ status: "idle" });
+          armIdle();
           break;
         case "error":
+          pending.current = null;
+          sentences.current = [];
           setState({ status: "error", message: m.message });
+          armIdle();
           break;
       }
     };
     worker.current = w;
     return w;
-  }, []);
+  }, [clearIdle, armIdle]);
 
-  useEffect(() => () => worker.current?.terminate(), []);
+  useEffect(
+    () => () => {
+      clearIdle();
+      pending.current = null;
+      sentences.current = [];
+      const w = worker.current;
+      worker.current = null;
+      if (w) {
+        w.onmessage = null;
+        unloadAndTerminate(w);
+      }
+    },
+    [clearIdle],
+  );
 
   /** `words` are in `from`, translated into `lang`. `onDone` gets the translation, unless another call or cancel() came first. */
   const translate = useCallback(
@@ -98,8 +152,10 @@ export function useTranslator() {
     worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToMt);
     jobId.current++;
     pending.current = null;
+    sentences.current = [];
     setState({ status: "idle" });
-  }, []);
+    armIdle();
+  }, [armIdle]);
 
   return { state, translate, cancel };
 }

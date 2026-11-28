@@ -51,8 +51,8 @@ import { bleepPlanes } from "../lib/bleep";
 import { isKept, keptLength, keptParts, toFile, toOutput, type Kept } from "../lib/cuts";
 import { AUDIO_VIDEO, type Encoder, type OutputCodec } from "../lib/videoOutput";
 import type { Placement } from "../lib/crop";
-import { createCompositor } from "../render/compositor";
-import { backdropFor, DEFAULT_KINETIC, KineticRenderer } from "../render/kinetic";
+import { createCompositor, type Compositor } from "../render/compositor";
+import { backdropFor, DEFAULT_KINETIC, disposeStage3D, KineticRenderer } from "../render/kinetic";
 import type { LogoLayer } from "../render/logoLayer";
 import { DUB_RATE, dubAt, type DubMix } from "../tts/dub";
 import { clearRenders, openSink, type Sink } from "./sink";
@@ -145,6 +145,16 @@ const post = (m: FromRender) => self.postMessage(m);
 const running = new Map<number, { cancel(): Promise<void> }>();
 const sinks = new Map<number, Sink>();
 const cancelled = new Set<number>();
+const MAX_CANCELLED = 64;
+let jobQueue: Promise<void> = Promise.resolve();
+
+function markCancelled(jobId: number) {
+  cancelled.add(jobId);
+  if (cancelled.size > MAX_CANCELLED) {
+    const oldest = cancelled.values().next().value;
+    if (oldest !== undefined) cancelled.delete(oldest);
+  }
+}
 
 /** Closes the output on disk and reports it. */
 async function finish(jobId: number, sink: Sink, handle: FileSystemFileHandle | null, started: number) {
@@ -307,6 +317,11 @@ async function textLayer(
   return { captions: null, kinetic: new KineticRenderer(words, k, width, height, loudness, lang, speakers) };
 }
 
+interface OverlayHandle {
+  draw: (at: number, levels: AuraLevels) => CaptionImage | null;
+  destroy(): void;
+}
+
 /**
  * Builds the per-frame overlay function: primary captions/kinetic, plus optional secondary-language
  * captions and/or centered album cover card composited cleanly onto one OffscreenCanvas.
@@ -321,7 +336,7 @@ async function overlayLayer(
   speakers: string[] | null,
   picture: "video" | "blur" | null,
   extras?: BurnExtras,
-): Promise<(at: number, levels: AuraLevels) => CaptionImage | null> {
+): Promise<OverlayHandle> {
   const { captions, kinetic } = await textLayer(words, settings, width, height, loudness, lang, speakers, picture);
   const secondary =
     !kinetic && !settings.hidden && extras?.secondary?.words.length
@@ -344,8 +359,17 @@ async function overlayLayer(
         )
       : null;
   const cover = extras?.cover ?? null;
+  const destroyLayers = () => {
+    captions?.destroy();
+    kinetic?.destroy();
+    secondary?.destroy();
+    if (kinetic) disposeStage3D();
+  };
   if (!secondary && !cover) {
-    return (at, levels) => (kinetic ? kinetic.frame(at, levels) : (captions?.frame(at) ?? null));
+    return {
+      draw: (at, levels) => (kinetic ? kinetic.frame(at, levels) : (captions?.frame(at) ?? null)),
+      destroy: destroyLayers,
+    };
   }
   const combined = new OffscreenCanvas(width, height);
   const ctx = combined.getContext("2d")!;
@@ -404,26 +428,34 @@ async function overlayLayer(
 
   let lastKey = "";
   let cached: CaptionImage | null = null;
-  return (at, levels) => {
-    const pri = kinetic ? kinetic.frame(at, levels) : (captions?.frame(at) ?? null);
-    const sec = secondary?.frame(at) ?? null;
-    if (!cover && !pri && !sec) return null;
-    const key = `${cover ? "c" : ""}|${pri?.key ?? ""}|${sec?.key ?? ""}`;
-    if (key === lastKey && cached) return cached;
-    lastKey = key;
-    ctx.clearRect(0, 0, width, height);
-    drawCover();
-    if (sec) {
-      const secY = pri
-        ? settings.position === "top"
-          ? pri.y + pri.h + gap
-          : Math.max(gap, pri.y - sec.h - gap)
-        : sec.y;
-      blitCaption(sec, secY);
-    }
-    if (pri) blitCaption(pri);
-    cached = { source: combined, key, x: 0, y: 0, w: width, h: height, scale: 1, panel: null, frameW: width, frameH: height };
-    return cached;
+  return {
+    draw: (at, levels) => {
+      const pri = kinetic ? kinetic.frame(at, levels) : (captions?.frame(at) ?? null);
+      const sec = secondary?.frame(at) ?? null;
+      if (!cover && !pri && !sec) return null;
+      const key = `${cover ? "c" : ""}|${pri?.key ?? ""}|${sec?.key ?? ""}`;
+      if (key === lastKey && cached) return cached;
+      lastKey = key;
+      ctx.clearRect(0, 0, width, height);
+      drawCover();
+      if (sec) {
+        const secY = pri
+          ? settings.position === "top"
+            ? pri.y + pri.h + gap
+            : Math.max(gap, pri.y - sec.h - gap)
+          : sec.y;
+        blitCaption(sec, secY);
+      }
+      if (pri) blitCaption(pri);
+      cached = { source: combined, key, x: 0, y: 0, w: width, h: height, scale: 1, panel: null, frameW: width, frameH: height };
+      return cached;
+    },
+    destroy: () => {
+      destroyLayers();
+      combined.width = 0;
+      combined.height = 0;
+      cached = null;
+    },
   };
 }
 
@@ -461,155 +493,173 @@ async function burn(
   // The 2D canvas in a worker only sees fonts registered on the worker.
   await loadCaptionFont(settings.font, self.fonts, settings.italic);
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
-  const track = await input.getPrimaryVideoTrack();
-  // A video used for its sound is drawn as an audio file is.
-  if (!track || settings.picture === "hidden")
-    return burnAudio(jobId, input, words, settings, bands, loudness, lang, speakers, dub, logo, photo, photoVideo, encode, sink, handle, started, extras);
-  if (!(await track.canDecode())) throw new Error(`Videonun kodlaması (${track.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
+  let delegated = false;
+  let canvas: OffscreenCanvas | null = null;
+  let compositor: Compositor | null = null;
+  let overlay: OverlayHandle | null = null;
+  try {
+    const track = await input.getPrimaryVideoTrack();
+    // A video used for its sound is drawn as an audio file is.
+    if (!track || settings.picture === "hidden") {
+      delegated = true;
+      return await burnAudio(jobId, input, words, settings, bands, loudness, lang, speakers, dub, logo, photo, photoVideo, encode, sink, handle, started, extras);
+    }
+    if (!(await track.canDecode())) throw new Error(`Videonun kodlaması (${track.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
 
-  // Rotation is baked into the frames (allowRotationMetadata: false below),
-  // so the canvas uses the displayed size (or the crop's), or the chosen smaller one
-  // (mediabunny rotates, crops and resizes the frames before process). Encoders want even dimensions.
-  const { crop, fit } = encode;
-  const width = encode.size?.width ?? crop?.width ?? track.displayWidth & ~1;
-  const height = encode.size?.height ?? crop?.height ?? track.displayHeight & ~1;
-  // A fitted picture is decoded at the size it takes up in the frame.
-  const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
-  const pictureW = fit ? even(fit.dst.w * width) : width;
-  const pictureH = fit ? even(fit.dst.h * height) : height;
-  const canvas = new OffscreenCanvas(width, height);
-  const compositor = await createCompositor(canvas);
-  compositor.setPlacement(fit);
-  compositor.setLogo(logo);
-  const picture = shownPicture(settings, true);
-  const drawOverlay = await overlayLayer(words, settings, width, height, loudness, lang, speakers, picture, extras);
-  compositor.setBlur(picture === "blur");
+    // Rotation is baked into the frames (allowRotationMetadata: false below),
+    // so the canvas uses the displayed size (or the crop's), or the chosen smaller one
+    // (mediabunny rotates, crops and resizes the frames before process). Encoders want even dimensions.
+    const { crop, fit } = encode;
+    const width = encode.size?.width ?? crop?.width ?? track.displayWidth & ~1;
+    const height = encode.size?.height ?? crop?.height ?? track.displayHeight & ~1;
+    // A fitted picture is decoded at the size it takes up in the frame.
+    const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
+    const pictureW = fit ? even(fit.dst.w * width) : width;
+    const pictureH = fit ? even(fit.dst.h * height) : height;
+    canvas = new OffscreenCanvas(width, height);
+    compositor = await createCompositor(canvas);
+    compositor.setPlacement(fit);
+    compositor.setLogo(logo);
+    const picture = shownPicture(settings, true);
+    overlay = await overlayLayer(words, settings, width, height, loudness, lang, speakers, picture, extras);
+    const drawOverlay = overlay.draw;
+    compositor.setBlur(picture === "blur");
 
-  const t0 = encode.trim?.start ?? 0;
-  const span = { start: t0, end: encode.trim?.end ?? Infinity };
-  const kept = encode.cuts?.length ? keptParts(span, encode.cuts) : null;
+    const t0 = encode.trim?.start ?? 0;
+    const span = { start: t0, end: encode.trim?.end ?? Infinity };
+    const kept = encode.cuts?.length ? keptParts(span, encode.cuts) : null;
 
-  if (extras?.previewAt) {
-    try {
-      const dur = await input.computeDuration();
-      const maxOut = kept ? keptLength(kept) : Math.max(0, Math.min(span.end, dur) - t0);
-      const outTime = Math.min(Math.max(0, extras.previewAt.time), Math.max(0, maxOut - 0.05));
-      const at = kept ? toFile(outTime, kept) : t0 + outTime;
-      const sampleSink = new VideoSampleSink(track);
-      const sample = await sampleSink.getSample(at);
-      if (!sample) throw new Error("Ön izleme karesi çözülemedi.");
+    if (extras?.previewAt) {
       try {
-        const rawFrame = sample.toVideoFrame();
+        const dur = await input.computeDuration();
+        const maxOut = kept ? keptLength(kept) : Math.max(0, Math.min(span.end, dur) - t0);
+        const outTime = Math.min(Math.max(0, extras.previewAt.time), Math.max(0, maxOut - 0.05));
+        const at = kept ? toFile(outTime, kept) : t0 + outTime;
+        const sampleSink = new VideoSampleSink(track);
+        const sample = await sampleSink.getSample(at);
+        if (!sample) throw new Error("Ön izleme karesi çözülemedi.");
         try {
-          if (crop) {
-            const c = new OffscreenCanvas(pictureW, pictureH);
-            c.getContext("2d")!.drawImage(rawFrame, crop.left, crop.top, crop.width, crop.height, 0, 0, pictureW, pictureH);
-            const croppedFrame = new VideoFrame(c, { timestamp: 0 });
-            try {
-              compositor.render(croppedFrame, drawOverlay(at, levelsAt(bands, at)));
-            } finally {
-              croppedFrame.close();
+          const rawFrame = sample.toVideoFrame();
+          try {
+            if (crop) {
+              const c = new OffscreenCanvas(pictureW, pictureH);
+              try {
+                c.getContext("2d")!.drawImage(rawFrame, crop.left, crop.top, crop.width, crop.height, 0, 0, pictureW, pictureH);
+                const croppedFrame = new VideoFrame(c, { timestamp: 0 });
+                try {
+                  compositor.render(croppedFrame, drawOverlay(at, levelsAt(bands, at)));
+                } finally {
+                  croppedFrame.close();
+                }
+              } finally {
+                c.width = 0;
+                c.height = 0;
+              }
+            } else {
+              compositor.render(rawFrame, drawOverlay(at, levelsAt(bands, at)));
             }
-          } else {
-            compositor.render(rawFrame, drawOverlay(at, levelsAt(bands, at)));
+          } finally {
+            rawFrame.close();
           }
         } finally {
-          rawFrame.close();
+          sample.close();
         }
+        await emitPreview(jobId, canvas, extras.previewAt.mime, started);
       } finally {
-        sample.close();
+        await sink.discard();
       }
-      await emitPreview(jobId, canvas, extras.previewAt.mime, started);
-    } finally {
+      return;
+    }
+
+    const output = new Output({ format: new Mp4OutputFormat({ fastStart: sink.fastStart }), target: sink.target });
+    // Mono stays mono; anything wider is mixed down to stereo, so the dub is not spread over surround channels.
+    const channels = Math.min(2, (await input.getPrimaryAudioTrack())?.numberOfChannels ?? 1);
+    let frames = 0;
+    // Samples reach process at output time; captions and the dub go by the file's.
+    // With a jump cut, what is kept of the trim (or the file), and the output's sound written so far.
+    const bleeps = encode.bleeps?.length ? encode.bleeps : null;
+    const clock = { frames: 0 };
+    const outCanvas = canvas;
+    const activeCompositor = compositor;
+    const conversion = await Conversion.init({
+      input,
+      output,
+      tracks: "primary",
+      ...(encode.trim && { trim: encode.trim }),
+      video: {
+        codec: encode.codec,
+        bitrate: quality(encode),
+        forceTranscode: true,
+        allowRotationMetadata: false,
+        ...(crop && { crop }),
+        hardwareAcceleration: acceleration(encode),
+        width: pictureW,
+        height: pictureH,
+        fit: "fill",
+        processedWidth: width,
+        processedHeight: height,
+        process: (sample) => {
+          const at = sample.timestamp + t0;
+          if (kept && !isKept(at, kept)) return null;
+          const frame = sample.toVideoFrame();
+          try {
+            activeCompositor.render(frame, drawOverlay(at, levelsAt(bands, at)));
+          } finally {
+            frame.close();
+          }
+          frames++;
+          // Moved up past the cuts before it.
+          return kept ? new VideoSample(outCanvas, { timestamp: toOutput(at, kept), duration: sample.duration }) : outCanvas;
+        },
+      },
+      // The file's audio, resampled to the dub's rate, with the dub mixed in; the cuts taken out.
+      audio:
+        dub || kept || bleeps
+          ? {
+              ...(dub && { numberOfChannels: channels, sampleRate: DUB_RATE }),
+              forceTranscode: true,
+              process: (sample) => {
+                // The file's own sound is bleeped before the dub goes over it.
+                const heard = bleeps ? bleepSample(sample, bleeps, t0) : sample;
+                const mixed = dub ? mixDub(heard, dub, t0) : heard;
+                if (heard !== sample && heard !== mixed) heard.close();
+                if (!kept) return mixed;
+                const parts = cutAudio(mixed, t0, kept, span, clock);
+                if (mixed !== sample) mixed.close();
+                return parts;
+              },
+            }
+          : undefined,
+    });
+    if (!conversion.isValid) {
+      const why = conversion.discardedTracks.map((d) => d.reason).join(", ");
+      throw new Error(`Bu video dönüştürülemiyor (${why}).`);
+    }
+    conversion.onProgress = (progress) => {
+      const sec = (performance.now() - started) / 1000;
+      post({ type: "progress", jobId, progress, fps: frames / sec });
+    };
+    running.set(jobId, conversion);
+    if (cancelled.has(jobId)) await conversion.cancel();
+    await conversion.execute();
+    if (conversion.state === "canceled") {
       await sink.discard();
-      compositor.destroy();
+      post({ type: "cancelled", jobId });
+      return;
+    }
+    await finish(jobId, sink, handle, started);
+  } finally {
+    if (!delegated) {
+      running.delete(jobId);
+      overlay?.destroy();
+      compositor?.destroy();
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
       input.dispose();
     }
-    return;
   }
-
-  const output = new Output({ format: new Mp4OutputFormat({ fastStart: sink.fastStart }), target: sink.target });
-  // Mono stays mono; anything wider is mixed down to stereo, so the dub is not spread over surround channels.
-  const channels = Math.min(2, (await input.getPrimaryAudioTrack())?.numberOfChannels ?? 1);
-  let frames = 0;
-  // Samples reach process at output time; captions and the dub go by the file's.
-  // With a jump cut, what is kept of the trim (or the file), and the output's sound written so far.
-  const bleeps = encode.bleeps?.length ? encode.bleeps : null;
-  const clock = { frames: 0 };
-  const conversion = await Conversion.init({
-    input,
-    output,
-    tracks: "primary",
-    ...(encode.trim && { trim: encode.trim }),
-    video: {
-      codec: encode.codec,
-      bitrate: quality(encode),
-      forceTranscode: true,
-      allowRotationMetadata: false,
-      ...(crop && { crop }),
-      hardwareAcceleration: acceleration(encode),
-      width: pictureW,
-      height: pictureH,
-      fit: "fill",
-      processedWidth: width,
-      processedHeight: height,
-      process: (sample) => {
-        const at = sample.timestamp + t0;
-        if (kept && !isKept(at, kept)) return null;
-        const frame = sample.toVideoFrame();
-        try {
-          compositor.render(frame, drawOverlay(at, levelsAt(bands, at)));
-        } finally {
-          frame.close();
-        }
-        frames++;
-        // Moved up past the cuts before it.
-        return kept ? new VideoSample(canvas, { timestamp: toOutput(at, kept), duration: sample.duration }) : canvas;
-      },
-    },
-    // The file's audio, resampled to the dub's rate, with the dub mixed in; the cuts taken out.
-    audio:
-      dub || kept || bleeps
-        ? {
-            ...(dub && { numberOfChannels: channels, sampleRate: DUB_RATE }),
-            forceTranscode: true,
-            process: (sample) => {
-              // The file's own sound is bleeped before the dub goes over it.
-              const heard = bleeps ? bleepSample(sample, bleeps, t0) : sample;
-              const mixed = dub ? mixDub(heard, dub, t0) : heard;
-              if (heard !== sample && heard !== mixed) heard.close();
-              if (!kept) return mixed;
-              const parts = cutAudio(mixed, t0, kept, span, clock);
-              if (mixed !== sample) mixed.close();
-              return parts;
-            },
-          }
-        : undefined,
-  });
-  if (!conversion.isValid) {
-    const why = conversion.discardedTracks.map((d) => d.reason).join(", ");
-    compositor.destroy();
-    throw new Error(`Bu video dönüştürülemiyor (${why}).`);
-  }
-  conversion.onProgress = (progress) => {
-    const sec = (performance.now() - started) / 1000;
-    post({ type: "progress", jobId, progress, fps: frames / sec });
-  };
-  running.set(jobId, conversion);
-  if (cancelled.has(jobId)) await conversion.cancel();
-  try {
-    await conversion.execute();
-  } finally {
-    running.delete(jobId);
-    compositor.destroy();
-    input.dispose();
-  }
-  if (conversion.state === "canceled") {
-    await sink.discard();
-    post({ type: "cancelled", jobId });
-    return;
-  }
-  await finish(jobId, sink, handle, started);
 }
 
 async function openBgVideo(blob: Blob) {
@@ -693,136 +743,147 @@ async function burnAudio(
   started: number,
   extras?: BurnExtras,
 ) {
-  const audio = await input.getPrimaryAudioTrack();
-  if (!audio) throw new Error("Bu dosyada ses yok.");
-  if (!(await audio.canDecode())) throw new Error(`Sesin kodlaması (${audio.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
-  const codec = await getFirstEncodableAudioCodec(["aac", "opus"], {
-    numberOfChannels: audio.numberOfChannels,
-    sampleRate: audio.sampleRate,
-  });
-  if (!codec && !extras?.previewAt) throw new Error("Bu tarayıcı MP4 için ses kodlayamıyor (AAC veya Opus gerekli).");
-
-  const { width, height } = encode.size ?? AUDIO_VIDEO;
-  const { fps } = AUDIO_VIDEO;
-  const canvas = new OffscreenCanvas(width, height);
-  const compositor = await createCompositor(canvas);
-  compositor.setLogo(logo);
-  // The photo in place of the aura, when it is picked.
-  const ground = shownPhoto(settings, !!photo);
-  compositor.setBlur(ground === "blur");
-  const drawOverlay = await overlayLayer(words, settings, width, height, loudness, lang, speakers, ground, extras);
-  const palette = paletteById(settings.aura).colors;
-  // The part written: t0..t1 of the file, written from 0:00, less the cuts.
-  const t0 = encode.trim?.start ?? 0;
-  const t1 = Math.min(encode.trim?.end ?? Infinity, await input.computeDuration());
-  const span = { start: t0, end: t1 };
-  const kept = keptParts(span, encode.cuts ?? []);
-  const duration = keptLength(kept);
-  const bgVideo = ground && photo && photoVideo ? await openBgVideo(photoVideo) : null;
-
-  if (extras?.previewAt) {
-    try {
-      const time = Math.min(Math.max(0, extras.previewAt.time), Math.max(0, duration - 0.05));
-      const at = toFile(time, kept);
-      const levels = levelsAt(bands, at);
-      const bgFrame = bgVideo ? await bgVideo.frameAt(time) : null;
-      try {
-        compositor.render(
-          ground && photo
-            ? { kind: "photo", image: photo, video: bgFrame, layout: photoLayoutOf(settings) }
-            : {
-                kind: "aura",
-                time: at,
-                levels,
-                palette,
-                style: settings.auraStyle ?? "aura",
-                history: usesHistory(settings.auraStyle) ? historyAt((s) => levelsAt(bands, s), at) : undefined,
-              },
-          drawOverlay(at, levels),
-        );
-      } finally {
-        bgFrame?.close();
-      }
-      await emitPreview(jobId, canvas, extras.previewAt.mime, started);
-    } finally {
-      await sink.discard();
-      await bgVideo?.close();
-      compositor.destroy();
-      input.dispose();
-    }
-    return;
-  }
-
-  const output = new Output({ format: new Mp4OutputFormat({ fastStart: sink.fastStart }), target: sink.target });
-  const video = new CanvasSource(canvas, {
-    codec: encode.codec,
-    bitrate: quality(encode),
-    keyFrameInterval: 2,
-    hardwareAcceleration: acceleration(encode),
-  });
-  const sound = new AudioSampleSource({ codec: codec!, bitrate: QUALITY_HIGH });
-  output.addVideoTrack(video, { frameRate: fps });
-  output.addAudioTrack(sound);
-  let stop = false;
-  running.set(jobId, {
-    cancel: async () => {
-      stop = true;
-    },
-  });
-
-  let frame = 0;
-  const totalFrames = Math.ceil(duration * fps);
-  const renderUntil = async (t: number) => {
-    for (; frame < totalFrames && frame / fps < t && !stop; frame++) {
-      const time = frame / fps;
-      const at = toFile(time, kept);
-      const levels = levelsAt(bands, at);
-      const bgFrame = bgVideo ? await bgVideo.frameAt(time) : null;
-      try {
-        compositor.render(
-          ground && photo
-            ? { kind: "photo", image: photo, video: bgFrame, layout: photoLayoutOf(settings) }
-            : {
-                kind: "aura",
-                time: at,
-                levels,
-                palette,
-                style: settings.auraStyle ?? "aura",
-                history: usesHistory(settings.auraStyle) ? historyAt((s) => levelsAt(bands, s), at) : undefined,
-              },
-          drawOverlay(at, levels),
-        );
-      } finally {
-        bgFrame?.close();
-      }
-      await video.add(time, 1 / fps);
-    }
-    const sec = (performance.now() - started) / 1000;
-    post({ type: "progress", jobId, progress: Math.min(1, frame / totalFrames), fps: frame / sec });
-  };
-
+  let canvas: OffscreenCanvas | null = null;
+  let compositor: Compositor | null = null;
+  let overlay: OverlayHandle | null = null;
+  let bgVideo: Awaited<ReturnType<typeof openBgVideo>> = null;
   try {
+    const audio = await input.getPrimaryAudioTrack();
+    if (!audio) throw new Error("Bu dosyada ses yok.");
+    if (!(await audio.canDecode())) throw new Error(`Sesin kodlaması (${audio.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
+    const codec = await getFirstEncodableAudioCodec(["aac", "opus"], {
+      numberOfChannels: audio.numberOfChannels,
+      sampleRate: audio.sampleRate,
+    });
+    if (!codec && !extras?.previewAt) throw new Error("Bu tarayıcı MP4 için ses kodlayamıyor (AAC veya Opus gerekli).");
+
+    const { width, height } = encode.size ?? AUDIO_VIDEO;
+    const { fps } = AUDIO_VIDEO;
+    canvas = new OffscreenCanvas(width, height);
+    compositor = await createCompositor(canvas);
+    compositor.setLogo(logo);
+    // The photo in place of the aura, when it is picked.
+    const ground = shownPhoto(settings, !!photo);
+    compositor.setBlur(ground === "blur");
+    overlay = await overlayLayer(words, settings, width, height, loudness, lang, speakers, ground, extras);
+    const drawOverlay = overlay.draw;
+    const palette = paletteById(settings.aura).colors;
+    // The part written: t0..t1 of the file, written from 0:00, less the cuts.
+    const t0 = encode.trim?.start ?? 0;
+    const t1 = Math.min(encode.trim?.end ?? Infinity, await input.computeDuration());
+    const span = { start: t0, end: t1 };
+    const kept = keptParts(span, encode.cuts ?? []);
+    const duration = keptLength(kept);
+    bgVideo = ground && photo && photoVideo ? await openBgVideo(photoVideo) : null;
+
+    if (extras?.previewAt) {
+      try {
+        const time = Math.min(Math.max(0, extras.previewAt.time), Math.max(0, duration - 0.05));
+        const at = toFile(time, kept);
+        const levels = levelsAt(bands, at);
+        const bgFrame = bgVideo ? await bgVideo.frameAt(time) : null;
+        try {
+          compositor.render(
+            ground && photo
+              ? { kind: "photo", image: photo, video: bgFrame, layout: photoLayoutOf(settings) }
+              : {
+                  kind: "aura",
+                  time: at,
+                  levels,
+                  palette,
+                  style: settings.auraStyle ?? "aura",
+                  history: usesHistory(settings.auraStyle) ? historyAt((s) => levelsAt(bands, s), at) : undefined,
+                },
+            drawOverlay(at, levels),
+          );
+        } finally {
+          bgFrame?.close();
+        }
+        await emitPreview(jobId, canvas, extras.previewAt.mime, started);
+      } finally {
+        await sink.discard();
+      }
+      return;
+    }
+
+    const output = new Output({ format: new Mp4OutputFormat({ fastStart: sink.fastStart }), target: sink.target });
+    const video = new CanvasSource(canvas, {
+      codec: encode.codec,
+      bitrate: quality(encode),
+      keyFrameInterval: 2,
+      hardwareAcceleration: acceleration(encode),
+    });
+    const sound = new AudioSampleSource({ codec: codec!, bitrate: QUALITY_HIGH });
+    output.addVideoTrack(video, { frameRate: fps });
+    output.addAudioTrack(sound);
+    let stop = cancelled.has(jobId);
+    running.set(jobId, {
+      cancel: async () => {
+        stop = true;
+      },
+    });
+
+    let frame = 0;
+    const totalFrames = Math.ceil(duration * fps);
+    const activeCompositor = compositor;
+    const renderUntil = async (t: number) => {
+      for (; frame < totalFrames && frame / fps < t && !stop; frame++) {
+        const time = frame / fps;
+        const at = toFile(time, kept);
+        const levels = levelsAt(bands, at);
+        const bgFrame = bgVideo ? await bgVideo.frameAt(time) : null;
+        try {
+          activeCompositor.render(
+            ground && photo
+              ? { kind: "photo", image: photo, video: bgFrame, layout: photoLayoutOf(settings) }
+              : {
+                  kind: "aura",
+                  time: at,
+                  levels,
+                  palette,
+                  style: settings.auraStyle ?? "aura",
+                  history: usesHistory(settings.auraStyle) ? historyAt((s) => levelsAt(bands, s), at) : undefined,
+                },
+            drawOverlay(at, levels),
+          );
+        } finally {
+          bgFrame?.close();
+        }
+        await video.add(time, 1 / fps);
+      }
+      const sec = (performance.now() - started) / 1000;
+      post({ type: "progress", jobId, progress: Math.min(1, frame / Math.max(1, totalFrames)), fps: frame / Math.max(1e-3, sec) });
+    };
+
     await output.start();
     // Interleave: draw the frames up to the end of each audio sample.
     const clock = { frames: 0 };
     for await (const sample of new AudioSampleSink(audio).samples(t0, t1)) {
-      if (stop) {
+      let heard: AudioSample | null = null;
+      let mixed: AudioSample | null = null;
+      let parts: AudioSample[] = [];
+      let sampleRate = sample.sampleRate;
+      let hadParts = false;
+      try {
+        if (stop) break;
+        // At the file's time (the sink's), the dub mixed in; then cut to the kept parts at the sample
+        // (the first may begin before the trim, the last end after it) and timed from 0:00.
+        heard = encode.bleeps?.length ? bleepSample(sample, encode.bleeps, 0) : sample;
+        mixed = dub ? mixDub(heard, dub, 0) : heard;
+        parts = cutAudio(mixed, 0, kept, span, clock);
+        hadParts = parts.length > 0;
+        if (hadParts) sampleRate = parts[0].sampleRate;
+        for (const part of parts) {
+          await sound.add(part);
+        }
+      } finally {
+        for (const part of parts) part.close();
+        if (heard && heard !== sample && heard !== mixed) heard.close();
+        if (mixed && mixed !== sample) mixed.close();
         sample.close();
-        break;
       }
-      // At the file's time (the sink's), the dub mixed in; then cut to the kept parts at the sample
-      // (the first may begin before the trim, the last end after it) and timed from 0:00.
-      const heard = encode.bleeps?.length ? bleepSample(sample, encode.bleeps, 0) : sample;
-      const mixed = dub ? mixDub(heard, dub, 0) : heard;
-      const parts = cutAudio(mixed, 0, kept, span, clock);
-      if (heard !== sample && heard !== mixed) heard.close();
-      if (mixed !== sample) mixed.close();
-      sample.close();
-      for (const part of parts) {
-        await sound.add(part);
-        part.close();
-      }
-      if (parts.length) await renderUntil(clock.frames / parts[0].sampleRate);
+      if (stop) break;
+      if (hadParts) await renderUntil(clock.frames / sampleRate);
     }
     if (!stop) await renderUntil(Infinity);
     if (stop) {
@@ -832,32 +893,46 @@ async function burnAudio(
       return;
     }
     await output.finalize();
+    await finish(jobId, sink, handle, started);
   } finally {
     running.delete(jobId);
     await bgVideo?.close();
-    compositor.destroy();
+    overlay?.destroy();
+    compositor?.destroy();
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     input.dispose();
   }
-  await finish(jobId, sink, handle, started);
 }
 
 self.onmessage = (ev: MessageEvent<ToRender>) => {
   const m = ev.data;
   if (m.type === "cancel") {
-    cancelled.add(m.jobId);
+    markCancelled(m.jobId);
     // Before the encoder stops, so the half-written file is thrown away rather than saved.
     sinks.get(m.jobId)?.cancel();
     void running.get(m.jobId)?.cancel();
     return;
   }
   const run = async () => {
-    // The previous render's download link is gone once a new one starts.
-    await clearRenders();
-    const sink = await openSink(m.handle);
-    sinks.set(m.jobId, sink);
-    if (cancelled.has(m.jobId)) sink.cancel();
-    if (m.userFont) addUserFont(m.userFont);
     try {
+      if (cancelled.has(m.jobId)) {
+        post({ type: "cancelled", jobId: m.jobId });
+        return;
+      }
+      // The previous render's download link is gone once a new one starts.
+      await clearRenders();
+      const sink = await openSink(m.handle);
+      sinks.set(m.jobId, sink);
+      if (cancelled.has(m.jobId)) {
+        sink.cancel();
+        await sink.discard();
+        post({ type: "cancelled", jobId: m.jobId });
+        return;
+      }
+      if (m.userFont) addUserFont(m.userFont);
       await burn(
         m.jobId,
         m.file,
@@ -876,20 +951,17 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
         m.handle,
         m.extras,
       );
+    } catch (e) {
+      await sinks.get(m.jobId)?.discard();
+      if (cancelled.has(m.jobId)) post({ type: "cancelled", jobId: m.jobId });
+      else post({ type: "error", jobId: m.jobId, message: e instanceof Error ? e.message : String(e) });
     } finally {
       m.logo?.image.close();
       m.photo?.close();
       m.extras?.cover?.image.close();
-    }
-  };
-  run()
-    .catch(async (e) => {
-      await sinks.get(m.jobId)?.discard();
-      if (cancelled.has(m.jobId)) post({ type: "cancelled", jobId: m.jobId });
-      else post({ type: "error", jobId: m.jobId, message: e instanceof Error ? e.message : String(e) });
-    })
-    .finally(() => {
       cancelled.delete(m.jobId);
       sinks.delete(m.jobId);
-    });
+    }
+  };
+  jobQueue = jobQueue.then(run, run);
 };

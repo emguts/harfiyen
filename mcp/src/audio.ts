@@ -1,6 +1,6 @@
 // Audio and video through ffmpeg: the web app decodes with WebCodecs, which Node does not have.
 
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import ffmpegStatic from "ffmpeg-static";
@@ -12,6 +12,34 @@ const binary = (env: string | undefined, bundled: string | null | undefined, nam
   env || (bundled && existsSync(bundled) ? bundled : name);
 const FFMPEG = binary(process.env.FFMPEG, ffmpegStatic, "ffmpeg");
 const FFPROBE = binary(process.env.FFPROBE, ffprobeStatic, "ffprobe");
+
+const MAX_STDERR = 16 * 1024;
+const activeProcs = new Set<ChildProcess>();
+
+function trackProcess<T extends ChildProcess>(p: T): T {
+  activeProcs.add(p);
+  const drop = () => activeProcs.delete(p);
+  p.once("close", drop);
+  p.once("error", drop);
+  return p;
+}
+
+/** Force-kills any in-flight ffmpeg/ffprobe child processes (used on server shutdown). */
+export function killActiveProcesses(): void {
+  for (const p of activeProcs) {
+    try {
+      p.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+  activeProcs.clear();
+}
+
+function appendTail(prev: string, chunk: Buffer | string, limit = MAX_STDERR): string {
+  const next = prev + (typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+  return next.length > limit ? next.slice(next.length - limit) : next;
+}
 
 export interface MediaInfo {
   duration: number;
@@ -26,11 +54,11 @@ export interface MediaInfo {
 
 function run(cmd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const p = trackProcess(spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] }));
     let out = "";
     let err = "";
     p.stdout.on("data", (d) => (out += d));
-    p.stderr.on("data", (d) => (err += d));
+    p.stderr.on("data", (d) => (err = appendTail(err, d)));
     p.on("error", (e) => reject(new Error(`ffprobe çalıştırılamadı (${cmd}): ${e.message}`)));
     p.on("close", (code) => (code === 0 ? resolve(out) : reject(new Error(`ffprobe hata verdi: ${err.trim().split("\n").slice(-3).join(" ")}`))));
   });
@@ -73,16 +101,18 @@ export async function* pcmChunks(file: string, start = 0, end?: number): AsyncGe
   throwIfCancelled();
   const mix = channels > 1 ? ["-af", `pan=mono|c0=${Array.from({ length: channels }, (_, i) => `${(1 / channels).toFixed(6)}*c${i}`).join("+")}`] : [];
   args.push("-vn", ...mix, "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1");
-  const p = spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const p = trackProcess(spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "pipe"] }));
   const sig = signal();
   const onAbort = () => p.kill();
   sig?.addEventListener("abort", onAbort, { once: true });
   let err = "";
-  p.stderr.on("data", (d) => (err += d));
+  p.stderr.on("data", (d) => (err = appendTail(err, d)));
   const exited = new Promise<number>((resolve, reject) => {
     p.on("error", (e) => reject(new Error(`ffmpeg çalıştırılamadı (${FFMPEG}): ${e.message}`)));
     p.on("close", (code) => resolve(code ?? 1));
   });
+  // Prevent unhandled rejection if the consumer exits early via cancellation or break.
+  exited.catch(() => {});
   // Pipe reads end anywhere: keep the bytes of a half sample for the next read.
   let rest = Buffer.alloc(0);
   try {
@@ -114,16 +144,18 @@ export async function* stereoPcmChunks(file: string, rate: number, start = 0, en
   args.push("-i", file);
   if (end !== undefined) args.push("-t", String(Math.max(0, end - start)));
   args.push("-vn", "-ac", "2", "-ar", String(rate), "-f", "f32le", "pipe:1");
-  const p = spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const p = trackProcess(spawn(FFMPEG, args, { stdio: ["ignore", "pipe", "pipe"] }));
   const sig = signal();
   const onAbort = () => p.kill();
   sig?.addEventListener("abort", onAbort, { once: true });
   let err = "";
-  p.stderr.on("data", (d) => (err += d));
+  p.stderr.on("data", (d) => (err = appendTail(err, d)));
   const exited = new Promise<number>((resolve, reject) => {
     p.on("error", (e) => reject(new Error(`ffmpeg çalıştırılamadı (${FFMPEG}): ${e.message}`)));
     p.on("close", (code) => resolve(code ?? 1));
   });
+  // Prevent unhandled rejection if the consumer exits early via cancellation or break.
+  exited.catch(() => {});
   // Stereo f32le is 8 bytes per frame: keep trailing bytes across pipe reads.
   let rest = Buffer.alloc(0);
   try {
@@ -155,7 +187,7 @@ export async function* stereoPcmChunks(file: string, rate: number, start = 0, en
 /** Whether the configured ffmpeg binary executes cleanly. */
 export function ffmpegOk(): Promise<boolean> {
   return new Promise((resolve) => {
-    const p = spawn(FFMPEG, ["-version"], { stdio: "ignore" });
+    const p = trackProcess(spawn(FFMPEG, ["-version"], { stdio: "ignore" }));
     p.on("error", () => resolve(false));
     p.on("close", (code) => resolve(code === 0));
   });
@@ -171,6 +203,7 @@ export async function detectCrop(
   width: number,
   height: number,
 ): Promise<{ x: number; y: number; w: number; h: number } | null> {
+  throwIfCancelled();
   if (!width || !height) return null;
   const seek = duration > 4 ? Math.min(duration * 0.25, Math.max(0, duration - 2)) : 0;
   const args = [
@@ -190,12 +223,22 @@ export async function detectCrop(
     "-",
   ];
   const stderr = await new Promise<string>((resolve) => {
-    const p = spawn(FFMPEG, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const p = trackProcess(spawn(FFMPEG, args, { stdio: ["ignore", "ignore", "pipe"] }));
+    const sig = signal();
+    const onAbort = () => p.kill();
+    sig?.addEventListener("abort", onAbort, { once: true });
     let err = "";
-    p.stderr.on("data", (d) => (err += d));
-    p.on("error", () => resolve(""));
-    p.on("close", () => resolve(err));
+    p.stderr.on("data", (d) => (err = appendTail(err, d, 64 * 1024)));
+    p.on("error", () => {
+      sig?.removeEventListener("abort", onAbort);
+      resolve("");
+    });
+    p.on("close", () => {
+      sig?.removeEventListener("abort", onAbort);
+      resolve(err);
+    });
   });
+  throwIfCancelled();
   const counts = new Map<string, { w: number; h: number; x: number; y: number; n: number }>();
   for (const m of stderr.matchAll(/\bcrop=(\d+):(\d+):(\d+):(\d+)\b/g)) {
     const w = Number(m[1]);
@@ -219,14 +262,16 @@ export async function detectCrop(
 export function ffmpeg(args: string[], onProgress?: (seconds: number) => void): Promise<void> {
   throwIfCancelled();
   return new Promise((resolve, reject) => {
-    const p = spawn(FFMPEG, ["-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-nostats", ...args], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const p = trackProcess(
+      spawn(FFMPEG, ["-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-nostats", ...args], {
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    );
     const sig = signal();
     const onAbort = () => p.kill();
     sig?.addEventListener("abort", onAbort, { once: true });
     let err = "";
-    p.stderr.on("data", (d) => (err += d));
+    p.stderr.on("data", (d) => (err = appendTail(err, d)));
     createInterface({ input: p.stdout }).on("line", (line) => {
       const m = /^out_time_us=(\d+)/.exec(line);
       if (m) {

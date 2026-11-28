@@ -10,6 +10,7 @@ import { createFrontend, decodeAsset, type Frontend } from "../../src/tts/antali
 import { Engine as MiniEngine, speak as miniSpeak, type MiniManifest } from "../../src/tts/antalia-mini/tts";
 import { Ema, loadNormalizer, RATE, type EmaMeta } from "../../src/tts/ema";
 import { Supertonic, type SupertonicManifest } from "../../src/tts/supertonic";
+import { modelCache, releaseModel } from "./modelCache";
 import { readBytes, readJson, requireUnit } from "./models";
 
 const ort = ortNode as unknown as Ort;
@@ -38,15 +39,38 @@ export const VOICE_INFO: Record<VoiceModel, { dir: string; name: string; langs: 
   supertonic: { dir: "supertonic-3", name: "Supertonic 3", langs: ["tr", "en", "de", "fr", "es", "ru"], note: "Türkçe, İngilizce, Almanca, Fransızca, İspanyolca, Rusça; 10 ses (M1–M5, F1–F5)" },
 };
 
+const VOICE_WEIGHT_MB: Record<VoiceModel, number> = {
+  ema: 45,
+  mini: 30,
+  ahenk: 25,
+  supertonic: 220,
+};
+
 /** The raw model: text to audio at `rate`, `speed` above 1 reading faster. */
 export interface Speaker {
   rate: number;
   speak(text: string, speed: number, voice: Voice): Promise<Float32Array>;
+  release?: () => Promise<void> | void;
 }
 
-const turkish = (m: { speak(text: string, speed?: number, seed?: number): Promise<Float32Array> }): Speaker => ({
+const releaseSessions = async (model: unknown, sessions?: Record<string, unknown>) => {
+  const m = model as { release?: () => Promise<void> | void } | null | undefined;
+  if (typeof m?.release === "function") {
+    await releaseModel(m);
+    return;
+  }
+  if (sessions) {
+    await Promise.allSettled(Object.values(sessions).map((s) => releaseModel(s)));
+  }
+};
+
+const turkish = (
+  m: { speak(text: string, speed?: number, seed?: number): Promise<Float32Array> },
+  release?: () => Promise<void> | void,
+): Speaker => ({
   rate: RATE,
   speak: (text, speed, voice) => m.speak(text, speed, voice.seed),
+  ...(release && { release }),
 });
 
 const join_ = (parts: Float32Array[]) => {
@@ -71,14 +95,17 @@ async function loadMini(dir: string): Promise<Speaker> {
     manifest,
     ["cpu"],
   );
-  return turkish({
-    async speak(text, speed = 1, seed = 0) {
-      const out: Float32Array[] = [];
-      // The release reads slightly slower than 1 by default; speed is relative to that.
-      for await (const { audio } of miniSpeak(engine, frontend.modelText(text), { seed, speed: engine.defaults.speed * speed })) out.push(audio);
-      return join_(out);
+  return turkish(
+    {
+      async speak(text, speed = 1, seed = 0) {
+        const out: Float32Array[] = [];
+        // The release reads slightly slower than 1 by default; speed is relative to that.
+        for await (const { audio } of miniSpeak(engine, frontend.modelText(text), { seed, speed: engine.defaults.speed * speed })) out.push(audio);
+        return join_(out);
+      },
     },
-  });
+    () => releaseSessions(engine, (engine as unknown as { sessions?: Record<string, unknown> }).sessions),
+  );
 }
 
 async function load(model: VoiceModel): Promise<Speaker> {
@@ -90,27 +117,25 @@ async function load(model: VoiceModel): Promise<Speaker> {
   if (model === "supertonic") {
     const names = ["duration_predictor.onnx", "text_encoder.w16.onnx", "vector_estimator.w16.onnx", "vocoder.w16.onnx", "indexer.bin", "styles.bin"];
     const st = await Supertonic.load(ort, readJson<SupertonicManifest>(file("model.json")), names.map((n) => readBytes(file(n))), opts);
-    return { rate: st.rate, speak: (text, speed, voice) => st.speak(text, voice.lang, voice.style, speed, voice.seed) };
+    return {
+      rate: st.rate,
+      speak: (text, speed, voice) => st.speak(text, voice.lang, voice.style, speed, voice.seed),
+      release: () => releaseModel(st),
+    };
   }
   if (model === "ahenk") {
     const sessions = { text: await session("text.f16.onnx"), cond: await session("cond.f16.onnx"), step: await session("step.f16.onnx"), decoder: await session("decoder.f16.onnx") };
-    return turkish(new Ahenk(ort, readJson<AhenkManifest>(file("model.json")), sessions));
+    const ahenk = new Ahenk(ort, readJson<AhenkManifest>(file("model.json")), sessions);
+    return turkish(ahenk, () => releaseSessions(ahenk, sessions));
   }
   const sessions = { text: await session("text.onnx"), sound: await session("sound.onnx"), decoder: await session("decoder.onnx") };
-  return turkish(new Ema(ort, readJson<EmaMeta>(file("model.json")), sessions, await loadNormalizer(readBytes(file("normalizer.wasm")))));
+  const ema = new Ema(ort, readJson<EmaMeta>(file("model.json")), sessions, await loadNormalizer(readBytes(file("normalizer.wasm"))));
+  return turkish(ema, () => releaseSessions(ema, sessions));
 }
 
-const loaded = new Map<VoiceModel, Promise<Speaker>>();
-
-/** Each model loaded once and kept. */
+/** Each voice model loaded via shared LRU/idle cache. */
 export function speaker(model: VoiceModel): Promise<Speaker> {
-  let p = loaded.get(model);
-  if (!p) {
-    p = load(model);
-    loaded.set(model, p);
-    p.catch(() => loaded.delete(model));
-  }
-  return p;
+  return modelCache.get(`voice:${model}`, VOICE_WEIGHT_MB[model], () => load(model));
 }
 
 /** Only Supertonic reads a language other than Turkish; a voice for a language its model does not know is moved to Supertonic. */

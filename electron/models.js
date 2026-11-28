@@ -124,7 +124,18 @@ const wake = (d) => {
 
 function stored(file) {
   const size = statSync(file).size;
-  return { file, part: file, total: size, written: size, done: true, error: null, waiters: new Set(), readers: 0, head: Promise.resolve() };
+  return {
+    file,
+    part: file,
+    total: size,
+    written: size,
+    done: true,
+    error: null,
+    waiters: new Set(),
+    readers: 0,
+    head: Promise.resolve(),
+    finished: Promise.resolve(),
+  };
 }
 
 /** Start (or join) the download of this file. Its `head` resolves once the host answered and writing began. */
@@ -148,7 +159,7 @@ function download(pathname, file) {
     });
     d.head.catch(() => {});
     downloads.set(file, d);
-    void run(d, pathname);
+    d.finished = run(d, pathname);
   }
   return d;
 }
@@ -202,11 +213,18 @@ function reader(d, start, end) {
   let pos = start;
   let fh = null;
   let done = false;
+  let wakeMe = null;
   d.readers++;
   const release = async () => {
     if (done) return;
     done = true;
+    if (wakeMe) {
+      d.waiters.delete(wakeMe);
+      wakeMe();
+      wakeMe = null;
+    }
     await fh?.close().catch(() => {});
+    fh = null;
     if (--d.readers === 0 && !d.done && !d.error) d.abort?.abort();
   };
   return new ReadableStream({
@@ -214,6 +232,7 @@ function reader(d, start, end) {
     async pull(ctl) {
       try {
         for (;;) {
+          if (done) return;
           if (d.error && !d.done) throw d.error;
           const last = end ?? (d.done ? d.written : Infinity);
           if (pos >= last) {
@@ -225,18 +244,33 @@ function reader(d, start, end) {
           if (pos < upto) {
             // Opened on the part while it is written; the handle survives its rename.
             fh ??= await open(existsSync(d.part) ? d.part : d.file, "r");
-            const buf = new Uint8Array(Math.min(1 << 20, upto - pos));
+            const want = Math.min(256 << 10, upto - pos);
+            const byob = ctl.byobRequest;
+            if (byob?.view) {
+              const target = new Uint8Array(byob.view.buffer, byob.view.byteOffset, Math.min(byob.view.byteLength, want));
+              const { bytesRead } = await fh.read(target, 0, target.length, pos);
+              if (!bytesRead) throw new Error("dosya beklenenden kısa");
+              pos += bytesRead;
+              byob.respond(bytesRead);
+              return;
+            }
+            const buf = new Uint8Array(want);
             const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
             if (!bytesRead) throw new Error("dosya beklenenden kısa");
             pos += bytesRead;
             ctl.enqueue(buf.subarray(0, bytesRead));
             return;
           }
-          await new Promise((r) => d.waiters.add(r));
+          await new Promise((r) => {
+            wakeMe = r;
+            d.waiters.add(r);
+          });
+          wakeMe = null;
         }
       } catch (e) {
+        const wasDone = done;
         await release();
-        ctl.error(e);
+        if (!wasDone) ctl.error(e);
       }
     },
     cancel: release,
@@ -258,7 +292,11 @@ async function serveFile(req, pathname, file, isolation) {
   await d.head;
   const headers = { ...isolation, "Content-Type": "application/octet-stream", "Accept-Ranges": "bytes", "X-Model-Store": hit ? "hit" : "miss" };
   const r = range(req.headers.get("range"), d.total);
-  if (r === "bad") return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${d.total}` } });
+  if (r === "bad") {
+    // Do not leave a newly-triggered download running in the background with zero readers.
+    if (!d.done && d.readers === 0 && !d.error) d.abort?.abort();
+    return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${d.total}` } });
+  }
   if (r) {
     headers["Content-Range"] = `bytes ${r.start}-${r.end - 1}/${d.total}`;
     headers["Content-Length"] = String(r.end - r.start);
@@ -328,7 +366,12 @@ export async function serveModel(req, pathname, isolation, local) {
     const file = storePath(pathname);
     if (!file) return new Response("Not found", { status: 404, headers: isolation });
     if (req.method === "DELETE") {
-      downloads.get(file)?.abort.abort();
+      const active = downloads.get(file);
+      if (active) {
+        active.abort.abort();
+        // Wait for the writer to close its file handle before unlinking (avoids EBUSY on Windows).
+        await active.finished?.catch(() => {});
+      }
       await rm(file, { force: true });
       await rm(`${file}.part`, { force: true });
       return new Response(null, { status: 204, headers: isolation });

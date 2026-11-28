@@ -34,27 +34,41 @@ const key = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 /** The family name in a TTF/OTF's name table (typographic family when there is one). */
 export function familyOf(path: string): string {
   const b = readFileSync(path);
+  if (b.length < 12) throw new Error("Yazı tipi dosyası geçersiz (çok kısa).");
   const tag = b.toString("ascii", 0, 4);
   if (tag === "wOFF" || tag === "wOF2") throw new Error("Yazı tipi dosyası TTF ya da OTF olmalı (woff libass'ta çalışmaz).");
   if (tag === "ttcf") throw new Error("TTC koleksiyonları desteklenmiyor; tek bir TTF ya da OTF verilmeli.");
   const tables = b.readUInt16BE(4);
   for (let i = 0; i < tables; i++) {
     const at = 12 + i * 16;
+    if (at + 16 > b.length) break;
     if (b.toString("ascii", at, at + 4) !== "name") continue;
     const base = b.readUInt32BE(at + 8);
+    if (base + 6 > b.length) continue;
     const count = b.readUInt16BE(base + 2);
     const strings = base + b.readUInt16BE(base + 4);
     const names = new Map<number, string>();
     for (let n = 0; n < count; n++) {
       const rec = base + 6 + n * 12;
+      if (rec + 12 > b.length) break;
       const platform = b.readUInt16BE(rec);
       const id = b.readUInt16BE(rec + 6);
       if (id !== 1 && id !== 16) continue;
       const len = b.readUInt16BE(rec + 8);
-      const raw = b.subarray(strings + b.readUInt16BE(rec + 10), strings + b.readUInt16BE(rec + 10) + len);
+      const start = strings + b.readUInt16BE(rec + 10);
+      const end = start + len;
+      if (len === 0 || start < 0 || end > b.length) continue;
+      const raw = b.subarray(start, end);
       // Windows and Unicode platforms are UTF-16BE; Mac Roman is plain bytes for a family name.
-      const text = platform === 1 ? raw.toString("latin1") : Buffer.from(raw).swap16().toString("utf16le");
-      if (!names.has(id) || platform !== 1) names.set(id, text);
+      let text: string;
+      if (platform === 1) {
+        text = raw.toString("latin1");
+      } else {
+        const evenLen = raw.length & ~1;
+        if (evenLen < 2) continue;
+        text = Buffer.from(raw.subarray(0, evenLen)).swap16().toString("utf16le");
+      }
+      if (text && (!names.has(id) || platform !== 1)) names.set(id, text);
     }
     const family = names.get(16) ?? names.get(1);
     if (family) return family;

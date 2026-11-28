@@ -14,6 +14,9 @@ import type { Progress } from "./pipeline";
 const DEFAULT_BASE = "https://cdn.harfiyen.dev/models";
 const base = () => (process.env.HARFIYEN_MODELS_URL || DEFAULT_BASE).replace(/\/+$/, "");
 
+/** Abort a stalled HTTP response or body stream after this many ms with no data. */
+const STALL_MS = 30_000;
+
 // Models the public host does not carry (yet): pinned on Hugging Face, matching electron/models.js.
 const VOCALS_HF = "https://huggingface.co/audiojs/mel-roformer/resolve/c1aba02c00a0bee852d6754fe6ede8164f90a4b3";
 const FALLBACK_MANIFEST: Record<string, { files: Record<string, number>; [key: string]: unknown }> = {
@@ -49,6 +52,22 @@ export interface Plan {
 }
 
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+function sleepCancelable(ms: number): Promise<void> {
+  const sig = signal();
+  if (sig?.aborted) return Promise.reject(new Error(CANCELLED));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error(CANCELLED));
+    };
+    const timer = setTimeout(() => {
+      sig?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    sig?.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 async function manifest(unit: Unit): Promise<{ files: Record<string, number>; inline?: string }> {
   const url = `${base()}/${unit.dir}/${unit.probe}`;
@@ -117,23 +136,61 @@ async function fetchFile(item: Item, onBytes: (n: number) => void): Promise<void
   let have = sizeOf(part);
   if (item.size >= 0 && have > item.size) have = -1;
   if (item.size >= 0 && have === item.size) return void renameSync(part, item.path);
-  const reqOpts: RequestInit = { headers: have > 0 ? { Range: `bytes=${have}-` } : undefined, signal: signal() };
-  let url = item.url;
-  let res = await fetch(url, reqOpts);
-  if (res.status === 404 && item.fallbackUrl) {
-    url = item.fallbackUrl;
-    res = await fetch(url, reqOpts);
+
+  const jobSig = signal();
+  const ctrl = new AbortController();
+  let stalled = false;
+  const onJobAbort = () => ctrl.abort(new Error(CANCELLED));
+  if (jobSig?.aborted) throw new Error(CANCELLED);
+  jobSig?.addEventListener("abort", onJobAbort, { once: true });
+
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetStall = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      stalled = true;
+      ctrl.abort(new Error("Bağlantı zaman aşımına uğradı."));
+    }, STALL_MS);
+  };
+
+  try {
+    const reqOpts: RequestInit = { headers: have > 0 ? { Range: `bytes=${have}-` } : undefined, signal: ctrl.signal };
+    let url = item.url;
+    resetStall();
+    let res = await fetch(url, reqOpts);
+    if (res.status === 404 && item.fallbackUrl) {
+      url = item.fallbackUrl;
+      resetStall();
+      res = await fetch(url, reqOpts);
+    }
+    if (!res.ok || !res.body) throw new Error(`${url} indirilemedi (${res.status}).`);
+    const resumed = res.status === 206 && have > 0;
+    if (resumed) onBytes(have);
+    const out = createWriteStream(part, { flags: resumed ? "a" : "w" });
+    const body = Readable.fromWeb(res.body as never);
+    const onCtrlAbort = () => body.destroy(stalled ? new Error("Bağlantı zaman aşımına uğradı.") : new Error(CANCELLED));
+    ctrl.signal.addEventListener("abort", onCtrlAbort, { once: true });
+    body.on("data", (c: Buffer) => {
+      resetStall();
+      onBytes(c.length);
+    });
+    resetStall();
+    try {
+      await pipeline(body, out);
+    } finally {
+      ctrl.signal.removeEventListener("abort", onCtrlAbort);
+    }
+    const got = sizeOf(part);
+    if (item.size >= 0 && got !== item.size) throw new Error(`${url}: beklenen ${item.size} bayt, gelen ${got}.`);
+    renameSync(part, item.path);
+  } catch (e) {
+    if (jobSig?.aborted) throw new Error(CANCELLED);
+    if (stalled) throw new Error(`${item.url}: ${STALL_MS / 1000} saniye boyunca veri gelmedi.`);
+    throw e;
+  } finally {
+    if (stallTimer) clearTimeout(stallTimer);
+    jobSig?.removeEventListener("abort", onJobAbort);
   }
-  if (!res.ok || !res.body) throw new Error(`${url} indirilemedi (${res.status}).`);
-  const resumed = res.status === 206 && have > 0;
-  if (resumed) onBytes(have);
-  const out = createWriteStream(part, { flags: resumed ? "a" : "w" });
-  const body = Readable.fromWeb(res.body as never);
-  body.on("data", (c: Buffer) => onBytes(c.length));
-  await pipeline(body, out);
-  const got = sizeOf(part);
-  if (item.size >= 0 && got !== item.size) throw new Error(`${url}: beklenen ${item.size} bayt, gelen ${got}.`);
-  renameSync(part, item.path);
 }
 
 /** Downloads the plan. The manifest of a folder is its last file, so a break leaves no folder that looks whole. */
@@ -159,6 +216,7 @@ export async function download(p: Plan, progress: Progress): Promise<void> {
       } catch (e) {
         if (signal()?.aborted) throw new Error(CANCELLED);
         if (++tries >= 3) throw new Error(`İndirme yarıda kaldı: ${reason(e)}. Aynı komut tekrar çalıştırılırsa kaldığı yerden devam eder.`);
+        await sleepCancelable(1000 * 2 ** (tries - 1));
       }
     }
     if (item.size < 0) done = before;

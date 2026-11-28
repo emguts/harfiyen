@@ -1,4 +1,4 @@
-// The models, loaded from disk on first use and kept.
+// The models, loaded from disk on first use and managed by modelCache (LRU + idle eviction).
 // Heavy FP16/Q4F16 models (Whisper, Mel-Roformer vocals) use DirectML GPU on Windows by default
 // with automatic CPU fallback (override via HARFIYEN_EP=dml|cpu|auto).
 
@@ -16,6 +16,9 @@ import type { WordPieceVocab } from "../../src/punct/wordpiece";
 import { Translator, type MtConfig, type MtVocab } from "../../src/mt/translator";
 import { VocalModel, type VocalsConfig } from "../../src/separate/vocals";
 import { WhisperEngine, type WhisperConfig } from "../../src/whisper";
+import { modelCache, releaseAllModels } from "./modelCache";
+
+export { releaseAllModels };
 
 const ort = ortNode as unknown as Ort;
 
@@ -43,19 +46,13 @@ async function withGpuFallback<T>(label: string, make: (provider: EncoderProvide
   }
 }
 
-/** Each model is created once, even when two jobs ask at the same time. */
-function once<K, T>(make: (key: K) => Promise<T>) {
-  const cache = new Map<K, Promise<T>>();
-  return (key: K) => {
-    let p = cache.get(key);
-    if (!p) {
-      p = make(key);
-      cache.set(key, p);
-      p.catch(() => cache.delete(key));
-    }
-    return p;
-  };
-}
+const SPEECH_WEIGHT_MB: Record<ModelId, number> = {
+  seda: 180,
+  mihu: 75,
+  duyu: 65,
+  "whisper-turbo": 1500,
+  "whisper-turbo-q4": 600,
+};
 
 async function loadSpeech(id: ModelId): Promise<SpeechEngine> {
   const dir = requireUnit(id);
@@ -120,41 +117,46 @@ async function loadSpeech(id: ModelId): Promise<SpeechEngine> {
   return withGpuFallback(id, (ep) => WhisperEngine.create(ort, whisperFiles, ep, "cpu"));
 }
 
-export const speechEngine = once(loadSpeech);
+export const speechEngine = (id: ModelId): Promise<SpeechEngine> =>
+  modelCache.get(`speech:${id}`, SPEECH_WEIGHT_MB[id], () => loadSpeech(id));
 
-export const formatter = once(async (_: "punct") => {
-  const dir = requireUnit("punct");
-  return Formatter.create(
-    ort,
-    readBytes(join(dir, "formatter.int8.onnx")),
-    readJson<WordPieceVocab>(join(dir, "vocab.json")),
-    readJson<FormatterConfig>(join(dir, "model.json")),
-    "cpu",
-  );
-});
+export const formatter = (_: "punct"): Promise<Formatter> =>
+  modelCache.get("punct", 35, async () => {
+    const dir = requireUnit("punct");
+    return Formatter.create(
+      ort,
+      readBytes(join(dir, "formatter.int8.onnx")),
+      readJson<WordPieceVocab>(join(dir, "vocab.json")),
+      readJson<FormatterConfig>(join(dir, "model.json")),
+      "cpu",
+    );
+  });
 
-export const translator = once(async (pair: MtPair) => {
-  const dir = requireUnit(`translate-${pair}`);
-  return Translator.create(
-    ort,
-    readBytes(join(dir, "encoder.int8.onnx")),
-    readBytes(join(dir, "decoder.int8.onnx")),
-    readJson<MtVocab>(join(dir, "spm.json")),
-    readJson<MtConfig>(join(dir, "model.json")),
-    "cpu",
-  );
-});
+export const translator = (pair: MtPair): Promise<Translator> => {
+  const weightMb = pair === "tr-en" || pair === "en-tr" ? 380 : 150;
+  return modelCache.get(`translate:${pair}`, weightMb, async () => {
+    const dir = requireUnit(`translate-${pair}`);
+    return Translator.create(
+      ort,
+      readBytes(join(dir, "encoder.int8.onnx")),
+      readBytes(join(dir, "decoder.int8.onnx")),
+      readJson<MtVocab>(join(dir, "spm.json")),
+      readJson<MtConfig>(join(dir, "model.json")),
+      "cpu",
+    );
+  });
+};
 
-export const speakerEmbedder = once(async (_: "speakers") => {
-  const dir = requireUnit("speakers");
-  return SpeakerEmbedder.create(ort, readBytes(join(dir, "campplus.onnx")), "cpu");
-});
+export const speakerEmbedder = (_: "speakers"): Promise<SpeakerEmbedder> =>
+  modelCache.get("speakers", 35, async () => {
+    const dir = requireUnit("speakers");
+    return SpeakerEmbedder.create(ort, readBytes(join(dir, "campplus.onnx")), "cpu");
+  });
 
-const loadVocals = once(async (_: "vocals") => {
-  const dir = requireUnit("vocals");
-  const weights = readBytes(join(dir, "mel-roformer.fp16.onnx"));
-  const cfg = readJson<VocalsConfig>(join(dir, "model.json"));
-  return withGpuFallback("vocals", (ep) => VocalModel.create(ort, weights, cfg, ep));
-});
-
-export const vocalModel = (): Promise<VocalModel> => loadVocals("vocals");
+export const vocalModel = (): Promise<VocalModel> =>
+  modelCache.get("vocals", 460, async () => {
+    const dir = requireUnit("vocals");
+    const weights = readBytes(join(dir, "mel-roformer.fp16.onnx"));
+    const cfg = readJson<VocalsConfig>(join(dir, "model.json"));
+    return withGpuFallback("vocals", (ep) => VocalModel.create(ort, weights, cfg, ep));
+  });

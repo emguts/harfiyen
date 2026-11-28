@@ -10,6 +10,10 @@ export interface PhotoLayout {
   backdrop: PhotoBackdrop;
   /** The ground for "solid" (#rrggbb). */
   color: string;
+  /** Bottom caption margin as a fraction of frame height; shifts the framed photo up to leave room below it. */
+  bottomMargin?: number;
+  /** Max photo box size as a share of the frame's shorter side (0.3..0.95). */
+  size?: number;
 }
 
 export const PHOTO_BACKDROPS: { value: PhotoBackdrop; label: string; note: string }[] = [
@@ -30,13 +34,17 @@ const sizeOf = (image: Source) => ({
  * Where the picture goes on a W×H frame, in pixels: as large as it fits above the captions (which sit
  * at the bottom, see renderer.ts), centred across, centred down in the room above them.
  */
-export function photoRect(W: number, H: number, iw: number, ih: number) {
+export function photoRect(W: number, H: number, iw: number, ih: number, bottomMargin?: number, size?: number) {
   const upright = H > W;
-  const side = Math.min(W, H) * (upright ? 0.08 : 0.06);
-  const top = H * (upright ? 0.08 : 0.06);
+  const side = Math.min(W, H) * (upright ? 0.12 : 0.06);
+  const top = H * (upright ? 0.11 : 0.06);
   // Captions at the bottom end 16% (upright) or 8% above the bottom edge; two lines take about 14%.
-  const bottom = H * (upright ? 0.66 : 0.7);
-  const s = Math.min((W - side * 2) / iw, (bottom - top) / ih);
+  const captionGap = upright ? 0.18 : 0.22;
+  const rawBottom = bottomMargin !== undefined ? H * (1 - bottomMargin - captionGap) : H * (upright ? 0.66 : 0.7);
+  const bottom = Math.max(top + H * 0.18, rawBottom);
+  const maxW = size !== undefined ? Math.min(W - side * 2, Math.min(W, H) * size) : W - side * 2;
+  const maxH = size !== undefined ? Math.min(bottom - top, Math.min(W, H) * size) : bottom - top;
+  const s = Math.min(maxW / iw, maxH / ih);
   const w = iw * s;
   const h = ih * s;
   return { x: (W - w) / 2, y: top + (bottom - top - h) / 2, w, h };
@@ -59,29 +67,36 @@ export function tintOf(image: Source): string {
   const c = new OffscreenCanvas(n, n);
   const g = c.getContext("2d", { willReadFrequently: true });
   let out = "#14181f";
-  if (g) {
-    g.drawImage(image, 0, 0, n, n);
-    const d = g.getImageData(0, 0, n, n).data;
-    const bins = Array.from({ length: BINS + 1 }, () => ({ w: 0, r: 0, g: 0, b: 0 }));
-    for (let i = 0; i < d.length; i += 4) {
-      const [r, gr, b] = [d[i], d[i + 1], d[i + 2]];
-      const max = Math.max(r, gr, b);
-      const min = Math.min(r, gr, b);
-      const sat = max ? (max - min) / max : 0;
-      let k = BINS;
-      if (sat > 0.15 && max > 40) {
-        const h = hueOf(r, gr, b);
-        k = Math.floor(h / (360 / BINS)) % BINS;
+  try {
+    if (g) {
+      g.drawImage(image, 0, 0, n, n);
+      const d = g.getImageData(0, 0, n, n).data;
+      const bins = Array.from({ length: BINS + 1 }, () => ({ w: 0, r: 0, g: 0, b: 0 }));
+      for (let i = 0; i < d.length; i += 4) {
+        const alpha = d[i + 3];
+        if (alpha < 16) continue;
+        const [r, gr, b] = [d[i], d[i + 1], d[i + 2]];
+        const max = Math.max(r, gr, b);
+        const min = Math.min(r, gr, b);
+        const sat = max ? (max - min) / max : 0;
+        let k = BINS;
+        if (sat > 0.15 && max > 40) {
+          const h = hueOf(r, gr, b);
+          k = Math.floor(h / (360 / BINS)) % BINS;
+        }
+        const wt = (k === BINS ? 0.35 : 0.35 + sat) * (alpha / 255);
+        const bin = bins[k];
+        bin.w += wt;
+        bin.r += r * wt;
+        bin.g += gr * wt;
+        bin.b += b * wt;
       }
-      const wt = k === BINS ? 0.35 : 0.35 + sat;
-      const bin = bins[k];
-      bin.w += wt;
-      bin.r += r * wt;
-      bin.g += gr * wt;
-      bin.b += b * wt;
+      const top = bins.reduce((a, b) => (b.w > a.w ? b : a));
+      if (top.w > 0) out = darken(top.r / top.w, top.g / top.w, top.b / top.w);
     }
-    const top = bins.reduce((a, b) => (b.w > a.w ? b : a));
-    out = darken(top.r / top.w, top.g / top.w, top.b / top.w);
+  } finally {
+    c.width = 0;
+    c.height = 0;
   }
   tints.set(image, out);
   return out;
@@ -133,7 +148,7 @@ export function drawFramedPhoto(g: Ctx2D, image: Source, W: number, H: number, l
     g.fillStyle = layout.backdrop === "solid" ? layout.color : tintOf(image);
     g.fillRect(0, 0, W, H);
   }
-  const r = photoRect(W, H, iw, ih);
+  const r = photoRect(W, H, iw, ih, layout.bottomMargin, layout.size);
   const radius = Math.min(W, H) * 0.02;
   g.shadowColor = "rgba(0, 0, 0, 0.45)";
   g.shadowBlur = Math.min(W, H) * 0.04;

@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Word } from "../engine";
 import { clock } from "../lib/format";
 import { pairLines, type LinePair } from "../lib/translation";
@@ -11,11 +11,33 @@ interface Props {
   sourceLabel: string;
   targetLabel: string;
   time: number;
+  /** Optional external playback time subscription (re-renders only when the active line changes). */
+  subscribeTime?: (cb: () => void) => () => void;
+  /** Optional live time getter paired with `subscribeTime`. */
+  getTime?: () => number;
   playing: boolean;
   onSeek: (t: number) => void;
   /** Words first..first+count-1 replaced by text; with count 0 the text is new (inserted at first). */
   onEditSource?: (first: number, count: number, text: string) => void;
   onEditTarget?: (first: number, count: number, text: string, line: { start: number; end: number }) => void;
+}
+
+const NOOP_SUBSCRIBE = () => () => {};
+
+/** Index of the last line starting at or before `t` (binary search), or -1. */
+function activePairIndex(pairs: LinePair[], t: number): number {
+  let lo = 0;
+  let hi = pairs.length - 1;
+  let active = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (pairs[mid].line.start <= t) {
+      active = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  if (active >= 0 && active === pairs.length - 1 && t > pairs[active].line.end + 0.25) return -1;
+  return active;
 }
 
 /** Same behaviour as the transcript's line editor: Enter saves, Escape cancels, newlines become spaces. */
@@ -150,7 +172,19 @@ const Row = memo(function Row({
 });
 
 /** The transcript and its translation line by line, both editable. */
-export function SideBySide({ source, target, sourceLabel, targetLabel, time, playing, onSeek, onEditSource, onEditTarget }: Props) {
+export function SideBySide({
+  source,
+  target,
+  sourceLabel,
+  targetLabel,
+  time,
+  subscribeTime,
+  getTime,
+  playing,
+  onSeek,
+  onEditSource,
+  onEditTarget,
+}: Props) {
   const pairs = useMemo(() => pairLines(source, target), [source, target]);
   const texts = useMemo(
     () =>
@@ -160,10 +194,14 @@ export function SideBySide({ source, target, sourceLabel, targetLabel, time, pla
       })),
     [pairs, target],
   );
-  // The row being spoken: the last line that has started (until a moment after its end for the last one).
-  let active = -1;
-  for (let i = 0; i < pairs.length; i++) if (pairs[i].line.start <= time) active = i;
-  if (active >= 0 && active === pairs.length - 1 && time > pairs[active].line.end + 0.25) active = -1;
+
+  // Subscribe only to active line index changes when external time subscription is provided.
+  const subscribe = subscribeTime ?? NOOP_SUBSCRIBE;
+  const getActiveSnapshot = useCallback(
+    () => activePairIndex(pairs, getTime ? getTime() : time),
+    [pairs, getTime, time],
+  );
+  const active = useSyncExternalStore(subscribe, getActiveSnapshot);
 
   const list = useRef<HTMLUListElement>(null);
   // Follow playback: keep the active row in view while playing, but not for a few seconds after the reader

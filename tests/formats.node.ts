@@ -9,6 +9,8 @@ import type { Cue } from "../src/lib/cues";
 import { importedCues } from "../src/lib/cues";
 import { toAss, toLrc, toSbv, toSrt, toTtml, toVtt } from "../src/lib/exporters";
 import { parseSubtitles } from "../src/lib/subtitles";
+import { photoRect } from "../src/render/photoLayout";
+import { toAss as toMcpAss, DEFAULT_CAPTIONS } from "../mcp/src/ass";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = "") {
@@ -184,6 +186,16 @@ check("TTML: XML kaçışı ve <br/>", toTtml([{ start: 0, end: 1, first: 0, wor
     msg = (e as Error).message;
   }
   check("boş dosyada okunur hata", msg.includes("okunabilir"));
+}
+{
+  const defRect = photoRect(1080, 1920, 1000, 1000);
+  const safeRect = photoRect(1080, 1920, 1000, 1000, 0.26);
+  const compactRect = photoRect(1080, 1920, 1000, 1000, 0.26, 0.62);
+  check("photoRect bottomMargin resmi yukarı çeker", safeRect.y + safeRect.h < defRect.y + defRect.h, JSON.stringify({ defRect, safeRect }));
+  check("photoRect size görseli küçültür ve ortalar", compactRect.w < safeRect.w && Math.abs(compactRect.x * 2 + compactRect.w - 1080) < 1, JSON.stringify({ safeRect, compactRect }));
+  const assDefault = toMcpAss([{ text: "test", start: 0, end: 1, cue: true }], undefined, 1080, 1920, { ...DEFAULT_CAPTIONS, position: "alt" });
+  const assMargin = toMcpAss([{ text: "test", start: 0, end: 1, cue: true }], undefined, 1080, 1920, { ...DEFAULT_CAPTIONS, position: "alt", bottomMargin: 0.26 });
+  check("MCP ASS: bottomMargin MarginV değerini uygular", assDefault.includes(",2,65,65,134,1") && assMargin.includes(",2,65,65,499,1"), assMargin);
 }
 
 if (failed) {

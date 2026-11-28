@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 const SIZE = 64;
 const TRACK = "#2a3039";
@@ -32,7 +32,9 @@ function icon(percent: number | null): string {
     g.arc(SIZE / 2, SIZE / 2, 21, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * percent) / 100);
     g.stroke();
   }
-  return c.toDataURL("image/png");
+  const url = c.toDataURL("image/png");
+  c.width = c.height = 0;
+  return url;
 }
 
 let baseTitle: string | null = null;
@@ -65,10 +67,24 @@ function show(href: string | null, title: string | null) {
  * Shows a job's progress on the browser tab (a ring in the favicon and the
  * percent in the title), so it can be followed from another tab. `percent` is
  * 0-100 while running and `null` otherwise; a job that ends while the tab is
- * hidden leaves a tick and "Hazır" until the tab is looked at again.
+ * hidden leaves a tick and "Hazır" until the tab is looked at again unless
+ * `completed` is explicitly `false` (cancelled/errored).
  */
-export function useTabProgress(percent: number | null) {
+export function useTabProgress(percent: number | null, completed?: boolean) {
   const whole = percent === null ? null : Math.min(100, Math.max(0, Math.floor(percent)));
+  const mounted = useRef(true);
+  const completedRef = useRef(completed);
+  completedRef.current = completed;
+
+  // Declared first so on unmount `mounted.current` flips to false before the `[running]` cleanup runs.
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      stopWaiting?.();
+      show(null, null);
+    };
+  }, []);
 
   useEffect(() => {
     if (whole === null) return;
@@ -80,7 +96,11 @@ export function useTabProgress(percent: number | null) {
   useEffect(() => {
     if (!running) return;
     return () => {
-      if (document.visibilityState === "visible") return show(null, null);
+      stopWaiting?.();
+      if (!mounted.current || completedRef.current === false || document.visibilityState === "visible") {
+        show(null, null);
+        return;
+      }
       show(icon(null), "Hazır · Harfiyen");
       const back = () => {
         if (document.visibilityState !== "visible") return;

@@ -86,6 +86,43 @@ const FONTS = "fonts";
 const ASSETS = "assets";
 const DUBS = "dubs";
 
+const EMPTY_WORDS: Word[] = [];
+const EMPTY_F32 = new Float32Array(0);
+
+/**
+ * Strip heavy transcript/waveform/translation/speaker payloads from a project for
+ * lightweight list display without retaining megabytes per project in React state.
+ * Full project data is fetched on demand via `getProject(id)`.
+ */
+export function projectSummary(p: Project): Project {
+  return {
+    id: p.id,
+    name: p.name,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+    live: p.live,
+    model: p.model,
+    imported: p.imported,
+    method: p.method,
+    lang: p.lang,
+    detectedLang: p.detectedLang,
+    music: p.music,
+    vocals: p.vocals,
+    duration: p.duration,
+    elapsed: p.elapsed,
+    stoppedAt: p.stoppedAt,
+    words: EMPTY_WORDS,
+    peaks: EMPTY_F32,
+    bands: EMPTY_F32,
+    settings: p.settings,
+    crop: p.crop,
+    trim: p.trim,
+    jumpCut: p.jumpCut,
+    media: p.media,
+    storage: p.storage,
+  };
+}
+
 let db: Promise<IDBDatabase> | null = null;
 
 function open(): Promise<IDBDatabase> {
@@ -132,10 +169,29 @@ async function tx(stores: string[], mode: IDBTransactionMode, fn: (t: IDBTransac
   });
 }
 
+/**
+ * List saved projects as lightweight metadata summaries (newest first).
+ * Iterates via cursor so heavy word/waveform TypedArrays are discarded per record
+ * instead of loading every project's full payload into RAM simultaneously.
+ */
 export async function listProjects(): Promise<Project[]> {
   const t = (await open()).transaction(PROJECTS);
-  const all = await done(t.objectStore(PROJECTS).getAll() as IDBRequest<Project[]>);
-  return all.sort((a, b) => b.updatedAt - a.updatedAt);
+  const store = t.objectStore(PROJECTS);
+  const summaries: Project[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      summaries.push(projectSummary(cursor.value as Project));
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+  return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function getProject(id: string): Promise<Project | undefined> {

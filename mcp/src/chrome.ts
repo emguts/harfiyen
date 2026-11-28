@@ -13,14 +13,61 @@ import { homedir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import puppeteer from "puppeteer-core";
+import puppeteer, { type Browser } from "puppeteer-core";
 import type { BurnJob, BurnResult } from "../render-host/host";
 import { CANCELLED, signal, throwIfCancelled } from "./jobs";
+import { releaseAllModels } from "./modelCache";
 import type { Progress } from "./pipeline";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const home = resolve(process.env.HARFIYEN_MCP_HOME ?? join(homedir(), ".harfiyen-mcp"));
 const PAGE = "mcp/render-host/index.html";
+
+const activeBrowsers = new Set<Browser>();
+
+/** Closes a Puppeteer browser gracefully, falling back to SIGKILL if it wedges. */
+async function forceCloseBrowser(browser: Browser, timeoutMs = 5_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      browser.close().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          try {
+            browser.process()?.kill("SIGKILL");
+          } catch {
+            // Already gone.
+          }
+          resolve();
+        }, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    const proc = browser.process();
+    if (proc && proc.exitCode === null && !proc.killed) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+  }
+}
+
+/** Kills any active headless Chrome instances immediately (used on server shutdown). */
+export function killActiveBrowsers(): void {
+  for (const b of activeBrowsers) {
+    try {
+      b.process()?.kill("SIGKILL");
+    } catch {
+      // Already exited.
+    }
+    void b.close().catch(() => {});
+  }
+  activeBrowsers.clear();
+}
 
 /** The installed Chrome (or Edge on Windows): CHROME if set, else the usual places. null when there is none. */
 export function findChrome(): string | null {
@@ -96,54 +143,92 @@ const TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
 };
 
-/** An image file served with its MIME type so the browser's Image() decodes SVGs as well. */
+/** An in-memory image buffer served with its MIME type. */
 export interface ImageInput {
   bytes: Buffer;
   type: string;
 }
 
+/** A file on disk streamed directly to Chrome without buffering it into Node RAM. */
+export interface StreamInput {
+  file: string;
+  type?: string;
+  /** Byte offset to start reading from (e.g. 44 to skip a WAV header). */
+  offset?: number;
+}
+
 /** What the page fetches besides its own files. */
 export interface Inputs {
   source: string;
-  /** 16-bit mono PCM at 48 kHz from the file's start. */
-  dub?: Buffer;
+  /** 16-bit mono PCM at 48 kHz from the file's start (Buffer or streamed file with byte offset). */
+  dub?: Buffer | StreamInput;
   bands?: Float32Array;
   loudness?: Float32Array;
   /** The caption font's file (TTF, OTF, WOFF, WOFF2). */
-  font?: Buffer;
-  logo?: ImageInput;
-  photo?: ImageInput;
-  cover?: ImageInput;
+  font?: Buffer | StreamInput;
+  logo?: ImageInput | StreamInput;
+  photo?: ImageInput | StreamInput;
+  cover?: ImageInput | StreamInput;
 }
 
 const bytes = (f: Float32Array) => Buffer.from(f.buffer, f.byteOffset, f.byteLength);
 
-/** A file as the response; a read that fails ends the response, never the process. */
-const stream = (file: string, res: ServerResponse) =>
-  void createReadStream(file)
+const isStreamInput = (x: unknown): x is StreamInput => !!x && typeof x === "object" && typeof (x as StreamInput).file === "string";
+
+interface ResolvedStream {
+  file: string;
+  type: string;
+  offset: number;
+  length: number;
+}
+
+/** Pre-stats a file input so missing files fail cleanly before Chrome launches. */
+function statStream(input: StreamInput, fallbackType = "application/octet-stream"): ResolvedStream {
+  const size = statSync(input.file).size;
+  const offset = input.offset ?? 0;
+  return { file: input.file, type: input.type ?? fallbackType, offset, length: Math.max(0, size - offset) };
+}
+
+/** A file (or slice from `offset`) as the response; a read that fails ends the response, never the process. */
+const stream = (file: string, res: ServerResponse, offset = 0) =>
+  void createReadStream(file, offset > 0 ? { start: offset } : undefined)
     .on("error", () => res.destroy())
     .pipe(res);
 
 /** Local server for the page and its inputs. Only this machine can reach it. */
 async function serve(dir: string, inputs: Inputs): Promise<{ server: Server; url: string }> {
   const root = resolve(dir);
-  // Read here, where a missing file fails the render; inside a request it would take the process down.
-  const sourceSize = statSync(inputs.source).size;
+  // Pre-stat all file-backed inputs here so missing files fail the render cleanly instead of crashing the HTTP handler.
+  const sourceStream = statStream({ file: inputs.source, type: "video/mp4" });
+  const dubStream = isStreamInput(inputs.dub) ? statStream(inputs.dub) : null;
+  const fontStream = isStreamInput(inputs.font) ? statStream(inputs.font) : null;
+  const logoStream = isStreamInput(inputs.logo) ? statStream(inputs.logo) : null;
+  const photoStream = isStreamInput(inputs.photo) ? statStream(inputs.photo) : null;
+  const coverStream = isStreamInput(inputs.cover) ? statStream(inputs.cover) : null;
+
+  const sendFile = (s: ResolvedStream, res: ServerResponse) => {
+    res.writeHead(200, { "Content-Type": s.type, "Content-Length": s.length });
+    stream(s.file, res, s.offset);
+  };
+
   const server = createServer((req, res) => {
-    const path = decodeURIComponent((req.url ?? "/").split("?")[0]);
+    let path: string;
+    try {
+      path = decodeURIComponent((req.url ?? "/").split("?")[0]);
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
     const send = (body: Buffer | undefined, type = "application/octet-stream") => {
       if (!body) return void res.writeHead(404).end();
       res.writeHead(200, { "Content-Type": type, "Content-Length": body.length }).end(body);
     };
-    if (path === "/__source") {
-      res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": sourceSize });
-      return stream(inputs.source, res);
-    }
-    if (path === "/__dub") return send(inputs.dub);
-    if (path === "/__font") return send(inputs.font);
-    if (path === "/__logo") return send(inputs.logo?.bytes, inputs.logo?.type);
-    if (path === "/__photo") return send(inputs.photo?.bytes, inputs.photo?.type);
-    if (path === "/__cover") return send(inputs.cover?.bytes, inputs.cover?.type);
+    if (path === "/__source") return sendFile(sourceStream, res);
+    if (path === "/__dub") return dubStream ? sendFile(dubStream, res) : send(inputs.dub as Buffer | undefined);
+    if (path === "/__font") return fontStream ? sendFile(fontStream, res) : send(inputs.font as Buffer | undefined);
+    if (path === "/__logo") return logoStream ? sendFile(logoStream, res) : send((inputs.logo as ImageInput | undefined)?.bytes, (inputs.logo as ImageInput | undefined)?.type);
+    if (path === "/__photo") return photoStream ? sendFile(photoStream, res) : send((inputs.photo as ImageInput | undefined)?.bytes, (inputs.photo as ImageInput | undefined)?.type);
+    if (path === "/__cover") return coverStream ? sendFile(coverStream, res) : send((inputs.cover as ImageInput | undefined)?.bytes, (inputs.cover as ImageInput | undefined)?.type);
     if (path === "/__bands") return send(inputs.bands && bytes(inputs.bands));
     if (path === "/__loudness") return send(inputs.loudness && bytes(inputs.loudness));
     // The built page's files; never outside its folder.
@@ -171,6 +256,9 @@ export async function renderInChrome(job: BurnJob, inputs: Inputs, output: strin
   const chrome = findChrome();
   if (!chrome) throw new Error(missingChrome());
   const dir = await builtPage(progress);
+  throwIfCancelled();
+  // Release cached ONNX models before spawning Chrome so Node doesn't hold multi-GB weights alongside Chrome.
+  await releaseAllModels();
   throwIfCancelled();
   // The output is opened before anything starts, so a path that cannot be written fails here, plainly. A write
   // that fails later (a full disk) is kept and reported: a stream error without a listener would end the server.
@@ -206,8 +294,9 @@ export async function renderInChrome(job: BurnJob, inputs: Inputs, output: strin
       await drop();
       throw new Error(`Chrome açılamadı (${chrome}): ${e instanceof Error ? e.message : e}`);
     });
+  activeBrowsers.add(browser);
   const sig = signal();
-  const onAbort = () => void browser.close().catch(() => {});
+  const onAbort = () => void forceCloseBrowser(browser);
   sig?.addEventListener("abort", onAbort, { once: true });
   let ok = false;
   try {
@@ -220,8 +309,22 @@ export async function renderInChrome(job: BurnJob, inputs: Inputs, output: strin
     let shown = 0;
     let pageError = "";
     page.on("pageerror", (e) => (pageError = e instanceof Error ? e.message : String(e)));
-    await page.exposeFunction("harfiyenChunk", (b64: string) => {
-      if (!writeError) out.write(Buffer.from(b64, "base64"));
+    await page.exposeFunction("harfiyenChunk", async (b64: string) => {
+      if (writeError) return;
+      const chunk = Buffer.from(b64, "base64");
+      if (!out.write(chunk)) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            out.off("drain", done);
+            out.off("error", done);
+            out.off("close", done);
+            resolve();
+          };
+          out.once("drain", done);
+          out.once("error", done);
+          out.once("close", done);
+        });
+      }
     });
     await page.exposeFunction("harfiyenProgress", (share: number) => {
       last = Date.now();
@@ -236,7 +339,7 @@ export async function renderInChrome(job: BurnJob, inputs: Inputs, output: strin
       throw new Error(`Video yazıcı sayfası açılmadı${pageError ? `: ${pageError}` : ""}.`);
     });
     const watchdog = setInterval(() => {
-      if (Date.now() - last > STUCK_MS) void browser.close();
+      if (Date.now() - last > STUCK_MS) void forceCloseBrowser(browser);
     }, 10_000);
     try {
       const result = (await page.evaluate((j) => window.burn(j), job as never)) as BurnResult;
@@ -254,12 +357,21 @@ export async function renderInChrome(job: BurnJob, inputs: Inputs, output: strin
     // Settles on finish and on error alike, even when the stream already failed.
     out.end();
     await finished(out).catch(() => {});
-    await browser.close().catch(() => {});
+    await forceCloseBrowser(browser);
+    activeBrowsers.delete(browser);
     server.close();
     // Set by the stream's listener, which the compiler does not follow.
     const failed = writeError as Error | null;
-    if (ok && !failed) renameSync(part, output);
-    else rmSync(part, { force: true });
+    if (ok && !failed) {
+      try {
+        renameSync(part, output);
+      } catch (e) {
+        rmSync(part, { force: true });
+        throw e;
+      }
+    } else {
+      rmSync(part, { force: true });
+    }
     // The video was drawn but not all of it reached the disk.
     if (ok && failed) throw new Error(`Çıktı dosyası yazılamadı (${output}): ${failed.message}`);
   }

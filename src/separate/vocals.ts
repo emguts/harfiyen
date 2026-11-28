@@ -43,15 +43,22 @@ export class VocalModel {
 
   static async create(ort: Ort, model: Uint8Array, config: VocalsConfig, provider: EncoderProvider) {
     const session = await ort.InferenceSession.create(model, {
-      executionProviders: [provider],
+      executionProviders: [
+        provider === "webgpu" ? { name: "webgpu", storageBufferCacheMode: "simple" } : provider,
+      ],
       graphOptimizationLevel: "all",
       logSeverityLevel: 3,
+      ...(provider === "webgpu" && { enableCpuMemArena: false }),
     });
     return new VocalModel(ort, session, config);
   }
 
   separator() {
     return new VocalSeparator(this);
+  }
+
+  async release(): Promise<void> {
+    await this.session.release?.();
   }
 }
 
@@ -67,9 +74,13 @@ export class VocalSeparator {
   private readonly bins: number;
   private readonly stepLen: number;
   private readonly fadeLen: number;
-  // Scratch, reused for every frame.
+  // Scratch, reused across frames and segments (avoids ~21 MB churn per 4 s segment).
   private readonly re: Float64Array;
   private readonly im: Float64Array;
+  private readonly specBuf: Float32Array;
+  private readonly segBuf: Float64Array;
+  private readonly weightBuf: Float64Array;
+  private readonly waveBuf: Float64Array;
 
   // Input not yet behind every segment that needs it; buf[c][0] is absolute sample `bufStart`.
   private buf: Float32Array[] = [new Float32Array(0), new Float32Array(0)];
@@ -111,6 +122,19 @@ export class VocalSeparator {
     this.im = new Float64Array(nFft);
     this.env = new Float64Array((this.frames - 1) * hop + nFft);
     for (let t = 0; t < this.frames; t++) for (let i = 0; i < nFft; i++) this.env[t * hop + i] += this.win[i] ** 2;
+    this.specBuf = new Float32Array(2 * CHANNELS * this.bins * this.frames);
+    this.segBuf = new Float64Array(segment);
+    this.weightBuf = new Float64Array(segment);
+    this.waveBuf = new Float64Array((this.frames - 1) * hop + nFft);
+  }
+
+  /** Free accumulated streaming buffers once a job ends or is cancelled. */
+  release() {
+    this.buf = [new Float32Array(0), new Float32Array(0)];
+    this.acc = [new Float64Array(0), new Float64Array(0)];
+    this.wsum = new Float64Array(0);
+    this.pending = null;
+    this.tail = [new Float32Array(0), new Float32Array(0)];
   }
 
   /** Mono or stereo at config.sampleRate; returns the vocals that are final now. */
@@ -183,29 +207,36 @@ export class VocalSeparator {
   /** Separate [start, start + len) and add it, weighted, to the sums. */
   private async runSegment(start: number, len: number, last: boolean) {
     const t0 = performance.now();
-    const { segment: L, hop, nFft } = this.config;
+    const { segment: L, nFft } = this.config;
     const { frames: T, bins: F } = this;
     const from = start - this.bufStart;
     // A short last segment is reflected out to full length when it is mostly input, padded with zeros when not.
     const reflect = len > L / 2;
-    const spec = new Float32Array(2 * CHANNELS * F * T);
-    const seg = new Float64Array(L);
+    const spec = this.specBuf;
+    const seg = this.segBuf;
     for (let c = 0; c < CHANNELS; c++) {
       const src = this.buf[c];
       for (let i = 0; i < L; i++) seg[i] = i < len ? src[from + i] : reflect ? src[from + reflectIndex(i, len)] : 0;
       this.stft(seg, spec.subarray(2 * c * F * T, (2 * c + 1) * F * T), spec.subarray((2 * c + 1) * F * T, (2 * c + 2) * F * T));
     }
     const name = this.session.inputNames[0];
-    const out = await this.session.run({ [name]: new this.ort.Tensor("float32", spec, [1, 2 * CHANNELS, F, T]) });
-    const z = out[this.session.outputNames[0]];
-    const vocals = (await z.getData()) as Float32Array;
-    z.dispose();
+    const inTensor = new this.ort.Tensor("float32", spec, [1, 2 * CHANNELS, F, T]);
+    let z: OrtWeb.Tensor | undefined;
+    let vocals: Float32Array;
+    try {
+      const out = await this.session.run({ [name]: inTensor });
+      z = out[this.session.outputNames[0]];
+      vocals = ((await z.getData()) as Float32Array).slice();
+    } finally {
+      inTensor.dispose?.();
+      z?.dispose?.();
+    }
 
     this.reserve(start + len);
     const first = this.segments === 0;
     const fade = this.fadeLen;
     const at = start - this.accStart;
-    const w = new Float64Array(len);
+    const w = this.weightBuf;
     for (let i = 0; i < len; i++) {
       let v = 1;
       if (!first && i < fade) v = i / (fade - 1);
@@ -213,7 +244,7 @@ export class VocalSeparator {
       w[i] = v;
       this.wsum[at + i] += v;
     }
-    const wave = new Float64Array((T - 1) * hop + nFft);
+    const wave = this.waveBuf;
     for (let c = 0; c < CHANNELS; c++) {
       this.istft(
         vocals.subarray(2 * c * F * T, (2 * c + 1) * F * T),

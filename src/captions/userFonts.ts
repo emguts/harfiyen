@@ -7,7 +7,7 @@
 
 import { useSyncExternalStore } from "react";
 import { deleteFont, listFonts, saveFont, stripExt } from "../lib/projectStore";
-import { addUserFont, removeUserFont, waitForUserFonts, type UserFont, type UserFontId } from "./fonts";
+import { addUserFont, removeUserFont, unloadCaptionFont, waitForUserFonts, type UserFont, type UserFontId } from "./fonts";
 
 const TURKISH = "çÇğĞıİöÖşŞüÜ";
 /** Font files above this are refused: every export copies the file to the worker. */
@@ -60,6 +60,7 @@ export async function addFontFile(file: File): Promise<UserFont> {
 export async function removeFont(id: UserFontId) {
   await deleteFont(id);
   removeUserFont(id);
+  if (typeof document !== "undefined") unloadCaptionFont(id, document.fonts);
   publish(state.fonts.filter((f) => f.id !== id));
 }
 
@@ -75,8 +76,9 @@ async function inspect(data: ArrayBuffer): Promise<Pick<UserFont, "capsOnly" | "
     throw new Error("Bu dosya yazı tipi olarak açılamadı (TTF, OTF, WOFF veya WOFF2 olmalı).");
   }
   document.fonts.add(face);
+  const canvas = new OffscreenCanvas(256, 256);
   try {
-    const ctx = new OffscreenCanvas(256, 256).getContext("2d", { willReadFrequently: true })!;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
     // A letter the font lacks falls back, so its width changes with the
     // fallback; one the font has is the same width whatever comes after it.
     const has = (c: string) =>
@@ -89,6 +91,8 @@ async function inspect(data: ArrayBuffer): Promise<Pick<UserFont, "capsOnly" | "
     if (![..."aeiAEI"].every(has)) throw new Error("Bu yazı tipinde Latin harfleri yok.");
     return { capsOnly: !dotted(ctx, family), missing: [...TURKISH].filter((c) => !has(c)).join(""), weightRange: weights(ctx, family) };
   } finally {
+    canvas.width = 0;
+    canvas.height = 0;
     document.fonts.delete(face);
   }
 }
@@ -106,8 +110,8 @@ function weights(ctx: OffscreenCanvasRenderingContext2D, family: string): string
   const widths = steps.map(at);
   const same = (a: number, b: number) => Math.abs(a - b) < 0.01;
   // Weights below the axis's minimum look like it, as do those above its maximum.
-  const lo = steps.filter((_, i) => same(widths[i], widths[0])).pop()!;
-  const hi = steps.find((_, i) => same(widths[i], widths[8]))!;
+  const lo = steps.filter((_, i) => same(widths[i], widths[0])).pop() ?? steps[0];
+  const hi = steps.find((_, i) => same(widths[i], widths[8])) ?? steps[8];
   return hi > lo ? `${lo} ${hi}` : undefined;
 }
 

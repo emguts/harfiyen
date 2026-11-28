@@ -137,6 +137,13 @@ export class Ahenk {
     this.alpha = new Set(m.vocab.filter((v) => v.length === 1));
   }
 
+  async release(): Promise<void> {
+    await this.sessions.text.release?.();
+    await this.sessions.cond.release?.();
+    await this.sessions.step.release?.();
+    await this.sessions.decoder.release?.();
+  }
+
   /** All of the text as one buffer of 48 kHz audio. `speed` above 1 speaks faster. */
   async speak(text: string, speed = 1, seed = 0): Promise<Float32Array> {
     const { ort, m } = this;
@@ -156,33 +163,66 @@ export class Ahenk {
       const { cw, wstart } = words(piece);
       const L = ids.length;
       const cwT = new ort.Tensor("int64", i64(cw), [1, L]);
-      const t1 = await textGraph.run({
-        ids: new ort.Tensor("int64", i64(ids), [1, L]),
-        style: new ort.Tensor("int64", BigInt64Array.of(BigInt(style)), [1]),
-      });
-      const p = plan((await t1.dur.getData()) as Float32Array, cw, speed, max_word_frames, max_frames);
-      const { cond } = await condGraph.run({
-        h: t1.h,
-        dur: f32(p.dur, [1, L]),
-        cw: cwT,
-        wstart: new ort.Tensor("int64", i64(wstart), [1, L]),
-        fw: new ort.Tensor("int64", p.fw, [1, p.T]),
-        fp: f32(p.fp, [1, p.T]),
-      });
-      t1.h.dispose();
-      t1.dur.dispose();
-      let x = f32(torchRandn(pieceSeed(seed, k), p.T * D), [1, p.T, D]);
-      const dt = scalar(1 / steps);
-      const g = scalar(cfg);
-      for (let s = 0; s < steps; s++) {
-        const { x_next } = await stepGraph.run({ x, cond, t: scalar(s / steps), dt, cfg: g });
-        x.dispose();
-        x = x_next as typeof x;
+      const idsT = new ort.Tensor("int64", i64(ids), [1, L]);
+      const styleT = new ort.Tensor("int64", BigInt64Array.of(BigInt(style)), [1]);
+      let t1: Awaited<ReturnType<InferenceSession["run"]>> | undefined;
+      let cond: InstanceType<Ort["Tensor"]> | undefined;
+      let x: InstanceType<Ort["Tensor"]> | undefined;
+      let dt: InstanceType<Ort["Tensor"]> | undefined;
+      let g: InstanceType<Ort["Tensor"]> | undefined;
+      let lat: Float32Array;
+      let T: number;
+      try {
+        t1 = await textGraph.run({ ids: idsT, style: styleT });
+        const p = plan((await t1.dur.getData()) as Float32Array, cw, speed, max_word_frames, max_frames);
+        T = p.T;
+        const durT = f32(p.dur, [1, L]);
+        const wstartT = new ort.Tensor("int64", i64(wstart), [1, L]);
+        const fwT = new ort.Tensor("int64", p.fw, [1, p.T]);
+        const fpT = f32(p.fp, [1, p.T]);
+        try {
+          const condOut = await condGraph.run({ h: t1.h, dur: durT, cw: cwT, wstart: wstartT, fw: fwT, fp: fpT });
+          cond = condOut.cond;
+        } finally {
+          durT.dispose?.();
+          wstartT.dispose?.();
+          fwT.dispose?.();
+          fpT.dispose?.();
+        }
+        t1.h.dispose?.();
+        t1.dur.dispose?.();
+        t1 = undefined;
+        let cur: InstanceType<Ort["Tensor"]> = f32(torchRandn(pieceSeed(seed, k), p.T * D), [1, p.T, D]);
+        x = cur;
+        dt = scalar(1 / steps);
+        g = scalar(cfg);
+        for (let s = 0; s < steps; s++) {
+          const tT = scalar(s / steps);
+          try {
+            const stepOut = await stepGraph.run({ x: cur, cond, t: tT, dt, cfg: g });
+            cur.dispose?.();
+            cur = stepOut.x_next;
+            x = cur;
+          } finally {
+            tT.dispose?.();
+          }
+        }
+        cond.dispose?.();
+        cond = undefined;
+        lat = ((await cur.getData()) as Float32Array).slice(); // [T, D]
+        cur.dispose?.();
+        x = undefined;
+      } finally {
+        cwT.dispose?.();
+        idsT.dispose?.();
+        styleT.dispose?.();
+        t1?.h?.dispose?.();
+        t1?.dur?.dispose?.();
+        cond?.dispose?.();
+        x?.dispose?.();
+        dt?.dispose?.();
+        g?.dispose?.();
       }
-      cond.dispose();
-      const lat = (await x.getData()) as Float32Array; // [T, D]
-      x.dispose();
-      const T = p.T;
       for (let s = 0; s < T; s += window) {
         const e = Math.min(T, s + window);
         const a = Math.max(0, s - context);
@@ -190,9 +230,16 @@ export class Ahenk {
         const n = b - a;
         const z = new Float32Array(D * n); // [1, D, n]
         for (let fr = 0; fr < n; fr++) for (let d = 0; d < D; d++) z[d * n + fr] = lat[(a + fr) * D + d];
-        const { audio } = await decoder.run({ z: f32(z, [1, D, n]) });
-        out.push(((await audio.getData()) as Float32Array).slice((s - a) * m.hop, (e - a) * m.hop));
-        audio.dispose();
+        const zT = f32(z, [1, D, n]);
+        let audio: InstanceType<Ort["Tensor"]> | undefined;
+        try {
+          const decOut = await decoder.run({ z: zT });
+          audio = decOut.audio;
+          out.push(((await audio.getData()) as Float32Array).slice((s - a) * m.hop, (e - a) * m.hop));
+        } finally {
+          zT.dispose?.();
+          audio?.dispose?.();
+        }
       }
       if (pause) out.push(new Float32Array(Math.round(pause * RATE)));
     }

@@ -11,6 +11,7 @@ import {
   listProjects,
   mediaInfo,
   projectFromFile,
+  projectSummary,
   projectToFile,
   saveMedia,
   saveProject,
@@ -37,14 +38,18 @@ export function useProjects(
   jumpCut: JumpCut | null,
 ) {
   const [projects, setProjects] = useState<Project[]>([]);
-  /** The project behind each job. */
+  /** The project behind the active job (inactive jobs are evicted on switch). */
   const byJob = useRef(new Map<number, Project>());
-  /** The media already stored for a job's project. */
+  /** The media already stored for the active job's project (inactive jobs are evicted on switch). */
   const storedFile = useRef(new Map<number, File>());
   /** Jobs whose project was deleted: not saved again. */
   const dropped = useRef(new Set<number>());
   /** File handles from the picker or a drop (Chromium), so media need no copy. */
   const handles = useRef(new WeakMap<File, FileSystemFileHandle>());
+  /** Pending debounced autosave, flushed on job switch, pagehide/beforeunload, or unmount. */
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSave = useRef<{ jobId: number; run: () => void } | null>(null);
+  const activeJobId = useRef<number | null>(null);
 
   useEffect(() => {
     listProjects()
@@ -53,7 +58,8 @@ export function useProjects(
   }, []);
 
   const remember = useCallback((p: Project) => {
-    setProjects((l) => [p, ...l.filter((x) => x.id !== p.id)]);
+    const summary = projectSummary(p);
+    setProjects((l) => [summary, ...l.filter((x) => x.id !== summary.id)]);
   }, []);
 
   const writeMedia = useCallback(async (p: Project, file: File) => {
@@ -74,8 +80,54 @@ export function useProjects(
     await saveProject({ ...p });
   }, []);
 
+  const cancelPendingSave = useCallback(() => {
+    if (saveTimer.current !== null) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    pendingSave.current = null;
+  }, []);
+
+  const flushPendingSave = useCallback(() => {
+    if (saveTimer.current !== null) {
+      clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    const pending = pendingSave.current;
+    pendingSave.current = null;
+    pending?.run();
+  }, []);
+
+  const evictExcept = useCallback((keepJobId: number | null) => {
+    for (const k of byJob.current.keys()) {
+      if (k !== keepJobId) byJob.current.delete(k);
+    }
+    for (const k of storedFile.current.keys()) {
+      if (k !== keepJobId) storedFile.current.delete(k);
+    }
+  }, []);
+
+  // Flush any pending 400ms autosave if the tab is closing or hidden, or when unmounting.
+  useEffect(() => {
+    const onHide = () => flushPendingSave();
+    window.addEventListener("pagehide", onHide);
+    window.addEventListener("beforeunload", onHide);
+    return () => {
+      window.removeEventListener("pagehide", onHide);
+      window.removeEventListener("beforeunload", onHide);
+      flushPendingSave();
+    };
+  }, [flushPendingSave]);
+
   // Autosave, shortly after the last change.
   useEffect(() => {
+    const nextJobId = job?.id ?? null;
+    if (nextJobId !== activeJobId.current) {
+      // Flush edits from the previous job before switching and evicting its RAM references.
+      flushPendingSave();
+      evictExcept(nextJobId);
+      activeJobId.current = nextJobId;
+    }
     if (!saveable(job) || dropped.current.has(job.id)) return;
     let p = byJob.current.get(job.id);
     if (!p) {
@@ -128,16 +180,31 @@ export function useProjects(
     const project = p;
     const file = job.file;
     const id = job.id;
-    const timer = setTimeout(() => {
+    // Supersede an earlier debounced save for this same job.
+    cancelPendingSave();
+    const run = () => {
+      if (dropped.current.has(id)) return;
       askPersist();
+      const snapshot = { ...project };
       const media = file && storedFile.current.get(id) !== file;
-      if (media) storedFile.current.set(id, file);
-      (media ? writeMedia(project, file) : saveProject({ ...project }))
-        .then(() => remember({ ...project }))
+      if (media && activeJobId.current === id) storedFile.current.set(id, file);
+      (media ? writeMedia(snapshot, file) : saveProject(snapshot))
+        .then(() => {
+          // Keep live project's storage/media flags in sync after writeMedia finishes.
+          project.media = snapshot.media;
+          project.storage = snapshot.storage;
+          remember(snapshot);
+        })
         .catch(() => {});
+    };
+    pendingSave.current = { jobId: id, run };
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = null;
+      const pending = pendingSave.current;
+      pendingSave.current = null;
+      pending?.run();
     }, 400);
-    return () => clearTimeout(timer);
-  }, [job, settings, crop, trim, jumpCut, writeMedia, remember]);
+  }, [job, settings, crop, trim, jumpCut, writeMedia, remember, flushPendingSave, cancelPendingSave, evictExcept]);
 
   /** A picked or dropped file came with a handle: keep it instead of a copy. */
   const noteHandle = useCallback((file: File, handle: FileSystemFileHandle) => {
@@ -172,22 +239,32 @@ export function useProjects(
   }, []);
 
   /** The job now shows this project. */
-  const bind = useCallback((jobId: number, project: Project, file: File | null) => {
-    byJob.current.set(jobId, project);
-    if (file) storedFile.current.set(jobId, file);
-  }, []);
+  const bind = useCallback(
+    (jobId: number, project: Project, file: File | null) => {
+      if (activeJobId.current !== jobId) {
+        flushPendingSave();
+        evictExcept(jobId);
+        activeJobId.current = jobId;
+      }
+      byJob.current.set(jobId, project);
+      if (file) storedFile.current.set(jobId, file);
+    },
+    [flushPendingSave, evictExcept],
+  );
 
   const remove = useCallback(
     async (id: string) => {
       for (const [jobId, p] of byJob.current) {
         if (p.id !== id) continue;
+        if (pendingSave.current?.jobId === jobId) cancelPendingSave();
         byJob.current.delete(jobId);
+        storedFile.current.delete(jobId);
         dropped.current.add(jobId);
       }
       setProjects((l) => l.filter((x) => x.id !== id));
       await deleteProject(id).catch(() => {});
     },
-    [],
+    [cancelPendingSave],
   );
 
   const rename = useCallback(
@@ -198,7 +275,7 @@ export function useProjects(
       if (!p || p.name === name) return;
       p.name = name;
       p.updatedAt = Date.now();
-      remember({ ...p });
+      remember(p);
       await saveProject({ ...p }).catch(() => {});
     },
     [remember],

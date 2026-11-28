@@ -21,15 +21,55 @@ export type Report = (share: number, message?: string) => void;
 
 export const CANCELLED = "İptal edildi.";
 
+const MAX_FINISHED_JOBS = 100;
+
+interface ActiveJobContext {
+  signal: AbortSignal;
+  token: symbol;
+  cleanups: Set<() => void>;
+}
+
 const jobs = new Map<string, Job>();
 const controllers = new Map<string, AbortController>();
 const completions = new Map<string, Promise<Job>>();
-const activeSignal = new AsyncLocalStorage<AbortSignal>();
-let chain: Promise<unknown> = Promise.resolve();
+const activeContext = new AsyncLocalStorage<ActiveJobContext>();
+let chain: Promise<void> = Promise.resolve();
 let counter = 0;
 
+function isTerminal(state: JobState): boolean {
+  return state === "done" || state === "error" || state === "cancelled";
+}
+
+function pruneJobs() {
+  let finished = 0;
+  for (const j of jobs.values()) {
+    if (isTerminal(j.state)) finished++;
+  }
+  if (finished <= MAX_FINISHED_JOBS) return;
+  let drop = finished - MAX_FINISHED_JOBS;
+  for (const [id, j] of jobs) {
+    if (drop <= 0) break;
+    if (isTerminal(j.state)) {
+      jobs.delete(id);
+      completions.delete(id);
+      drop--;
+    }
+  }
+}
+
 /** The AbortSignal of the job running in the current async call chain, if any. */
-export const signal = () => activeSignal.getStore();
+export const signal = () => activeContext.getStore()?.signal;
+
+/** Unique token for the job running in the current async call chain, if any. */
+export const jobToken = () => activeContext.getStore()?.token;
+
+/** Registers a cleanup callback invoked when the current job finishes (done, error, or cancelled). */
+export function onJobEnd(fn: () => void): boolean {
+  const ctx = activeContext.getStore();
+  if (!ctx) return false;
+  ctx.cleanups.add(fn);
+  return true;
+}
 
 export function throwIfCancelled() {
   if (signal()?.aborted) throw new Error(CANCELLED);
@@ -41,38 +81,49 @@ export function start(tool: string, work: (report: Report) => Promise<string>, o
   jobs.set(job.id, job);
   controllers.set(job.id, ctrl);
   const done = chain.then(async () => {
-    if (ctrl.signal.aborted) {
-      controllers.delete(job.id);
-      return job;
-    }
-    job.state = "running";
-    job.message = "başladı";
+    const cleanups = new Set<() => void>();
+    const ctx: ActiveJobContext = { signal: ctrl.signal, token: Symbol(job.id), cleanups };
     try {
-      job.result = await activeSignal.run(ctrl.signal, () =>
-        work((share, message) => {
-          if (ctrl.signal.aborted) throw new Error(CANCELLED);
-          job.progress = share;
-          if (message) job.message = message;
-          onProgress?.(job);
-        }),
-      );
-      job.state = "done";
-      job.progress = 1;
-    } catch (e) {
-      if (ctrl.signal.aborted) {
-        job.state = "cancelled";
-        job.message = "iptal edildi";
-        job.error = undefined;
-      } else {
-        job.state = "error";
-        job.error = e instanceof Error ? e.message : String(e);
+      if (ctrl.signal.aborted) return job;
+      job.state = "running";
+      job.message = "başladı";
+      try {
+        job.result = await activeContext.run(ctx, () =>
+          work((share, message) => {
+            if (ctrl.signal.aborted) throw new Error(CANCELLED);
+            job.progress = share;
+            if (message) job.message = message;
+            onProgress?.(job);
+          }),
+        );
+        job.state = "done";
+        job.progress = 1;
+      } catch (e) {
+        if (ctrl.signal.aborted) {
+          job.state = "cancelled";
+          job.message = "iptal edildi";
+          job.error = undefined;
+        } else {
+          job.state = "error";
+          job.error = e instanceof Error ? e.message : String(e);
+        }
       }
+      return job;
     } finally {
+      for (const fn of cleanups) {
+        try {
+          fn();
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+      cleanups.clear();
       controllers.delete(job.id);
+      completions.delete(job.id);
+      pruneJobs();
     }
-    return job;
   });
-  chain = done;
+  chain = done.then(() => undefined, () => undefined);
   completions.set(job.id, done);
   return { job, done };
 }
@@ -80,7 +131,7 @@ export function start(tool: string, work: (report: Report) => Promise<string>, o
 /** Waits up to `seconds` for a job to finish; returns immediately if already terminal or not found. */
 export async function waitFor(id: string, seconds: number): Promise<Job | undefined> {
   const job = jobs.get(id);
-  if (!job || seconds <= 0 || (job.state !== "running" && job.state !== "queued")) return job;
+  if (!job || seconds <= 0 || isTerminal(job.state)) return job;
   const done = completions.get(id);
   if (!done) return job;
   const ms = Math.min(60, Math.max(0, seconds)) * 1000;
@@ -110,6 +161,17 @@ export function cancel(id?: string): Job {
     controllers.get(job.id)?.abort();
   }
   return job;
+}
+
+/** Cancels every queued or running job (used on server shutdown). */
+export function cancelAll(): void {
+  for (const job of jobs.values()) {
+    if (job.state === "running" || job.state === "queued") {
+      job.state = "cancelled";
+      job.message = "iptal edildi";
+      controllers.get(job.id)?.abort();
+    }
+  }
 }
 
 export const get = (id: string) => jobs.get(id);

@@ -15,7 +15,7 @@ import type { EncoderProvider, Ort } from "../engine/models";
 import type { DecodeOptions } from "../engine/config";
 import type { SpeechEngine, SpeechStream } from "../engine/stream";
 import type { Word } from "../engine/tokens";
-import { alignWords, FRAME_SEC, tokenFrames } from "./alignment";
+import { alignWords, FRAME_SEC, tokenAlignment, trimSilence } from "./alignment";
 import { HOP, LogMel, SAMPLE_RATE, WINDOW_SAMPLES } from "./mel";
 import { WhisperModel, type WhisperConfig } from "./model";
 import { WhisperTokenizer } from "./tokenizer";
@@ -25,11 +25,13 @@ export type { WhisperConfig } from "./model";
 
 export interface WhisperFiles {
   config: WhisperConfig;
-  encoder: Uint8Array;
-  decoder: Uint8Array;
+  encoder: Uint8Array | (() => Promise<Uint8Array>);
+  decoder: Uint8Array | (() => Promise<Uint8Array>);
   vocab: Record<string, number>;
-  vad: Uint8Array;
+  vad: Uint8Array | (() => Promise<Uint8Array>);
 }
+
+const resolveBytes = (b: Uint8Array | (() => Promise<Uint8Array>)) => (typeof b === "function" ? b() : Promise.resolve(b));
 
 /** Thresholds openai-whisper uses to treat a window as silence. */
 const NO_SPEECH_PROB = 0.6;
@@ -88,11 +90,15 @@ function rmsDb(x: Float32Array): number {
 }
 
 export class WhisperEngine implements SpeechEngine {
+  private mel: LogMel;
+
   private constructor(
     private model: WhisperModel,
     private tok: WhisperTokenizer,
     private vad: SileroVad,
-  ) {}
+  ) {
+    this.mel = new LogMel(model.config.numMel);
+  }
 
   static async create(
     ort: Ort,
@@ -101,9 +107,14 @@ export class WhisperEngine implements SpeechEngine {
     small: SmallProvider = "wasm",
   ): Promise<WhisperEngine> {
     // Sequential: onnxruntime-web rejects concurrent initialisation.
-    const vad = await SileroVad.create(ort, files.vad, small);
+    const vad = await SileroVad.create(ort, await resolveBytes(files.vad), small);
     const model = await WhisperModel.create(ort, files.config, files.encoder, files.decoder, provider);
     return new WhisperEngine(model, new WhisperTokenizer(files.vocab), vad);
+  }
+
+  async release(): Promise<void> {
+    await this.model.dispose();
+    await this.vad.release();
   }
 
   get provider() {
@@ -123,17 +134,25 @@ export class WhisperEngine implements SpeechEngine {
     words: string[],
     /** Any of Whisper's language codes. */
     lang: string,
+    /** True for each word that begins a caption/lyric line. */
+    lineStarts?: boolean[],
   ): Promise<{ start: number; end: number }[] | null> {
     const text = words.flatMap((w) => this.tok.encodeWord(w));
     if (!text.length || text.length > MAX_FORCED_TOKENS) return null;
     this.model.setLanguage(lang);
     const n = Math.min(pcm.length, WINDOW_SAMPLES);
-    const enc = await this.model.encode(new LogMel(this.model.config.numMel).compute(pcm.subarray(0, n)));
+    const audio = pcm.subarray(0, n);
+    const enc = await this.model.encode(this.mel.compute(audio));
     try {
       const att = await this.model.attention(enc, text);
-      const frames = tokenFrames(att.heads, att.rows, Math.floor(n / (HOP * 2)), att.promptLen, this.model.config.medianFilterWidth);
-      const timed = alignWords(this.tok, text, frames, offset);
+      const aln = tokenAlignment(att.heads, att.rows, Math.floor(n / (HOP * 2)), att.promptLen, this.model.config.medianFilterWidth);
+      const timed = alignWords(this.tok, text, aln.frames, offset, {
+        scores: aln.scores,
+        framesCount: aln.framesCount,
+        lineStarts,
+      });
       if (timed.length !== words.length) return null;
+      trimSilence(timed, audio, offset, SAMPLE_RATE);
       return timed.map((w) => ({ start: w.start, end: w.end }));
     } finally {
       this.model.release(enc);
@@ -309,14 +328,18 @@ class WhisperRecognizer implements SpeechStream {
         advance = seg.advance;
         if (seg.text.length) {
           const att = await this.model.attention(enc, seg.text);
-          const frames = tokenFrames(
+          const aln = tokenAlignment(
             att.heads,
             att.rows,
             Math.floor(n / (HOP * 2)),
             att.promptLen,
             this.model.config.medianFilterWidth,
           );
-          const aligned = alignWords(this.tok, seg.text, frames, from);
+          const aligned = alignWords(this.tok, seg.text, aln.frames, from, {
+            scores: aln.scores,
+            framesCount: aln.framesCount,
+          });
+          trimSilence(aligned, this.audio.subarray(0, n), from, SAMPLE_RATE);
           for (const w of vadSpeech ? aligned : dropStockLines(aligned)) {
             if (toWordsEnd) advance = Math.max(advance, Math.round((w.end - from) * SAMPLE_RATE));
             if (!this.music) {
@@ -327,7 +350,7 @@ class WhisperRecognizer implements SpeechStream {
             }
             // Windows overlap a little where a segment was decoded again.
             w.start = Math.max(w.start, this.lastEnd);
-            w.end = Math.max(w.end, w.start);
+            w.end = Math.max(w.end, w.start + 0.06);
             this.lastEnd = w.end;
             this.committed.push(w);
             if (this.auto) this.langWords.set(windowLang, (this.langWords.get(windowLang) ?? 0) + 1);

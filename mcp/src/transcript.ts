@@ -1,6 +1,6 @@
 // Transcripts the tools work on, kept as JSON files so they outlive the server process.
 
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +43,19 @@ const dir = join(home, "transcripts");
 
 const path = (id: string) => join(dir, `${id.replace(/[^\w-]/g, "")}.json`);
 
+/** Writes `data` via a sibling temp file and atomic rename so crashes never corrupt stored JSON. */
+function atomicWriteFileSync(target: string, data: string) {
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmp, data, "utf8");
+    renameSync(tmp, target);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
 export function create(t: Omit<Transcript, "id" | "created">): Transcript {
   const full: Transcript = { ...t, id: randomUUID().slice(0, 8), created: new Date().toISOString() };
   save(full);
@@ -50,8 +63,7 @@ export function create(t: Omit<Transcript, "id" | "created">): Transcript {
 }
 
 export function save(t: Transcript) {
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(path(t.id), JSON.stringify(t));
+  atomicWriteFileSync(path(t.id), JSON.stringify(t));
 }
 
 export function load(id: string): Transcript {
@@ -63,14 +75,22 @@ export function load(id: string): Transcript {
 }
 
 export function list(): Transcript[] {
+  let files: string[];
   try {
-    return readdirSync(dir)
-      .filter((f) => f.endsWith(".json") && !f.endsWith(".undo.json"))
-      .map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")) as Transcript)
-      .sort((a, b) => b.created.localeCompare(a.created));
+    files = readdirSync(dir).filter((f) => f.endsWith(".json") && !f.endsWith(".undo.json"));
   } catch {
     return [];
   }
+  const out: Transcript[] = [];
+  for (const f of files) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(dir, f), "utf8")) as Transcript;
+      if (parsed && typeof parsed.id === "string" && typeof parsed.created === "string") out.push(parsed);
+    } catch (e) {
+      console.error(`[harfiyen-mcp] bozuk transkript dosyası atlandı (${f}):`, e instanceof Error ? e.message : e);
+    }
+  }
+  return out.sort((a, b) => b.created.localeCompare(a.created));
 }
 
 export function remove(id: string): Transcript {
@@ -91,6 +111,7 @@ interface Snapshot {
   speakers?: Speakers;
   translation?: Translation;
   range?: { start: number; end: number };
+  app?: Record<string, unknown>;
 }
 
 const MAX_UNDO = 20;
@@ -107,9 +128,16 @@ function readStack(id: string): Snapshot[] {
 /** Keeps the transcript as it is now, before an edit named `label`. */
 export function checkpoint(t: Transcript, label: string) {
   const stack = readStack(t.id);
-  stack.push({ label, at: new Date().toISOString(), words: t.words, speakers: t.speakers, translation: t.translation, range: t.range });
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(undoPath(t.id), JSON.stringify(stack.slice(-MAX_UNDO)));
+  stack.push({
+    label,
+    at: new Date().toISOString(),
+    words: t.words,
+    speakers: t.speakers,
+    translation: t.translation,
+    range: t.range,
+    ...(t.app !== undefined && { app: t.app }),
+  });
+  atomicWriteFileSync(undoPath(t.id), JSON.stringify(stack.slice(-MAX_UNDO)));
 }
 
 export const history = (id: string) => readStack(id).map((s) => ({ label: s.label, at: s.at })).reverse();
@@ -125,7 +153,8 @@ export function undo(id: string, steps = 1): string[] {
   t.speakers = back.speakers;
   t.translation = back.translation;
   t.range = back.range;
+  if ("app" in back) t.app = back.app;
   save(t);
-  writeFileSync(undoPath(id), JSON.stringify(stack));
+  atomicWriteFileSync(undoPath(t.id), JSON.stringify(stack));
   return taken.map((x) => x.label).reverse();
 }

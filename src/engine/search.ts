@@ -213,6 +213,8 @@ export class ModifiedBeamSearch implements Search {
         const parent = node.parent!;
         await this.ensure(parent);
         node.out = await this.lm!.lm.step(node.token, parent.out!.h, parent.out!.c);
+        // Detach ancestor chain once evaluated so earlier LmNode scores arrays can be GC'd.
+        node.parent = null;
         node.pending = null;
       })();
     }

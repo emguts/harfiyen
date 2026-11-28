@@ -95,17 +95,35 @@ export class Supertonic {
   }
 
   /** `files` as VOICE_PACKS.supertonic lists them. Sessions are made one at a time: wasm rejects concurrent ones. */
-  static async load(ort: Ort, meta: SupertonicManifest, files: Uint8Array[], opts: InferenceSession.SessionOptions) {
-    const [duration, text, vector, vocoder, indexer, styles] = files;
+  static async load(
+    ort: Ort,
+    meta: SupertonicManifest,
+    files: (Uint8Array | (() => Promise<Uint8Array>))[],
+    opts: InferenceSession.SessionOptions,
+  ) {
+    const resolve = (b: Uint8Array | (() => Promise<Uint8Array>)) => (typeof b === "function" ? b() : Promise.resolve(b));
+    const [duration, text, vector, vocoder, indexerSrc, stylesSrc] = files;
     const sessions = {
-      duration: await ort.InferenceSession.create(duration, opts),
-      text: await ort.InferenceSession.create(text, opts),
-      vector: await ort.InferenceSession.create(vector, opts),
-      vocoder: await ort.InferenceSession.create(vocoder, opts),
+      duration: await ort.InferenceSession.create(await resolve(duration), opts),
+      text: await ort.InferenceSession.create(await resolve(text), opts),
+      vector: await ort.InferenceSession.create(await resolve(vector), opts),
+      vocoder: await ort.InferenceSession.create(await resolve(vocoder), opts),
     };
-    const ids = new Int32Array(indexer.buffer.slice(indexer.byteOffset, indexer.byteOffset + indexer.byteLength));
-    // Copied so the Float32Array view is aligned.
-    return new Supertonic(ort, meta, sessions, ids, styles.slice());
+    const indexer = await resolve(indexerSrc);
+    const styles = await resolve(stylesSrc);
+    const ids =
+      indexer.byteOffset % 4 === 0
+        ? new Int32Array(indexer.buffer, indexer.byteOffset, indexer.byteLength / 4)
+        : new Int32Array(indexer.buffer.slice(indexer.byteOffset, indexer.byteOffset + indexer.byteLength));
+    const alignedStyles = styles.byteOffset % 4 === 0 ? styles : styles.slice();
+    return new Supertonic(ort, meta, sessions, ids, alignedStyles);
+  }
+
+  async release(): Promise<void> {
+    await this.sessions.duration.release?.();
+    await this.sessions.text.release?.();
+    await this.sessions.vector.release?.();
+    await this.sessions.vocoder.release?.();
   }
 
   get styleNames() {
@@ -129,9 +147,14 @@ export class Supertonic {
     const st = this.style(style);
     const rand = random(seed);
     const out: Float32Array[] = [];
-    for (const p of parts) {
-      if (out.length) out.push(new Float32Array(Math.round(PIECE_GAP * this.rate)));
-      out.push(await this.piece(`<${lang}>${p}</${lang}>`, st, BASE_SPEED * speed, rand));
+    try {
+      for (const p of parts) {
+        if (out.length) out.push(new Float32Array(Math.round(PIECE_GAP * this.rate)));
+        out.push(await this.piece(`<${lang}>${p}</${lang}>`, st, BASE_SPEED * speed, rand));
+      }
+    } finally {
+      st.ttl.dispose?.();
+      st.dp.dispose?.();
     }
     const all = new Float32Array(out.reduce((n, c) => n + c.length, 0));
     let o = 0;
@@ -156,35 +179,70 @@ export class Supertonic {
     const n = ids.length;
     const textIds = new Tensor("int64", ids, [1, n]);
     const textMask = new Tensor("float32", new Float32Array(n).fill(1), [1, 1, n]);
+    let textEmb: InstanceType<Ort["Tensor"]> | undefined;
+    let latentMask: InstanceType<Ort["Tensor"]> | undefined;
+    let total: InstanceType<Ort["Tensor"]> | undefined;
 
-    const { duration } = await this.sessions.duration.run({ text_ids: textIds, style_dp: st.dp, text_mask: textMask });
-    const seconds = (duration.data as Float32Array)[0] / speed;
-    const { text_emb } = await this.sessions.text.run({ text_ids: textIds, style_ttl: st.ttl, text_mask: textMask });
+    try {
+      const durOut = await this.sessions.duration.run({ text_ids: textIds, style_dp: st.dp, text_mask: textMask });
+      let seconds: number;
+      try {
+        seconds = (durOut.duration.data as Float32Array)[0] / speed;
+      } finally {
+        durOut.duration.dispose?.();
+      }
+      const textOut = await this.sessions.text.run({ text_ids: textIds, style_ttl: st.ttl, text_mask: textMask });
+      textEmb = textOut.text_emb;
 
-    const { sampleRate, baseChunkSize, chunkCompress, latentDim } = this.meta;
-    const samples = Math.floor(seconds * sampleRate);
-    const chunk = baseChunkSize * chunkCompress;
-    const dim = latentDim * chunkCompress;
-    const len = Math.max(1, Math.ceil(samples / chunk));
-    let latent: Float32Array = new Float32Array(dim * len);
-    // Gaussian noise (Box–Muller).
-    for (let i = 0; i < latent.length; i++)
-      latent[i] = Math.sqrt(-2 * Math.log(Math.max(1e-4, rand()))) * Math.cos(2 * Math.PI * rand());
-    const latentMask = new Tensor("float32", new Float32Array(len).fill(1), [1, 1, len]);
-    const total = new Tensor("float32", Float32Array.of(STEPS), [1]);
-    for (let step = 0; step < STEPS; step++) {
-      const r = await this.sessions.vector.run({
-        noisy_latent: new Tensor("float32", latent, [1, dim, len]),
-        text_emb,
-        style_ttl: st.ttl,
-        latent_mask: latentMask,
-        text_mask: textMask,
-        current_step: new Tensor("float32", Float32Array.of(step), [1]),
-        total_step: total,
-      });
-      latent = r.denoised_latent.data as Float32Array;
+      const { sampleRate, baseChunkSize, chunkCompress, latentDim } = this.meta;
+      const samples = Math.floor(seconds * sampleRate);
+      const chunk = baseChunkSize * chunkCompress;
+      const dim = latentDim * chunkCompress;
+      const len = Math.max(1, Math.ceil(samples / chunk));
+      let latent: Float32Array = new Float32Array(dim * len);
+      // Gaussian noise (Box–Muller).
+      for (let i = 0; i < latent.length; i++)
+        latent[i] = Math.sqrt(-2 * Math.log(Math.max(1e-4, rand()))) * Math.cos(2 * Math.PI * rand());
+      latentMask = new Tensor("float32", new Float32Array(len).fill(1), [1, 1, len]);
+      total = new Tensor("float32", Float32Array.of(STEPS), [1]);
+      for (let step = 0; step < STEPS; step++) {
+        const noisy = new Tensor("float32", latent, [1, dim, len]);
+        const curStep = new Tensor("float32", Float32Array.of(step), [1]);
+        let denoised: InstanceType<Ort["Tensor"]> | undefined;
+        try {
+          const r = await this.sessions.vector.run({
+            noisy_latent: noisy,
+            text_emb: textEmb,
+            style_ttl: st.ttl,
+            latent_mask: latentMask,
+            text_mask: textMask,
+            current_step: curStep,
+            total_step: total,
+          });
+          denoised = r.denoised_latent;
+          latent = (denoised.data as Float32Array).slice();
+        } finally {
+          noisy.dispose?.();
+          curStep.dispose?.();
+          denoised?.dispose?.();
+        }
+      }
+      const latTensor = new Tensor("float32", latent, [1, dim, len]);
+      let wavTts: InstanceType<Ort["Tensor"]> | undefined;
+      try {
+        const out = await this.sessions.vocoder.run({ latent: latTensor });
+        wavTts = out.wav_tts;
+        return (wavTts.data as Float32Array).slice(0, samples);
+      } finally {
+        latTensor.dispose?.();
+        wavTts?.dispose?.();
+      }
+    } finally {
+      textIds.dispose?.();
+      textMask.dispose?.();
+      textEmb?.dispose?.();
+      latentMask?.dispose?.();
+      total?.dispose?.();
     }
-    const { wav_tts } = await this.sessions.vocoder.run({ latent: new Tensor("float32", latent, [1, dim, len]) });
-    return (wav_tts.data as Float32Array).slice(0, samples);
   }
 }

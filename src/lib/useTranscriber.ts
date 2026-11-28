@@ -8,7 +8,12 @@ import { decodeWithAudioContext } from "./decodeFallback";
 import { LiveMeter, type AuraLevels } from "../render/aura";
 import { MicError, startMicrophone, type Microphone } from "./microphone";
 import type { Speakers } from "./speakers";
+import { readStorage, writeStorage } from "./storage";
+import { unloadAndTerminate } from "./terminateWorker";
 import type { Translation } from "./translation";
+
+/** Unload and terminate the idle ASR worker after 20s so its WASM/WebGPU memory is reclaimed quickly. */
+const IDLE_MS = 20_000;
 
 export type EngineState =
   | { phase: "idle" }
@@ -88,12 +93,8 @@ const PROVIDER_KEY = "harfiyen.provider";
 const MODEL_KEY = "harfiyen.model";
 
 function loadModel(): ModelId {
-  try {
-    const v = localStorage.getItem(MODEL_KEY);
-    return isModelId(v) ? v : DEFAULT_MODEL;
-  } catch {
-    return DEFAULT_MODEL;
-  }
+  const v = readStorage(MODEL_KEY);
+  return isModelId(v) ? v : DEFAULT_MODEL;
 }
 
 /** True if the model's files and the ONNX runtime are in the cache, so loading costs no download. */
@@ -113,26 +114,67 @@ export async function cachedSpeechModels(): Promise<Set<ModelId>> {
 }
 
 function loadProvider(): ProviderChoice {
-  try {
-    const v = localStorage.getItem(PROVIDER_KEY);
-    return v === "webgpu" || v === "wasm" ? v : "auto";
-  } catch {
-    return "auto";
-  }
+  const v = readStorage(PROVIDER_KEY);
+  return v === "webgpu" || v === "wasm" ? v : "auto";
 }
 
 const GPU_FAILED = "Ekran kartı (WebGPU) hata verdi, işlemci (WASM) kullanılıyor.";
 
-function append(a: Float32Array, b: Float32Array) {
-  if (!b.length) return a;
-  const out = new Float32Array(a.length + b.length);
-  out.set(a);
-  out.set(b, a.length);
-  return out;
+const EMPTY_F32 = new Float32Array(0);
+
+/**
+ * Amortized O(1) growable Float32Array buffer to avoid O(N²) full-array copies on every
+ * 150ms transcription progress tick. `view()` returns a zero-copy subarray whose fresh
+ * wrapper identity still notifies React memoization/effects; `compactAndClear()` trims
+ * excess capacity once the job finishes.
+ */
+class GrowableF32 {
+  private buf: Float32Array = EMPTY_F32;
+  private len = 0;
+
+  reset(initialLength = 0) {
+    this.buf = initialLength > 0 ? new Float32Array(initialLength) : EMPTY_F32;
+    this.len = initialLength;
+  }
+
+  initFrom(src: Float32Array) {
+    if (!src.length) {
+      this.reset(0);
+      return;
+    }
+    this.buf = new Float32Array(src.length);
+    this.buf.set(src);
+    this.len = src.length;
+  }
+
+  append(chunk: Float32Array) {
+    if (!chunk.length) return;
+    const needed = this.len + chunk.length;
+    if (needed > this.buf.length) {
+      const cap = Math.max(256, this.buf.length * 2, needed);
+      const next = new Float32Array(cap);
+      if (this.len > 0) next.set(this.buf.subarray(0, this.len));
+      this.buf = next;
+    }
+    this.buf.set(chunk, this.len);
+    this.len = needed;
+  }
+
+  view(): Float32Array {
+    return this.len === 0 ? EMPTY_F32 : this.buf.subarray(0, this.len);
+  }
+
+  compactAndClear(): Float32Array {
+    const out = this.len === 0 ? EMPTY_F32 : this.buf.slice(0, this.len);
+    this.buf = EMPTY_F32;
+    this.len = 0;
+    return out;
+  }
 }
 
 export function useTranscriber() {
   const workerRef = useRef<Worker | null>(null);
+  const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [engine, setEngine] = useState<EngineState>({ phase: "idle" });
   const engineRef = useRef<EngineState>(engine);
   /** Waiting for the model; each resolves with whether it became ready. */
@@ -156,23 +198,88 @@ export function useTranscriber() {
   const workerModel = useRef<ModelId>(model);
   const cpuReason = useRef<string | undefined>(undefined);
   const onGpuFailure = useRef(() => {});
+  const mic = useRef<Microphone | null>(null);
+  /** A microphone start waiting for the model; bumping the ticket abandons it. */
+  const [liveWaiting, setLiveWaiting] = useState(false);
+  const liveWaitingRef = useRef(false);
+  const liveTicket = useRef(0);
 
-  const update = useCallback((id: number, fn: (j: Job) => Job) => {
-    setJob((j) => {
-      if (!j || j.id !== id) return j;
-      const n = fn(j);
-      jobRef.current = n;
-      return n;
-    });
+  /** Growable buffers backing the currently running job's peaks/bands/loudness. */
+  const bufJobId = useRef<number | null>(null);
+  const peaksBuf = useRef(new GrowableF32());
+  const bandsBuf = useRef(new GrowableF32());
+  const loudnessBuf = useRef(new GrowableF32());
+
+  const clearBuffers = useCallback(() => {
+    bufJobId.current = null;
+    peaksBuf.current.reset(0);
+    bandsBuf.current.reset(0);
+    loudnessBuf.current.reset(0);
   }, []);
 
-  const send = useCallback((m: ToWorker, transfer: Transferable[] = []) => {
-    workerRef.current?.postMessage(m, transfer);
+  const update = useCallback((id: number, fn: (j: Job) => Job) => {
+    const cur = jobRef.current;
+    if (!cur || cur.id !== id) return;
+    const next = fn(cur);
+    jobRef.current = next;
+    setJob(next);
   }, []);
 
   const setEngineState = useCallback((e: EngineState) => {
     engineRef.current = e;
     setEngine(e);
+  }, []);
+
+  const settleReady = useCallback((ok: boolean) => {
+    const waiters = readyWaiters.current;
+    readyWaiters.current = [];
+    waiters.forEach((r) => r(ok));
+  }, []);
+
+  const clearIdle = useCallback(() => {
+    if (idleTimer.current !== null) {
+      clearTimeout(idleTimer.current);
+      idleTimer.current = null;
+    }
+  }, []);
+
+  const isBusy = useCallback(
+    () =>
+      jobRef.current?.status === "running" ||
+      !!mic.current ||
+      liveWaitingRef.current ||
+      punctWaiters.current.size > 0 ||
+      alignWaiters.current.size > 0 ||
+      engineRef.current.phase === "downloading" ||
+      engineRef.current.phase === "compiling",
+    [],
+  );
+
+  /** Gracefully unload ONNX/WebGPU sessions and terminate the ASR worker if idle. */
+  const releaseWorker = useCallback(() => {
+    if (isBusy()) return;
+    clearIdle();
+    const w = workerRef.current;
+    if (!w) return;
+    workerRef.current = null;
+    w.onmessage = null;
+    unloadAndTerminate(w);
+    settleReady(false);
+    setVocals({ phase: "idle" });
+    setEngineState({ phase: "idle" });
+  }, [isBusy, clearIdle, settleReady, setEngineState]);
+
+  const armIdle = useCallback(() => {
+    clearIdle();
+    if (!workerRef.current || isBusy()) return;
+    idleTimer.current = setTimeout(() => {
+      idleTimer.current = null;
+      releaseWorker();
+    }, IDLE_MS);
+  }, [clearIdle, isBusy, releaseWorker]);
+
+  const sendIfAlive = useCallback((m: ToWorker, transfer: Transferable[] = []) => {
+    workerRef.current?.postMessage(m, transfer);
   }, []);
 
   /** Resolves once the model is ready (true) or failed to load (false). */
@@ -187,49 +294,69 @@ export function useTranscriber() {
   const spawn = useCallback(() => {
     const w = new Worker(new URL("../worker/asr.worker.ts", import.meta.url), { type: "module" });
     workerRef.current = w;
-    const settle = (ok: boolean) => {
-      const waiters = readyWaiters.current;
-      readyWaiters.current = [];
-      waiters.forEach((r) => r(ok));
-    };
     w.onmessage = async (ev: MessageEvent<FromWorker>) => {
       // A replaced worker may still have messages in flight.
       if (workerRef.current !== w) return;
       const m = ev.data;
       switch (m.type) {
         case "download":
+          clearIdle();
           setEngineState({ phase: "downloading", loaded: m.loaded, total: m.total, fromCache: m.fromCache });
           break;
         case "compiling":
+          clearIdle();
           setEngineState({ phase: "compiling" });
           break;
         case "ready":
           console.debug(`[harfiyen] encoder on ${m.provider}${m.gpu ? `, ${m.gpu}` : ""}`);
           setEngineState({ phase: "ready", provider: m.provider, gpu: m.gpu, fallbackReason: m.fallbackReason });
-          settle(true);
+          settleReady(true);
+          armIdle();
           break;
         case "meta":
           update(m.jobId, (j) => ({ ...j, duration: m.duration }));
           break;
-        case "progress":
+        case "progress": {
+          if (bufJobId.current === m.jobId) {
+            peaksBuf.current.append(m.peaks);
+            bandsBuf.current.append(m.bands);
+            loudnessBuf.current.append(m.loudness);
+          }
+          const peaks = bufJobId.current === m.jobId ? peaksBuf.current.view() : null;
+          const bands = bufJobId.current === m.jobId ? bandsBuf.current.view() : null;
+          const loudness = bufJobId.current === m.jobId ? loudnessBuf.current.view() : null;
           update(m.jobId, (j) => ({
             ...j,
             decoded: m.decoded,
             words: m.committed.length ? j.words.concat(m.committed) : j.words,
             tentative: m.tentative,
-            peaks: append(j.peaks, m.peaks),
-            bands: append(j.bands, m.bands),
-            loudness: append(j.loudness, m.loudness),
+            peaks: peaks ?? j.peaks,
+            bands: bands ?? j.bands,
+            loudness: loudness ?? j.loudness,
             speed: m.speed,
             ...(m.lang && { detectedLang: m.lang }),
           }));
           break;
+        }
         case "done": {
           const t = m.timing;
           console.debug(
             `[harfiyen] ${m.decoded.toFixed(1)} s audio in ${m.elapsed.toFixed(2)} s; ` +
               `encoder ${(t.encoder / t.chunks).toFixed(1)} ms/chunk, search ${(t.search / t.chunks).toFixed(1)} ms/chunk, ${t.chunks} chunks`,
           );
+          let peaks: Float32Array | null = null;
+          let bands: Float32Array | null = null;
+          let loudness: Float32Array | null = null;
+          if (bufJobId.current === m.jobId) {
+            const tailPeaks = (m as { peaks?: Float32Array }).peaks;
+            if (tailPeaks?.length) peaksBuf.current.append(tailPeaks);
+            bandsBuf.current.append(m.bands);
+            loudnessBuf.current.append(m.loudness);
+            peaks = peaksBuf.current.compactAndClear();
+            bands = bandsBuf.current.compactAndClear();
+            loudness = loudnessBuf.current.compactAndClear();
+            bufJobId.current = null;
+          }
           update(m.jobId, (j) => ({
             ...j,
             status: "done",
@@ -237,16 +364,36 @@ export function useTranscriber() {
             words: j.words.concat(m.committed),
             tentative: [],
             elapsed: m.elapsed,
-            bands: append(j.bands, m.bands),
-            loudness: append(j.loudness, m.loudness),
+            peaks: peaks ?? j.peaks,
+            bands: bands ?? j.bands,
+            loudness: loudness ?? j.loudness,
             speed: m.decoded / m.elapsed,
             ...(m.lang && { detectedLang: m.lang }),
           }));
+          armIdle();
           break;
         }
-        case "cancelled":
-          update(m.jobId, (j) => ({ ...j, status: "cancelled", tentative: [] }));
+        case "cancelled": {
+          let peaks: Float32Array | null = null;
+          let bands: Float32Array | null = null;
+          let loudness: Float32Array | null = null;
+          if (bufJobId.current === m.jobId) {
+            peaks = peaksBuf.current.compactAndClear();
+            bands = bandsBuf.current.compactAndClear();
+            loudness = loudnessBuf.current.compactAndClear();
+            bufJobId.current = null;
+          }
+          update(m.jobId, (j) => ({
+            ...j,
+            status: "cancelled",
+            tentative: [],
+            peaks: peaks ?? j.peaks,
+            bands: bands ?? j.bands,
+            loudness: loudness ?? j.loudness,
+          }));
+          armIdle();
           break;
+        }
         case "vocals-progress":
           setVocals({ phase: "download", loaded: m.loaded, total: m.total, fromCache: m.fromCache });
           break;
@@ -260,6 +407,7 @@ export function useTranscriber() {
           setPunct({ phase: "idle" });
           punctWaiters.current.get(m.id)?.resolve(m.words);
           punctWaiters.current.delete(m.id);
+          armIdle();
           break;
         case "align-progress":
           setAligning({ done: m.done, total: m.total });
@@ -268,16 +416,19 @@ export function useTranscriber() {
           setAligning(null);
           alignWaiters.current.get(m.id)?.resolve(m.spans);
           alignWaiters.current.delete(m.id);
+          armIdle();
           break;
         case "align-error":
           setAligning(null);
           alignWaiters.current.get(m.id)?.reject(new Error(m.message));
           alignWaiters.current.delete(m.id);
+          armIdle();
           break;
         case "punct-error":
           setPunct({ phase: "error", message: m.message });
           punctWaiters.current.get(m.id)?.reject(new Error(m.message));
           punctWaiters.current.delete(m.id);
+          armIdle();
           break;
         case "error": {
           if (m.code === "gpu") {
@@ -286,7 +437,8 @@ export function useTranscriber() {
           }
           if (m.jobId === null) {
             setEngineState({ phase: "error", message: m.message });
-            settle(false);
+            settleReady(false);
+            armIdle();
             break;
           }
           const j = jobRef.current;
@@ -294,7 +446,8 @@ export function useTranscriber() {
             // Let the browser's media stack decode the whole file instead.
             try {
               const pcm = await decodeWithAudioContext(j.file);
-              send(
+              if (workerRef.current !== w || jobRef.current?.id !== j.id || jobRef.current.status !== "running") break;
+              w.postMessage(
                 {
                   type: "transcribe-pcm",
                   jobId: j.id,
@@ -303,33 +456,66 @@ export function useTranscriber() {
                   options: j.options,
                   startAt: j.startAt,
                   endAt: j.range?.end,
-                },
+                } satisfies ToWorker,
                 [pcm.buffer],
               );
               break;
             } catch {
+              if (bufJobId.current === m.jobId) clearBuffers();
               update(m.jobId, (x) => ({
                 ...x,
                 status: "error",
                 error: "Bu dosyanın sesi tarayıcıda çözülemedi. MP4, WebM, MP3, M4A veya WAV olarak kaydedip yeniden dene.",
               }));
+              armIdle();
               break;
             }
           }
+          if (bufJobId.current === m.jobId) clearBuffers();
           update(m.jobId, (x) => ({ ...x, status: "error", error: m.message }));
+          armIdle();
           break;
         }
       }
     };
-  }, [send, update, setEngineState]);
+    return w;
+  }, [clearIdle, armIdle, update, setEngineState, settleReady, clearBuffers]);
 
-  useEffect(() => {
-    spawn();
-    return () => {
-      workerRef.current?.terminate();
+  const ensureWorker = useCallback(() => {
+    clearIdle();
+    return workerRef.current ?? spawn();
+  }, [clearIdle, spawn]);
+
+  const send = useCallback(
+    (m: ToWorker, transfer: Transferable[] = []) => {
+      ensureWorker().postMessage(m, transfer);
+    },
+    [ensureWorker],
+  );
+
+  // Release the worker and any live microphone on unmount (including StrictMode cleanup).
+  useEffect(
+    () => () => {
+      liveTicket.current++;
+      liveWaitingRef.current = false;
+      void mic.current?.stop();
+      mic.current = null;
+      clearIdle();
+      clearBuffers();
+      settleReady(false);
+      for (const w of punctWaiters.current.values()) w.reject(new Error("Yarıda kaldı"));
+      punctWaiters.current.clear();
+      for (const w of alignWaiters.current.values()) w.reject(new Error("Yarıda kaldı"));
+      alignWaiters.current.clear();
+      const w = workerRef.current;
       workerRef.current = null;
-    };
-  }, [spawn]);
+      if (w) {
+        w.onmessage = null;
+        unloadAndTerminate(w);
+      }
+    },
+    [clearIdle, clearBuffers, settleReady],
+  );
 
   /**
    * Replace the worker. The wasm runtime fixes its thread count when it
@@ -338,19 +524,26 @@ export function useTranscriber() {
    */
   const restartWorker = useCallback(
     (p: ProviderChoice, reason?: string) => {
-      workerRef.current?.terminate();
+      clearIdle();
+      const w = workerRef.current;
+      workerRef.current = null;
+      if (w) {
+        w.onmessage = null;
+        unloadAndTerminate(w);
+      }
       workerProvider.current = p;
       cpuReason.current = reason;
+      settleReady(false);
       for (const w of punctWaiters.current.values()) w.reject(new Error("Yarıda kaldı"));
       punctWaiters.current.clear();
       setPunct({ phase: "idle" });
       for (const w of alignWaiters.current.values()) w.reject(new Error("Yarıda kaldı"));
       alignWaiters.current.clear();
       setAligning(null);
+      setVocals({ phase: "idle" });
       setEngineState({ phase: "idle" });
-      spawn();
     },
-    [spawn, setEngineState],
+    [clearIdle, settleReady, setEngineState],
   );
 
   const prepare = useCallback(() => {
@@ -360,32 +553,27 @@ export function useTranscriber() {
     if (e.phase === "error") setEngineState({ phase: "idle" });
   }, [send, setEngineState]);
 
-  const mic = useRef<Microphone | null>(null);
-
-  /** A microphone start waiting for the model; bumping the ticket abandons it. */
-  const [liveWaiting, setLiveWaiting] = useState(false);
-  const liveTicket = useRef(0);
   const cancelLiveWait = useCallback(() => {
     liveTicket.current++;
+    liveWaitingRef.current = false;
     setLiveWaiting(false);
   }, []);
 
   /** Stop whatever runs now: a recording, or the wait for one. */
   const stopOthers = useCallback(() => {
     const prev = jobRef.current;
-    if (prev?.status === "running") send({ type: "cancel", jobId: prev.id });
+    if (prev?.status === "running") sendIfAlive({ type: "cancel", jobId: prev.id });
     // Opening a file while recording (or waiting to record) ends the recording.
     cancelLiveWait();
     void mic.current?.stop();
     mic.current = null;
-  }, [send, cancelLiveWait]);
+  }, [sendIfAlive, cancelLiveWait]);
 
   /** Open a file to play, frame and trim; it is transcribed only on `transcribe`. */
   const open = useCallback(
     (file: File, options: DecodeOptions) => {
       stopOthers();
-      // The model loads meanwhile, so "Yazıya dök" starts at once.
-      prepare();
+      clearBuffers();
       const j: Job = {
         id: nextId.current++,
         file,
@@ -398,17 +586,18 @@ export function useTranscriber() {
         decoded: 0,
         words: [],
         tentative: [],
-        peaks: new Float32Array(0),
-        bands: new Float32Array(0),
-        loudness: new Float32Array(0),
+        peaks: EMPTY_F32,
+        bands: EMPTY_F32,
+        loudness: EMPTY_F32,
         speed: 0,
         elapsed: null,
         error: null,
       };
       jobRef.current = j;
       setJob(j);
+      armIdle();
     },
-    [prepare, stopOthers],
+    [stopOthers, clearBuffers, armIdle],
   );
 
   /**
@@ -424,6 +613,10 @@ export function useTranscriber() {
       prepare();
       const at = range?.start ?? 0;
       const bands = Math.floor(at * BAND_RATE);
+      bufJobId.current = prev.id;
+      peaksBuf.current.reset(Math.floor(at / PEAK_STEP));
+      bandsBuf.current.reset(bands * 3);
+      loudnessBuf.current.reset(bands);
       const j: Job = {
         ...prev,
         model: workerModel.current,
@@ -434,9 +627,9 @@ export function useTranscriber() {
         decoded: at,
         words: [],
         tentative: [],
-        peaks: new Float32Array(Math.floor(at / PEAK_STEP)),
-        bands: new Float32Array(bands * 3),
-        loudness: new Float32Array(bands),
+        peaks: peaksBuf.current.view(),
+        bands: bandsBuf.current.view(),
+        loudness: loudnessBuf.current.view(),
         speed: 0,
         elapsed: null,
         error: null,
@@ -460,7 +653,7 @@ export function useTranscriber() {
     (
       p: Pick<
         Job,
-                | "file"
+        | "file"
         | "model"
         | "imported"
         | "options"
@@ -475,11 +668,8 @@ export function useTranscriber() {
         | "detectedLang"
       > & { stoppedAt?: number | null },
     ) => {
-      const prev = jobRef.current;
-      if (prev?.status === "running") send({ type: "cancel", jobId: prev.id });
-      cancelLiveWait();
-      void mic.current?.stop();
-      mic.current = null;
+      stopOthers();
+      clearBuffers();
       const { stoppedAt, ...rest } = p;
       // Only a sane position counts (project files can be edited by hand).
       const stopped = typeof stoppedAt === "number" && stoppedAt >= 0;
@@ -498,9 +688,10 @@ export function useTranscriber() {
       };
       jobRef.current = j;
       setJob(j);
+      armIdle();
       return j.id;
     },
-    [send, cancelLiveWait],
+    [stopOthers, clearBuffers, armIdle],
   );
 
   /** Give a loaded job its media. */
@@ -537,28 +728,45 @@ export function useTranscriber() {
   const startLive = useCallback(
     async (options: DecodeOptions) => {
       const prev = jobRef.current;
-      if (prev?.status === "running") send({ type: "cancel", jobId: prev.id });
+      if (prev?.status === "running") sendIfAlive({ type: "cancel", jobId: prev.id });
+      void mic.current?.stop();
+      mic.current = null;
       prepare();
       // Open the microphone only once the model is ready: speech captured
       // before that would pile up unseen and arrive as one late burst.
       const ticket = ++liveTicket.current;
       if (engineRef.current.phase !== "ready") {
+        liveWaitingRef.current = true;
         setLiveWaiting(true);
         const ok = await engineReady();
         if (ticket !== liveTicket.current) return;
+        liveWaitingRef.current = false;
         setLiveWaiting(false);
         if (!ok) return; // The status bar shows why.
       }
       const id = nextId.current++;
       let meter: LiveMeter | null = null;
+      let active = true;
       const m = await startMicrophone((pcm) => {
+        if (!active) return;
         meter?.push(pcm);
-        send({ type: "live-audio", jobId: id, pcm }, [pcm.buffer]);
+        sendIfAlive({ type: "live-audio", jobId: id, pcm }, [pcm.buffer]);
       });
+      // Cancelled, superseded, or unmounted while the permission prompt / worklet setup was pending.
+      if (ticket !== liveTicket.current) {
+        active = false;
+        void m.stop();
+        armIdle();
+        return;
+      }
       meter = new LiveMeter(m.sampleRate);
       liveMeter.current = meter;
       liveLevels.current = meter.levels;
       mic.current = m;
+      bufJobId.current = id;
+      peaksBuf.current.reset(0);
+      bandsBuf.current.reset(0);
+      loudnessBuf.current.reset(0);
       const j: Job = {
         id,
         file: null,
@@ -571,9 +779,9 @@ export function useTranscriber() {
         decoded: 0,
         words: [],
         tentative: [],
-        peaks: new Float32Array(0),
-        bands: new Float32Array(0),
-        loudness: new Float32Array(0),
+        peaks: EMPTY_F32,
+        bands: EMPTY_F32,
+        loudness: EMPTY_F32,
         speed: 0,
         elapsed: null,
         error: null,
@@ -582,7 +790,7 @@ export function useTranscriber() {
       setJob(j);
       send({ type: "live-start", jobId: id, sampleRate: m.sampleRate, options });
     },
-    [prepare, send, engineReady],
+    [prepare, send, sendIfAlive, engineReady, armIdle],
   );
 
   /** Stop the microphone; the recording becomes the job's file. */
@@ -594,27 +802,27 @@ export function useTranscriber() {
     mic.current = null;
     liveLevels.current = null;
     liveMeter.current = null;
-    send({ type: "live-stop", jobId: j.id });
+    sendIfAlive({ type: "live-stop", jobId: j.id });
     update(j.id, (x) => ({ ...x, recording: false }));
     const file = await m.stop();
     update(j.id, (x) => ({ ...x, file, duration: x.duration ?? x.decoded }));
-  }, [send, update, cancelLiveWait]);
+    armIdle();
+  }, [sendIfAlive, update, cancelLiveWait, armIdle]);
 
   const cancel = useCallback(() => {
     cancelLiveWait();
     const j = jobRef.current;
     if (j?.live && j.recording) void stopLive();
-    else if (j?.status === "running") send({ type: "cancel", jobId: j.id });
-  }, [send, stopLive, cancelLiveWait]);
+    else if (j?.status === "running") sendIfAlive({ type: "cancel", jobId: j.id });
+  }, [sendIfAlive, stopLive, cancelLiveWait]);
 
   const clear = useCallback(() => {
     cancel();
+    clearBuffers();
     jobRef.current = null;
     setJob(null);
-  }, [cancel]);
-
-  // Release the microphone if the page goes away mid-recording.
-  useEffect(() => () => void mic.current?.stop(), []);
+    armIdle();
+  }, [cancel, clearBuffers, armIdle]);
 
   /** Punctuate and true-case plain words; resolves with one written word per input word. */
   const punctuate = useCallback(
@@ -678,12 +886,16 @@ export function useTranscriber() {
       const message = `Ekran kartı hata verdi. ${m.name} işlemcide çalışmaz; Seda ile deneyebilirsin.`;
       restartWorker(workerProvider.current);
       setEngineState({ phase: "error", message });
-      if (j?.status === "running") update(j.id, (x) => ({ ...x, status: "error", tentative: [], error: message }));
+      if (j?.status === "running") {
+        clearBuffers();
+        update(j.id, (x) => ({ ...x, status: "error", tentative: [], error: message }));
+      }
       return;
     }
     restartWorker("wasm", GPU_FAILED);
     if (j?.status === "running" && j.live) {
       void stopLive();
+      clearBuffers();
       update(j.id, (x) => ({
         ...x,
         status: "error",
@@ -694,44 +906,28 @@ export function useTranscriber() {
       transcribe(j.options, j.range);
       return;
     }
-    prepare();
   };
 
-  /** Choose where the model runs; reloads it (from the cache) if already loaded. */
+  /** Choose where the model runs; loaded lazily on the next transcription. */
   const setProvider = useCallback(
     (p: ProviderChoice) => {
-      try {
-        localStorage.setItem(PROVIDER_KEY, p);
-      } catch {
-        // Not remembered, still used for this visit.
-      }
+      writeStorage(PROVIDER_KEY, p);
       setProviderState(p);
-      const was = engineRef.current.phase;
       restartWorker(p);
-      if (was !== "idle") prepare();
     },
-    [restartWorker, prepare],
+    [restartWorker],
   );
 
-  /**
-   * Choose the speech model; the next transcription uses it. Loads it right
-   * away only if it was loaded before and costs no download.
-   */
+  /** Choose the speech model; loaded lazily on the next transcription. */
   const setModel = useCallback(
     (m: ModelId) => {
-      try {
-        localStorage.setItem(MODEL_KEY, m);
-      } catch {
-        // Not remembered, still used for this visit.
-      }
+      writeStorage(MODEL_KEY, m);
       setModelState(m);
       workerModel.current = m;
-      const was = engineRef.current.phase;
       // Back to the user's provider choice: a CPU fallback was for the old model.
       restartWorker(provider);
-      if (was !== "idle") void modelIsCached(m).then((yes) => yes && workerModel.current === m && prepare());
     },
-    [restartWorker, prepare, provider],
+    [restartWorker, provider],
   );
 
   /**
@@ -740,32 +936,69 @@ export function useTranscriber() {
    * have read a little further than it wrote. The model that wrote the
    * job writes the rest, so the selected model switches back to it if needed.
    */
-  const resume = useCallback((trim?: TimeRange) => {
-    const j = jobRef.current;
-    if (!canResume(j)) return;
-    // A project opened again has its range from the page (the trim), not from the job.
-    const range = j.range ?? trim;
-    if (workerModel.current !== j.model) setModel(j.model);
-    prepare();
-    const at = j.decoded;
-    const bands = Math.floor(at * BAND_RATE);
-    update(j.id, (x) => ({
-      ...x,
-      status: "running",
-      startAt: at,
-      range,
-      error: null,
-      tentative: [],
-      speed: 0,
-      elapsed: null,
-      peaks: x.peaks.slice(0, Math.floor(at / PEAK_STEP)),
-      bands: x.bands.slice(0, bands * 3),
-      loudness: x.loudness.slice(0, bands),
-    }));
-    send({ type: "transcribe", jobId: j.id, file: j.file, options: j.options, startAt: at, endAt: range?.end });
-  }, [prepare, send, update, setModel]);
+  const resume = useCallback(
+    (trim?: TimeRange) => {
+      const j = jobRef.current;
+      if (!canResume(j)) return;
+      // A project opened again has its range from the page (the trim), not from the job.
+      const range = j.range ?? trim;
+      if (workerModel.current !== j.model) setModel(j.model);
+      prepare();
+      const at = j.decoded;
+      const bands = Math.floor(at * BAND_RATE);
+      bufJobId.current = j.id;
+      peaksBuf.current.initFrom(j.peaks.subarray(0, Math.floor(at / PEAK_STEP)));
+      bandsBuf.current.initFrom(j.bands.subarray(0, bands * 3));
+      loudnessBuf.current.initFrom(j.loudness.subarray(0, bands));
+      update(j.id, (x) => ({
+        ...x,
+        status: "running",
+        startAt: at,
+        range,
+        error: null,
+        tentative: [],
+        speed: 0,
+        elapsed: null,
+        peaks: peaksBuf.current.view(),
+        bands: bandsBuf.current.view(),
+        loudness: loudnessBuf.current.view(),
+      }));
+      send({ type: "transcribe", jobId: j.id, file: j.file, options: j.options, startAt: at, endAt: range?.end });
+    },
+    [prepare, send, update, setModel],
+  );
 
-  return { engine, job, liveWaiting, provider, setProvider, model, setModel, prepare, open, transcribe, load, attach, setSpoken, startLive, stopLive, cancel, resume, clear, setWords, setTranslation, setSpeakers, liveLevels, liveMeter, punctuate, punct, alignAudio, aligning, vocals };
+  return {
+    engine,
+    job,
+    liveWaiting,
+    provider,
+    setProvider,
+    model,
+    setModel,
+    prepare,
+    releaseWorker,
+    open,
+    transcribe,
+    load,
+    attach,
+    setSpoken,
+    startLive,
+    stopLive,
+    cancel,
+    resume,
+    clear,
+    setWords,
+    setTranslation,
+    setSpeakers,
+    liveLevels,
+    liveMeter,
+    punctuate,
+    punct,
+    alignAudio,
+    aligning,
+    vocals,
+  };
 }
 
 export { MicError };

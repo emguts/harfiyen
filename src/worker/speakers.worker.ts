@@ -6,11 +6,11 @@ import { ALL_FORMATS, AudioSampleSink, BlobSource, Input } from "mediabunny";
 import * as ort from "onnxruntime-web/webgpu";
 import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url";
 import ortMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url";
-import { diarize, Features, SpeakerEmbedder } from "../diarize";
+import { diarizeStream, SpeakerEmbedder } from "../diarize";
 import type { Word } from "../engine";
 import type { Ort } from "../engine/models";
 import { packFileUrl, SPEAKER_PACK } from "../models";
-import { fetchAll, fetchManifest } from "./modelStore";
+import { createBatchFetcher, fetchManifest } from "./modelStore";
 import { pcmChunks } from "./pcm";
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -30,7 +30,8 @@ export type ToSpeakers =
       words: Word[];
       speakers?: number;
     }
-  | { type: "cancel"; jobId: number };
+  | { type: "cancel"; jobId: number }
+  | { type: "unload" };
 
 export type FromSpeakers =
   | { type: "download"; jobId: number; loaded: number; total: number }
@@ -38,12 +39,14 @@ export type FromSpeakers =
   /** A speaker per word, 0, 1, ... in the order they first speak. */
   | { type: "done"; jobId: number; labels: number[]; elapsed: number }
   | { type: "cancelled"; jobId: number }
-  | { type: "error"; jobId: number; message: string; undecodable?: boolean };
+  | { type: "error"; jobId: number; message: string; undecodable?: boolean }
+  | { type: "unloaded" };
 
 /** Approximate; the real size is settled once the download finishes. */
 const ORT_WASM_SIZE = 26_800_000;
 
 const post = (m: FromSpeakers) => self.postMessage(m);
+const activeJobs = new Set<number>();
 const cancelled = new Set<number>();
 let embedder: Promise<SpeakerEmbedder> | null = null;
 let queue: Promise<void> = Promise.resolve();
@@ -55,13 +58,12 @@ async function load(jobId: number): Promise<SpeakerEmbedder> {
     packFileUrl(SPEAKER_PACK, SPEAKER_PACK.manifest),
   );
   if (!cfg) throw new Error("Konuşmacı modeli bulunamadı. Önce `npm run models` çalıştırılmalı.");
-  const [model, wasm] = await fetchAll(
-    [
-      ...SPEAKER_PACK.files.map((f) => ({ url: packFileUrl(SPEAKER_PACK, f), size: cfg.files[f] })),
-      { url: ortWasmUrl, size: ORT_WASM_SIZE, approx: true },
-    ],
-    (loaded, total) => post({ type: "download", jobId, loaded, total }),
-  );
+  const reqs = [
+    ...SPEAKER_PACK.files.map((f) => ({ url: packFileUrl(SPEAKER_PACK, f), size: cfg.files[f] })),
+    { url: ortWasmUrl, size: ORT_WASM_SIZE, approx: true },
+  ];
+  const batch = createBatchFetcher(reqs, (loaded, total) => post({ type: "download", jobId, loaded, total }));
+  const wasm = await batch.get(SPEAKER_PACK.files.length);
   ort.env.wasm.wasmBinary = wasm.buffer as ArrayBuffer;
   // See asr.worker.ts: wasm threads load this script, not the worker bundle.
   if (import.meta.env.PROD) ort.env.wasm.wasmPaths = { mjs: new URL(ortMjsUrl, self.location.href) };
@@ -69,7 +71,10 @@ async function load(jobId: number): Promise<SpeakerEmbedder> {
     ? Math.max(1, Math.min(4, Math.ceil((navigator.hardwareConcurrency || 2) / 2)))
     : 1;
   ort.env.logLevel = "error";
-  return SpeakerEmbedder.create(ort as unknown as Ort, model);
+  const emb = await SpeakerEmbedder.create(ort as unknown as Ort, await batch.get(0));
+  batch.finish();
+  ort.env.wasm.wasmBinary = undefined;
+  return emb;
 }
 
 function getEmbedder(jobId: number) {
@@ -80,9 +85,31 @@ function getEmbedder(jobId: number) {
   return embedder;
 }
 
-/** Fbank frames of start..end of the file. */
-async function readFile(jobId: number, file: File, start: number, end: number): Promise<Features | null> {
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+/** Yields slices of a pre-decoded 16 kHz mono Float32Array in small pieces. */
+function* slicePcm(pcm: Float32Array, start: number, end: number): Generator<Float32Array> {
+  const from = Math.max(0, Math.round(start * 16000));
+  const to = Math.min(pcm.length, Math.round(end * 16000));
+  const step = 16000 * 2;
+  for (let i = from; i < to; i += step) yield pcm.subarray(i, Math.min(to, i + step));
+}
+
+async function run(m: Extract<ToSpeakers, { type: "diarize" }>) {
+  const started = performance.now();
+  const model = await getEmbedder(m.jobId);
+  if (cancelled.has(m.jobId)) return post({ type: "cancelled", jobId: m.jobId });
+
+  if (m.pcm) {
+    const labels = await diarizeStream(model, slicePcm(m.pcm, m.start, m.end), m.start, m.words, {
+      speakers: m.speakers,
+      onProgress: (done) => post({ type: "progress", jobId: m.jobId, phase: "compare", done }),
+      isCancelled: () => cancelled.has(m.jobId),
+    });
+    if (!labels) return post({ type: "cancelled", jobId: m.jobId });
+    post({ type: "done", jobId: m.jobId, labels, elapsed: (performance.now() - started) / 1000 });
+    return;
+  }
+
+  const input = new Input({ source: new BlobSource(m.file!), formats: ALL_FORMATS });
   try {
     let track;
     try {
@@ -92,52 +119,42 @@ async function readFile(jobId: number, file: File, start: number, end: number): 
     }
     if (!track) throw new Error("Bu dosyada ses kanalı yok.");
     if (!(await track.canDecode())) throw new Undecodable();
-    const audio = new Features();
-    let read = 0;
-    let shown = 0;
-    for await (const pcm of pcmChunks(new AudioSampleSink(track), track.sampleRate, start, end)) {
-      if (cancelled.has(jobId)) return null;
-      audio.push(pcm);
-      read += pcm.length / 16000;
-      if (read - shown > 5) {
-        shown = read;
-        post({ type: "progress", jobId, phase: "read", done: Math.min(1, read / (end - start)) });
-      }
-    }
-    return audio.finish();
+    post({ type: "progress", jobId: m.jobId, phase: "read", done: 0 });
+    const labels = await diarizeStream(
+      model,
+      pcmChunks(new AudioSampleSink(track), track.sampleRate, m.start, m.end),
+      m.start,
+      m.words,
+      {
+        speakers: m.speakers,
+        onProgress: (done) => post({ type: "progress", jobId: m.jobId, phase: "compare", done }),
+        isCancelled: () => cancelled.has(m.jobId),
+      },
+    );
+    if (!labels) return post({ type: "cancelled", jobId: m.jobId });
+    post({ type: "done", jobId: m.jobId, labels, elapsed: (performance.now() - started) / 1000 });
   } finally {
     input.dispose();
   }
 }
 
-async function run(m: Extract<ToSpeakers, { type: "diarize" }>) {
-  const started = performance.now();
-  const model = getEmbedder(m.jobId);
-  let audio: Features | null;
-  if (m.pcm) {
-    audio = new Features();
-    audio.push(m.pcm.subarray(Math.round(m.start * 16000), Math.round(m.end * 16000)));
-    audio.finish();
-  } else {
-    post({ type: "progress", jobId: m.jobId, phase: "read", done: 0 });
-    audio = await readFile(m.jobId, m.file!, m.start, m.end);
-  }
-  if (!audio) return post({ type: "cancelled", jobId: m.jobId });
-  const labels = await diarize(await model, audio, m.start, m.words, {
-    speakers: m.speakers,
-    onProgress: (done) => post({ type: "progress", jobId: m.jobId, phase: "compare", done }),
-    isCancelled: () => cancelled.has(m.jobId),
-  });
-  if (!labels) return post({ type: "cancelled", jobId: m.jobId });
-  post({ type: "done", jobId: m.jobId, labels, elapsed: (performance.now() - started) / 1000 });
-}
-
 self.onmessage = (ev: MessageEvent<ToSpeakers>) => {
   const m = ev.data;
   if (m.type === "cancel") {
-    cancelled.add(m.jobId);
+    if (activeJobs.has(m.jobId)) cancelled.add(m.jobId);
     return;
   }
+  if (m.type === "unload") {
+    for (const id of activeJobs) cancelled.add(id);
+    queue = queue.then(async () => {
+      const p = embedder;
+      embedder = null;
+      if (p) await p.then((e) => e.release()).catch(() => {});
+      post({ type: "unloaded" });
+    });
+    return;
+  }
+  activeJobs.add(m.jobId);
   // One job at a time: a new one waits for the cancelled one to stop.
   queue = queue.then(() =>
     run(m)
@@ -149,6 +166,9 @@ self.onmessage = (ev: MessageEvent<ToSpeakers>) => {
           ...(e instanceof Undecodable && { undecodable: true }),
         }),
       )
-      .finally(() => cancelled.delete(m.jobId)),
+      .finally(() => {
+        activeJobs.delete(m.jobId);
+        cancelled.delete(m.jobId);
+      }),
   );
 };

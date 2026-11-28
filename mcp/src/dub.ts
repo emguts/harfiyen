@@ -13,6 +13,7 @@ import { langName } from "../../src/lib/lang";
 import { splitSentences } from "../../src/lib/translation";
 import { dubSlice, type DubClip } from "../../src/tts/dub";
 import { RATE, speaker, VOICE_INFO, type Speaker, type Voice } from "./voices";
+import { throwIfCancelled } from "./jobs";
 import type { Progress } from "./pipeline";
 
 export interface DubLine {
@@ -139,6 +140,7 @@ export async function placeLines(
   const timed = end > 0;
   let free = minStart; // where the previous clip ends
   for (let i = 0; i < lines.length; i++) {
+    throwIfCancelled();
     progress(i / lines.length, `seslendiriliyor ${i + 1}/${lines.length}`);
     const line = lines[i];
     const { v: voice, sp, maxSpeed, lead } = await reader(i);
@@ -158,6 +160,7 @@ export async function placeLines(
     const room = next - start;
     let speed = 1;
     if (seconds > room && room > 0) {
+      throwIfCancelled();
       speed = Math.min(maxSpeed, seconds / room);
       audio = await speak(sp, line.text, voice, speed);
     }
@@ -187,6 +190,7 @@ export async function placeLines(
     let over = fit();
     // No pause left: the lines before the end read faster too, as far as the model allows, from the last back.
     for (let k = last; k >= 0 && over > 0.05; k--) {
+      throwIfCancelled();
       const m = made[k];
       if (lines[m.line].start < end - TAIL) break;
       const { v: voice, sp, maxSpeed } = await reader(m.line);

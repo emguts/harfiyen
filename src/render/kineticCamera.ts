@@ -140,9 +140,9 @@ function breakLines(items: CamItem[], maxChars: number): CamItem[][] {
 /** Sets the first n items of a line across the block, centred, no taller than MAX_LINE_H. */
 function setLine(items: CamItem[], n: number, cap: number): LineLayout {
   const shown = items.slice(0, n);
-  const natural = shown.reduce((a, it) => a + it.w, 0) + WORD_GAP * (n - 1);
+  const natural = Math.max(1, shown.reduce((a, it) => a + it.w, 0) + WORD_GAP * (n - 1));
   const fmax = Math.max(...shown.map((it) => (it.tag ? 0 : it.f)), 0.6);
-  const s = Math.min(BLOCK_W / natural, (BLOCK_W * MAX_LINE_H) / (cap * fmax));
+  const s = Math.min(BLOCK_W / natural, (BLOCK_W * MAX_LINE_H) / Math.max(1, cap * fmax));
   let x = (BLOCK_W - natural * s) / 2;
   const xs = shown.map((it) => {
     const at = x;
@@ -191,12 +191,14 @@ export function buildCameraWorld(
   screenW: number,
   screenH: number,
 ): CamWorld {
-  const cap = measure.cap;
+  const cap = Math.max(1, measure.cap);
+  if (!groups.length) return { blocks: [], moves: [], capRef: cap };
   const stops = STOP[lang.split("-")[0]] ?? new Set<string>();
   const maxChars = screenW < screenH ? 10 : 13;
   const blocks: CamBlock[] = [];
 
   groups.forEach((g, gi) => {
+    if (!g.words.length) return;
     const items: CamItem[] = g.words.map((word) => {
       const text = upper(word.text);
       const stop = stops.has(bare(word.text, lang));
@@ -207,7 +209,7 @@ export function buildCameraWorld(
       // A small word heading a line stands sideways, as tall as the line's capitals.
       if (its.length > 1 && its[0].stop) {
         const t = its[0];
-        const len = measure.width(t.text);
+        const len = Math.max(1, measure.width(t.text));
         t.tag = true;
         t.f = Math.min(0.85, (0.95 * cap) / len);
         t.w = cap * t.f * 1.15;
@@ -218,13 +220,13 @@ export function buildCameraWorld(
     const camLines: CamLine[] = lines.map((its) => {
       const layouts = its.map((_, i) => setLine(its, i + 1, cap));
       // A sideways word alone would be set as large as a line can be: it waits at the size the next word gives it.
-      if (its[0].tag) layouts[0] = { s: layouts[1].s, xs: [layouts[1].xs[0]], h: layouts[1].h };
+      if (its[0].tag && layouts.length > 1) layouts[0] = { s: layouts[1].s, xs: [layouts[1].xs[0]], h: layouts[1].h };
       const line = { items: its, layouts, top };
       top += layouts[layouts.length - 1].h + lineGap(layouts[layouts.length - 1].h);
       return line;
     });
     const last = camLines[camLines.length - 1];
-    const height = last.top + last.layouts[last.layouts.length - 1].h;
+    const height = Math.max(1, last.top + last.layouts[last.layouts.length - 1].h);
 
     // Two phrases one way, the next two turned 90°: the camera turns with them.
     const angle = Math.floor(gi / 2) % 2 === 0 ? 0 : -Math.PI / 2;
@@ -311,7 +313,7 @@ function lerpState(a: CamState, b: CamState, e: number): CamState {
 }
 
 function stateOf(m: CamMove, t: number): CamState {
-  const p = clamp01((t - m.start) / m.dur);
+  const p = m.dur > 0 ? clamp01((t - m.start) / m.dur) : 1;
   const s = lerpState(m.from, m.to, m.ease(p));
   return m.breath ? { ...s, zoom: s.zoom * (1 - m.breath * Math.sin(Math.PI * p)) } : s;
 }
@@ -319,6 +321,7 @@ function stateOf(m: CamMove, t: number): CamState {
 /** The camera at time t. */
 export function cameraAt(world: CamWorld, t: number): CamState {
   const { moves } = world;
+  if (!moves.length) return { x: 0, y: 0, angle: 0, zoom: 1 };
   let lo = 0;
   let hi = moves.length - 1;
   let i = -1;

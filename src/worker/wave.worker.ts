@@ -19,11 +19,16 @@ export type FromWave = { id: number; peaks: Float32Array; done: boolean } | { id
 const POST_EVERY = 250;
 
 let current = 0;
+let queue: Promise<void> = Promise.resolve();
+let monoScratch = new Float32Array(0);
+let chScratch = new Float32Array(0);
 
 async function read(id: number, file: File) {
+  if (id !== current) return;
   const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
   try {
     const track = await input.getPrimaryAudioTrack();
+    if (id !== current) return;
     if (!track || !(await track.canDecode())) throw new Error("no audio");
     const duration = await input.computeDuration();
     const peaks = new Float32Array(Math.ceil(duration / PEAK_STEP) + 1);
@@ -36,8 +41,13 @@ async function read(id: number, file: File) {
       const n = sample.numberOfFrames;
       const rate = sample.sampleRate;
       const channels = sample.numberOfChannels;
-      const mono = new Float32Array(n);
-      const buf = new Float32Array(n);
+      if (monoScratch.length < n) {
+        monoScratch = new Float32Array(n);
+        chScratch = new Float32Array(n);
+      }
+      const mono = monoScratch.subarray(0, n);
+      const buf = chScratch.subarray(0, n);
+      mono.fill(0);
       for (let ch = 0; ch < channels; ch++) {
         sample.copyTo(buf, { planeIndex: ch, format: "f32-planar" });
         for (let i = 0; i < n; i++) mono[i] += buf[i] / channels;
@@ -60,7 +70,8 @@ async function read(id: number, file: File) {
       }
       if (performance.now() - last > POST_EVERY) {
         last = performance.now();
-        self.postMessage({ id, peaks: peaks.slice(), done: false } satisfies FromWave);
+        const copy = peaks.slice();
+        self.postMessage({ id, peaks: copy, done: false } satisfies FromWave, [copy.buffer]);
       }
     }
     if (id === current) self.postMessage({ id, peaks, done: true } satisfies FromWave, [peaks.buffer]);
@@ -79,5 +90,5 @@ self.onmessage = (ev: MessageEvent<ToWave>) => {
     return;
   }
   current = m.id;
-  void read(m.id, m.file);
+  queue = queue.then(() => read(m.id, m.file));
 };

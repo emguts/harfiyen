@@ -97,14 +97,22 @@ export class WhisperModel {
   static async create(
     ort: Ort,
     config: WhisperConfig,
-    encoder: Uint8Array,
-    decoder: Uint8Array,
+    encoder: Uint8Array | (() => Promise<Uint8Array>),
+    decoder: Uint8Array | (() => Promise<Uint8Array>),
     provider: EncoderProvider,
   ): Promise<WhisperModel> {
-    const base = { executionProviders: [provider], graphOptimizationLevel: "all" as const, logSeverityLevel: 3 as const };
+    const resolve = (b: Uint8Array | (() => Promise<Uint8Array>)) => (typeof b === "function" ? b() : Promise.resolve(b));
     const gpu = provider === "webgpu";
-    const enc = await ort.InferenceSession.create(encoder, {
+    const base = {
+      graphOptimizationLevel: "all" as const,
+      logSeverityLevel: 3 as const,
+      ...(gpu && { enableCpuMemArena: false }),
+    };
+    // Encoder input is always static [1, numMel, 3000]: exact-size buffer caching avoids bucket over-allocation on GPU.
+    const encProvider = gpu ? { name: "webgpu" as const, storageBufferCacheMode: "simple" as const } : provider;
+    const enc = await ort.InferenceSession.create(await resolve(encoder), {
       ...base,
+      executionProviders: [encProvider],
       ...(gpu && { preferredOutputLocation: { last_hidden_state: "gpu-buffer" as const } }),
     });
     const location: Record<string, OrtWeb.Tensor.DataLocation> = { logits: "cpu" };
@@ -115,8 +123,9 @@ export class WhisperModel {
       }
       location[`cross_attentions.${l}`] = "cpu";
     }
-    const dec = await ort.InferenceSession.create(decoder, {
+    const dec = await ort.InferenceSession.create(await resolve(decoder), {
       ...base,
+      executionProviders: [provider],
       ...(gpu && { preferredOutputLocation: location }),
     });
     const t = config.tokens;
@@ -135,12 +144,21 @@ export class WhisperModel {
   /** mel: [numMel, 3000]. The result must be released with release(). */
   async encode(mel: Float32Array): Promise<Tensor> {
     const x = new this.ort.Tensor("float32", mel, [1, this.config.numMel, 3000]);
-    const out = await this.encoder.run({ input_features: x });
-    return out.last_hidden_state;
+    try {
+      const out = await this.encoder.run({ input_features: x });
+      return out.last_hidden_state;
+    } finally {
+      x.dispose?.();
+    }
   }
 
   release(...tensors: (Tensor | null | undefined)[]) {
-    for (const t of tensors) if (t && t.location === "gpu-buffer") t.dispose();
+    for (const t of tensors) t?.dispose?.();
+  }
+
+  async dispose(): Promise<void> {
+    await this.encoder.release?.();
+    await this.decoder.release?.();
   }
 
   private emptyPast() {
@@ -153,7 +171,7 @@ export class WhisperModel {
         feeds[`past_key_values.${l}.${kind}.value`] = empty;
       }
     }
-    return feeds;
+    return { feeds, empty };
   }
 
   private ids(tokens: number[]) {
@@ -179,37 +197,50 @@ export class WhisperModel {
     const decoderKv = this.names(["decoder"]);
     const encoderKv = this.names(["encoder"]);
 
-    // First call: the whole prompt, which also computes the cross-attention cache.
-    let out = await this.decoder.run(
-      { input_ids: this.ids(prompt), encoder_hidden_states: enc, use_cache_branch: this.flag(false), ...this.emptyPast() },
-      ["logits", ...decoderKv, ...encoderKv],
-    );
     const crossKv: Record<string, Tensor> = {};
-    for (const n of encoderKv) crossKv[n.replace("present", "past_key_values")] = out[n];
     let selfKv: Record<string, Tensor> = {};
-    const takeSelf = () => {
-      const next: Record<string, Tensor> = {};
-      for (const n of decoderKv) next[n.replace("present", "past_key_values")] = out[n];
-      this.release(...Object.values(selfKv));
-      selfKv = next;
-    };
-    takeSelf();
-
-    const V = out.logits.dims[2];
-    const all = out.logits.data as Float32Array;
-    const noSpeechProb = softmaxAt(all.subarray(0, V), cfg.tokens.noSpeech);
-    // The same position holds Whisper's guess at the language: it sees only start-of-transcript.
-    const first = cfg.tokens.sot + 1;
-    let detected = first;
-    for (let id = first + 1; id < first + this.languageCount; id++) if (all[id] > all[detected]) detected = id;
-    let logits = all.subarray((prompt.length - 1) * V, prompt.length * V);
-
-    const tokens: number[] = [];
-    let sumLogprob = 0;
-    let looped = false;
+    let logitsTensor: Tensor | null = null;
     try {
+      // First call: the whole prompt, which also computes the cross-attention cache.
+      const promptIds = this.ids(prompt);
+      const firstFlag = this.flag(false);
+      const { feeds: emptyFeeds, empty } = this.emptyPast();
+      let out: OrtWeb.InferenceSession.OnnxValueMapType;
+      try {
+        out = await this.decoder.run(
+          { input_ids: promptIds, encoder_hidden_states: enc, use_cache_branch: firstFlag, ...emptyFeeds },
+          ["logits", ...decoderKv, ...encoderKv],
+        );
+      } finally {
+        promptIds.dispose?.();
+        firstFlag.dispose?.();
+        empty.dispose?.();
+      }
+      for (const n of encoderKv) crossKv[n.replace("present", "past_key_values")] = out[n];
+      const takeSelf = (o: OrtWeb.InferenceSession.OnnxValueMapType) => {
+        const next: Record<string, Tensor> = {};
+        for (const n of decoderKv) next[n.replace("present", "past_key_values")] = o[n];
+        this.release(...Object.values(selfKv));
+        selfKv = next;
+      };
+      takeSelf(out);
+      logitsTensor = out.logits;
+
+      const V = logitsTensor.dims[2];
+      const all = logitsTensor.data as Float32Array;
+      const noSpeechProb = softmaxAt(all.subarray(0, V), cfg.tokens.noSpeech);
+      // The same position holds Whisper's guess at the language: it sees only start-of-transcript.
+      const first = cfg.tokens.sot + 1;
+      let detected = first;
+      for (let id = first + 1; id < first + this.languageCount; id++) if (all[id] > all[detected]) detected = id;
+      let scores = Float32Array.from(all.subarray((prompt.length - 1) * V, prompt.length * V));
+      logitsTensor.dispose?.();
+      logitsTensor = null;
+
+      const tokens: number[] = [];
+      let sumLogprob = 0;
+      let looped = false;
       for (let step = 0; step < maxNew; step++) {
-        const scores = Float32Array.from(logits);
         this.applyRules(scores, tokens);
         const { id, logprob } = argmaxWithLogprob(scores);
         if (id === cfg.tokens.eot) break;
@@ -222,23 +253,34 @@ export class WhisperModel {
           break;
         }
         if (step === maxNew - 1) break;
-        out = await this.decoder.run(
-          {
-            input_ids: this.ids([id]),
-            encoder_hidden_states: enc,
-            use_cache_branch: this.flag(true),
-            ...selfKv,
-            ...crossKv,
-          },
-          ["logits", ...decoderKv],
-        );
-        takeSelf();
-        logits = out.logits.data as Float32Array;
+        const stepIds = this.ids([id]);
+        const stepFlag = this.flag(true);
+        try {
+          out = await this.decoder.run(
+            {
+              input_ids: stepIds,
+              encoder_hidden_states: enc,
+              use_cache_branch: stepFlag,
+              ...selfKv,
+              ...crossKv,
+            },
+            ["logits", ...decoderKv],
+          );
+        } finally {
+          stepIds.dispose?.();
+          stepFlag.dispose?.();
+        }
+        takeSelf(out);
+        logitsTensor = out.logits;
+        scores = Float32Array.from(logitsTensor.data as Float32Array);
+        logitsTensor.dispose?.();
+        logitsTensor = null;
       }
+      return { tokens, noSpeechProb, avgLogprob: tokens.length ? sumLogprob / tokens.length : 0, looped, detected };
     } finally {
+      logitsTensor?.dispose?.();
       this.release(...Object.values(selfKv), ...Object.values(crossKv));
     }
-    return { tokens, noSpeechProb, avgLogprob: tokens.length ? sumLogprob / tokens.length : 0, looped, detected };
   }
 
   /**
@@ -250,20 +292,31 @@ export class WhisperModel {
     const prefix = [...this.prompt, t.noTimestamps];
     const seq = [...prefix, ...text, t.eot];
     const layers = [...new Set(this.config.alignmentHeads.map(([l]) => l))];
-    const out = await this.decoder.run(
-      { input_ids: this.ids(seq), encoder_hidden_states: enc, use_cache_branch: this.flag(false), ...this.emptyPast() },
-      layers.map((l) => `cross_attentions.${l}`),
-    );
-    const rows = seq.length;
-    const heads = this.config.alignmentHeads.map(([l, h]) => {
-      const a = out[`cross_attentions.${l}`];
-      const frames = a.dims[3];
-      const data = a.data as Float32Array;
-      const head = new Float32Array(rows * 1500);
-      for (let r = 0; r < rows; r++) head.set(data.subarray((h * rows + r) * frames, (h * rows + r + 1) * frames), r * 1500);
-      return head;
-    });
-    return { heads, rows, promptLen: prefix.length };
+    const seqIds = this.ids(seq);
+    const cacheFlag = this.flag(false);
+    const { feeds: emptyFeeds, empty } = this.emptyPast();
+    let out: OrtWeb.InferenceSession.OnnxValueMapType | undefined;
+    try {
+      out = await this.decoder.run(
+        { input_ids: seqIds, encoder_hidden_states: enc, use_cache_branch: cacheFlag, ...emptyFeeds },
+        layers.map((l) => `cross_attentions.${l}`),
+      );
+      const rows = seq.length;
+      const heads = this.config.alignmentHeads.map(([l, h]) => {
+        const a = out![`cross_attentions.${l}`];
+        const frames = a.dims[3];
+        const data = a.data as Float32Array;
+        const head = new Float32Array(rows * 1500);
+        for (let r = 0; r < rows; r++) head.set(data.subarray((h * rows + r) * frames, (h * rows + r + 1) * frames), r * 1500);
+        return head;
+      });
+      return { heads, rows, promptLen: prefix.length };
+    } finally {
+      seqIds.dispose?.();
+      cacheFlag.dispose?.();
+      empty.dispose?.();
+      if (out) for (const v of Object.values(out)) v?.dispose?.();
+    }
   }
 
   /** Suppressed tokens and Whisper's timestamp rules (transformers' WhisperTimeStampLogitsProcessor). */

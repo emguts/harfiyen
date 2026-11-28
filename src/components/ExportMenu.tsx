@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Word } from "../engine";
 import { buildCues, importedCues } from "../lib/cues";
 import { download, toAss, toJson, toLrc, toSbv, toSrt, toText, toTtml, toVtt, type AssStyle } from "../lib/exporters";
@@ -132,10 +132,22 @@ export function ExportMenu({
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
   // Without WebGPU the video is still made, on the 2D canvas; null while it is asked.
   const [gpu, setGpu] = useState<boolean | null>(null);
   useEffect(() => {
-    void hasGpu().then(setGpu);
+    let live = true;
+    hasGpu()
+      .then((ok) => live && setGpu(ok))
+      .catch(() => live && setGpu(false));
+    return () => {
+      live = false;
+    };
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+    };
   }, []);
   // Open the menu by itself when a video render finishes.
   useEffect(() => {
@@ -331,9 +343,17 @@ export function ExportMenu({
           copied ? "Kopyalandı" : "Metni kopyala",
           "Panoya",
           async () => {
-            await navigator.clipboard.writeText(toText(words, speakers));
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
+            try {
+              await navigator.clipboard.writeText(toText(words, speakers));
+              setCopied(true);
+              if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+              copyTimer.current = window.setTimeout(() => {
+                copyTimer.current = null;
+                setCopied(false);
+              }, 1500);
+            } catch {
+              // Clipboard permission denied or unavailable.
+            }
           },
           has,
         )}

@@ -129,17 +129,22 @@ async function readWithProgress(res: Response, expected: number, onChunk: (n: nu
   const reader = res.body.getReader();
   let out = new Uint8Array(expected);
   let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (size + value.length > out.length) {
-      const next = new Uint8Array(Math.max(out.length * 2, size + value.length));
-      next.set(out.subarray(0, size));
-      out = next;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.length > out.length) {
+        const next = new Uint8Array(Math.max(out.length * 2, size + value.length));
+        next.set(out.subarray(0, size));
+        out = next;
+      }
+      out.set(value, size);
+      size += value.length;
+      onChunk(value.length);
     }
-    out.set(value, size);
-    size += value.length;
-    onChunk(value.length);
+  } catch (e) {
+    reader.cancel().catch(() => {});
+    throw e;
   }
   return size === out.length ? out : out.slice(0, size);
 }
@@ -342,14 +347,22 @@ async function fetchPartedChecked(
   return true;
 }
 
-/** Fetch all files, reporting combined progress. Results keep the input order. */
-export async function fetchAll(files: FileRequest[], onProgress: Progress): Promise<Uint8Array[]> {
-  const cache = await openCache();
+/**
+ * Shared state for fetching a set of files sequentially (or on demand) while
+ * reporting combined progress, so large models never sit in RAM twice at once.
+ */
+export interface BatchFetcher {
+  get(index: number): Promise<Uint8Array>;
+  finish(): void;
+}
+
+export function createBatchFetcher(files: FileRequest[], onProgress: Progress): BatchFetcher {
+  const cachePromise = openCache();
   const total = files.reduce((a, f) => a + f.size, 0);
   let loaded = 0;
   let allCached = true;
 
-  async function download(f: FileRequest, key: string, reload: boolean): Promise<Uint8Array> {
+  async function download(cache: Cache | null, f: FileRequest, key: string, reload: boolean): Promise<Uint8Array> {
     const res = await netFetch(f.url, reload ? { cache: "reload" } : undefined);
     if (!res.ok) throw new Error(`${f.url}: HTTP ${res.status}`);
     // In the desktop app only a file its store has to download is a download; the rest is read from disk.
@@ -382,45 +395,64 @@ export async function fetchAll(files: FileRequest[], onProgress: Progress): Prom
     return b;
   }
 
-  const results = await Promise.all(
-    files.map(async (f) => {
-      const key = cacheKey(f);
-      const hit = cache ? await cache.match(key) : undefined;
-      if (hit) {
-        const b = new Uint8Array(await hit.arrayBuffer());
-        if (!bytesProblem(f, b)) {
-          loaded += f.size;
-          onProgress(loaded, total, allCached);
-          return b;
-        }
-        await cache!.delete(key);
+  async function fetchOneFile(f: FileRequest): Promise<Uint8Array> {
+    const cache = await cachePromise;
+    const key = cacheKey(f);
+    const hit = cache ? await cache.match(key) : undefined;
+    if (hit) {
+      const b = new Uint8Array(await hit.arrayBuffer());
+      if (!bytesProblem(f, b)) {
+        loaded += f.size;
+        onProgress(Math.min(loaded, total), total, allCached);
+        return b;
       }
-      if (cache && isParted(f)) {
-        if (!complete(await entriesOf(cache, f))) allCached = false;
-        const out = new Uint8Array(f.size);
-        await fetchPartedChecked(cache, f, (n) => {
-          loaded += n;
-          onProgress(Math.min(Math.max(loaded, 0), total), total, allCached);
-        }, { countStored: true, out });
-        return out;
-      }
-      let b = await download(f, key, false);
-      let why = bytesProblem(f, b);
-      if (why) {
-        // Once more, past the browser's HTTP cache, which may hold the same bad copy.
-        await cache?.delete(key);
-        loaded -= f.size;
-        b = await download(f, key, true);
-        why = bytesProblem(f, b);
-      }
-      if (why) {
-        await cache?.delete(key);
-        throw new Error(`${fileName(f)} indirilemedi: ${why}.`);
-      }
-      return b;
-    }),
-  );
-  onProgress(total, total, allCached);
+      await cache!.delete(key);
+    }
+    if (cache && isParted(f)) {
+      if (!complete(await entriesOf(cache, f))) allCached = false;
+      const out = new Uint8Array(f.size);
+      await fetchPartedChecked(cache, f, (n) => {
+        loaded += n;
+        onProgress(Math.min(Math.max(loaded, 0), total), total, allCached);
+      }, { countStored: true, out });
+      return out;
+    }
+    let b = await download(cache, f, key, false);
+    let why = bytesProblem(f, b);
+    if (why) {
+      // Once more, past the browser's HTTP cache, which may hold the same bad copy.
+      await cache?.delete(key);
+      loaded -= f.size;
+      b = await download(cache, f, key, true);
+      why = bytesProblem(f, b);
+    }
+    if (why) {
+      await cache?.delete(key);
+      throw new Error(`${fileName(f)} indirilemedi: ${why}.`);
+    }
+    return b;
+  }
+
+  return {
+    get: (index: number) => fetchOneFile(files[index]),
+    finish: () => onProgress(total, total, allCached),
+  };
+}
+
+/** Fetch a single file (from cache or network). */
+export async function fetchOne(f: FileRequest, onProgress?: Progress): Promise<Uint8Array> {
+  const batch = createBatchFetcher([f], onProgress ?? (() => {}));
+  const out = await batch.get(0);
+  batch.finish();
+  return out;
+}
+
+/** Fetch all files sequentially, reporting combined progress. Results keep the input order. */
+export async function fetchAll(files: FileRequest[], onProgress: Progress): Promise<Uint8Array[]> {
+  const batch = createBatchFetcher(files, onProgress);
+  const results: Uint8Array[] = [];
+  for (let i = 0; i < files.length; i++) results.push(await batch.get(i));
+  batch.finish();
   return results;
 }
 
@@ -450,12 +482,17 @@ async function storeOnDisk(f: FileRequest, onBytes: (n: number) => void, signal?
     const reader = res.body.getReader();
     let size = 0;
     let first: number | undefined;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      first ??= value[0];
-      size += value.length;
-      onBytes(value.length);
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        first ??= value[0];
+        size += value.length;
+        onBytes(value.length);
+      }
+    } catch (e) {
+      reader.cancel().catch(() => {});
+      throw e;
     }
     const why = problem(f, size, first);
     if (!why) return;

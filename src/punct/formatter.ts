@@ -44,6 +44,10 @@ export class Formatter {
     return new Formatter(ort, session, new WordPieceTokenizer(vocab), cfg);
   }
 
+  async release(): Promise<void> {
+    await this.session.release?.();
+  }
+
   /** words: lowercase, unpunctuated, one entry per word (no spaces inside). Returns them written. */
   async run(words: string[], onProgress?: (done: number, total: number) => void): Promise<string[]> {
     const labels: [number, number, number][] = [];
@@ -95,21 +99,30 @@ export class Formatter {
     ids.push(sepId);
 
     const n = ids.length;
-    const out = await this.session.run({
-      input_ids: new this.ort.Tensor("int64", BigInt64Array.from(ids, BigInt), [1, n]),
-      attention_mask: new this.ort.Tensor("int64", new BigInt64Array(n).fill(1n), [1, n]),
-    });
-    const heads = ["punct", "case", "apostrophe"].map((name) => {
-      const t = out[name];
-      return { data: t.data as Float32Array, k: t.dims[2] };
-    });
-    const argmax = ({ data, k }: { data: Float32Array; k: number }, j: number) => {
-      let best = 0;
-      for (let c = 1; c < k; c++) if (data[j * k + c] > data[j * k + best]) best = c;
-      return best;
-    };
-    return first.map((j) =>
-      j < 0 ? [0, 0, 0] : [argmax(heads[0], j), argmax(heads[1], j), argmax(heads[2], j)],
-    );
+    const inputIds = new this.ort.Tensor("int64", BigInt64Array.from(ids, BigInt), [1, n]);
+    const attentionMask = new this.ort.Tensor("int64", new BigInt64Array(n).fill(1n), [1, n]);
+    let out: Record<string, { data: unknown; dims: readonly number[]; dispose?: () => void }> | undefined;
+    try {
+      out = await this.session.run({
+        input_ids: inputIds,
+        attention_mask: attentionMask,
+      });
+      const heads = ["punct", "case", "apostrophe"].map((name) => {
+        const t = out![name];
+        return { data: t.data as Float32Array, k: t.dims[2] };
+      });
+      const argmax = ({ data, k }: { data: Float32Array; k: number }, j: number) => {
+        let best = 0;
+        for (let c = 1; c < k; c++) if (data[j * k + c] > data[j * k + best]) best = c;
+        return best;
+      };
+      return first.map((j) =>
+        j < 0 ? [0, 0, 0] : [argmax(heads[0], j), argmax(heads[1], j), argmax(heads[2], j)],
+      );
+    } finally {
+      inputIds.dispose?.();
+      attentionMask.dispose?.();
+      if (out) for (const v of Object.values(out)) v?.dispose?.();
+    }
   }
 }

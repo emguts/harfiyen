@@ -1,0 +1,172 @@
+import { loudWords } from "../../captions/emphasis";
+import type { CaptionImage } from "../../captions/renderer";
+import type { Word } from "../../engine";
+import { buildCues, type Cue } from "../../lib/cues";
+import { TRANSCRIPT_LANG } from "../../lib/lang";
+import type { AuraLevels } from "../aura";
+import { drawSpeakerBadge, drawStageBackground, OutlineScratch, type SpeakerTurn, withAlpha } from "./drawUtils";
+import { BoardScene } from "./scenes/board";
+import { CameraScene } from "./scenes/camera";
+import { drawDarbeScene } from "./scenes/darbe";
+import { acquireStage3D, drawKnotScene, releaseStage3D } from "./scenes/knot";
+import { drawMaskeScene } from "./scenes/maske";
+import { PhysicsScene } from "./scenes/physics";
+import { drawPosterScene } from "./scenes/poster";
+import { drawTunelScene } from "./scenes/tunel";
+import { kineticPaletteById, type KineticSettings, VEIL } from "./types";
+
+let nextKineticId = 1;
+
+export class KineticRenderer {
+  private readonly id = nextKineticId++;
+  private canvas = new OffscreenCanvas(8, 8);
+  private outline = new OutlineScratch();
+  private loud: Set<Word>;
+  private turns: SpeakerTurn[] = [];
+  private destroyed = false;
+  private holdsStage3D = false;
+
+  // Only the active style's cues / scene state are built.
+  private groups: Cue[] = [];
+  private board: BoardScene | null = null;
+  private physics: PhysicsScene | null = null;
+  private camera: CameraScene | null = null;
+
+  constructor(
+    private words: Word[],
+    private k: KineticSettings,
+    private W: number,
+    private H: number,
+    loudness: Float32Array | null = null,
+    private lang: string = TRANSCRIPT_LANG,
+    private speakers: string[] | null = null,
+  ) {
+    if (speakers && speakers.length > 1) {
+      for (const w of words) {
+        const last = this.turns.at(-1);
+        if (w.speaker === undefined || w.speaker >= speakers.length) continue;
+        if (last?.speaker === w.speaker) last.end = w.end;
+        else this.turns.push({ start: w.start, end: w.end, speaker: w.speaker });
+      }
+    }
+    this.loud = loudness ? loudWords(words, loudness) : new Set();
+
+    const upright = W < H;
+    switch (k.style) {
+      case "dugum":
+        this.groups = buildCues(words, {
+          gap: 0.75,
+          maxDuration: 4.5,
+          maxChars: upright ? 20 : W === H ? 28 : 36,
+          maxWords: upright ? 3 : 5,
+        });
+        acquireStage3D();
+        this.holdsStage3D = true;
+        break;
+      case "pano":
+        this.board = new BoardScene(words, W, H, lang);
+        break;
+      case "fizik":
+        this.physics = new PhysicsScene(words, W, H, k.font, lang, loudness, this.loud);
+        break;
+      case "kamera":
+        this.camera = new CameraScene(words, W, H, k.font, lang, this.loud);
+        break;
+      case "poster":
+      case "maske":
+        this.groups = buildCues(words, { gap: 0.55, maxDuration: 3.2, maxChars: 38, maxWords: 5 });
+        break;
+      case "tunel":
+        this.groups = buildCues(words, { gap: 0.4, maxDuration: 1.6, maxChars: 18, maxWords: 1, minDuration: 0.38 });
+        break;
+      case "darbe":
+      default:
+        this.groups = buildCues(words, { gap: 0.4, maxDuration: 1.8, maxChars: 22, maxWords: 2, minDuration: 0.22 });
+        break;
+    }
+  }
+
+  frame(t: number, levels: AuraLevels = { low: 0, mid: 0, high: 0 }): CaptionImage | null {
+    if (this.destroyed || !this.words.length) return null;
+    const { W, H, k } = this;
+    if (this.canvas.width !== W) this.canvas.width = W;
+    if (this.canvas.height !== H) this.canvas.height = H;
+    const ctx = this.canvas.getContext("2d")!;
+    ctx.clearRect(0, 0, W, H);
+
+    const pal = kineticPaletteById(k.palette);
+    const energy = (levels.low + levels.mid + levels.high) / 3;
+    const punch = levels.punch ?? 0;
+
+    if (k.backdrop === "stage") {
+      drawStageBackground(ctx, W, H, pal, t, energy);
+    } else if (k.backdrop === "video" || k.backdrop === "blur") {
+      ctx.fillStyle = withAlpha(pal.bg, VEIL[k.backdrop]);
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    switch (k.style) {
+      case "dugum":
+        drawKnotScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, t, energy, punch);
+        break;
+      case "pano":
+        this.board?.draw(ctx, pal, t, punch, k.font, k.backdrop, this.loud);
+        break;
+      case "fizik":
+        this.physics?.draw(ctx, pal, t, energy, punch);
+        break;
+      case "kamera":
+        this.camera?.draw(ctx, pal, t, energy, punch);
+        break;
+      case "poster":
+        drawPosterScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, this.outline, t, energy, punch);
+        break;
+      case "maske":
+        drawMaskeScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, t, punch);
+        break;
+      case "tunel":
+        drawTunelScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, this.outline, t, energy);
+        break;
+      case "darbe":
+      default:
+        drawDarbeScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.outline, t, energy, punch);
+        break;
+    }
+
+    drawSpeakerBadge(ctx, W, H, this.turns, this.speakers, k.font, this.lang, pal, t);
+
+    const tick = Math.floor(t * 240);
+    return {
+      source: this.canvas,
+      key: `kin|${this.id}|${k.style}|${k.palette}|${k.backdrop}|${W}x${H}|${tick}`,
+      x: 0,
+      y: 0,
+      w: W,
+      h: H,
+      scale: 1,
+      panel: null,
+      frameW: W,
+      frameH: H,
+    };
+  }
+
+  /** Releases canvas backing stores, scratch layers, cached layouts, and 3D stage ref. */
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.canvas.width = 0;
+    this.canvas.height = 0;
+    this.outline.destroy();
+    this.board?.destroy();
+    this.physics?.destroy();
+    this.camera?.destroy();
+    this.board = null;
+    this.physics = null;
+    this.camera = null;
+    this.groups = [];
+    if (this.holdsStage3D) {
+      this.holdsStage3D = false;
+      releaseStage3D();
+    }
+  }
+}

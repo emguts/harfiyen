@@ -41,11 +41,22 @@ app.setName("Harfiyen");
 if (process.platform === "win32") app.setAppUserModelId("dev.harfiyen.app");
 
 // One window: opening the app again brings the running one forward.
-if (!app.requestSingleInstanceLock()) app.quit();
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit();
+
+function safeDecode(pathname) {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+}
 
 /** The file under dist/ a request asks for; paths without an extension get the page itself. */
 function fileFor(pathname) {
-  const path = normalize(join(dist, decodeURIComponent(pathname)));
+  const decoded = safeDecode(pathname);
+  if (decoded === null) return null;
+  const path = normalize(join(dist, decoded));
   const rel = relative(dist, path);
   if (rel.startsWith("..") || isAbsolute(rel)) return null;
   if (existsSync(path) && statSync(path).isFile()) return path;
@@ -54,8 +65,10 @@ function fileFor(pathname) {
 
 async function serve(req) {
   const { pathname } = new URL(req.url);
+  const decoded = safeDecode(pathname);
+  if (decoded === null) return new Response("Bad request", { status: 400, headers: isolation });
   // Installed builds carry no models: they live in the shared store (see models.js). A dist/models copy still wins.
-  if (isModelPath(pathname) && !existsSync(join(dist, decodeURIComponent(pathname)))) {
+  if (isModelPath(pathname) && !existsSync(join(dist, decoded))) {
     return serveModel(req, pathname, isolation, join(dist, "models"));
   }
   const file = fileFor(pathname);
@@ -81,8 +94,10 @@ async function start() {
     const pub = join(root, "public");
     protocol.handle(scheme.slice(0, -1), (req) => {
       const { host: h, pathname } = new URL(req.url);
-      if (h === host && isModelPath(pathname) && !existsSync(join(pub, decodeURIComponent(pathname)))) {
-        return serveModel(req, pathname, isolation, join(pub, "models"));
+      if (h === host && isModelPath(pathname)) {
+        const decoded = safeDecode(pathname);
+        if (decoded === null) return new Response("Bad request", { status: 400, headers: isolation });
+        if (!existsSync(join(pub, decoded))) return serveModel(req, pathname, isolation, join(pub, "models"));
       }
       return net.fetch(req, { bypassCustomProtocolHandlers: true });
     });
@@ -131,19 +146,25 @@ function open(url) {
   return win;
 }
 
-app.whenReady().then(async () => {
-  const url = await start();
-  if (!url) return;
-  let win = open(url);
-  if (!dev) setupUpdater();
-  app.on("second-instance", () => {
-    if (win.isMinimized()) win.restore();
-    win.focus();
+if (gotLock) {
+  app.whenReady().then(async () => {
+    const url = await start();
+    if (!url) return;
+    let win = open(url);
+    if (!dev) setupUpdater();
+    app.on("second-instance", () => {
+      if (win && !win.isDestroyed()) {
+        if (win.isMinimized()) win.restore();
+        win.focus();
+      } else {
+        win = open(url);
+      }
+    });
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) win = open(url);
+    });
   });
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) win = open(url);
-  });
-});
+}
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();

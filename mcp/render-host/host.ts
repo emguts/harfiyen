@@ -188,66 +188,85 @@ async function sourceFile(): Promise<File> {
 }
 
 window.burn = async (job) => {
-  const file = await sourceFile();
+  let worker: Worker | null = null;
+  let logo: LogoLayer | null = null;
+  let photo: ImageBitmap | null = null;
+  let coverImage: ImageBitmap | null = null;
+  let transferred = false;
 
-  const worker = new Worker(new URL("../../src/worker/render.worker.ts", import.meta.url), { type: "module" });
-  const done = new Promise<{ file: File | null; size: number; elapsed: number }>((resolve, reject) => {
-    worker.onmessage = (ev: MessageEvent<FromRender>) => {
-      const m = ev.data;
-      if (m.type === "progress") void host.harfiyenProgress(m.progress, m.fps);
-      else if (m.type === "done") resolve({ file: m.file, size: m.size, elapsed: m.elapsed });
-      else if (m.type === "error") reject(new Error(m.message));
-      else if (m.type === "cancelled") reject(new Error("iptal edildi"));
+  try {
+    const file = await sourceFile();
+
+    worker = new Worker(new URL("../../src/worker/render.worker.ts", import.meta.url), { type: "module" });
+    const done = new Promise<{ file: File | null; size: number; elapsed: number }>((resolve, reject) => {
+      worker!.onmessage = (ev: MessageEvent<FromRender>) => {
+        const m = ev.data;
+        if (m.type === "progress") void host.harfiyenProgress(m.progress, m.fps);
+        else if (m.type === "done") resolve({ file: m.file, size: m.size, elapsed: m.elapsed });
+        else if (m.type === "error") reject(new Error(m.message));
+        else if (m.type === "cancelled") reject(new Error("iptal edildi"));
+      };
+      worker!.onerror = (e) => reject(new Error(e.message));
+    });
+
+    const userFont = job.font ? await addFontFile(new File([await (await fetch("/__font")).arrayBuffer()], job.font.name)) : null;
+    logo = job.logo ? { ...job.logo, image: await rasterise("/__logo", 1024, "Logo") } : null;
+    const bgMedia = job.photo ? await loadPhoto("/__photo", 3840) : null;
+    photo = bgMedia?.bitmap ?? null;
+    const photoVideo: Blob | null = bgMedia?.video ?? null;
+    coverImage = job.cover ? await rasterise("/__cover", 1440, "Kapak görseli") : null;
+    const extras: BurnExtras | undefined =
+      job.secondary || coverImage || job.previewAt
+        ? {
+            ...(job.secondary && { secondary: job.secondary }),
+            ...(coverImage && job.cover && { cover: { image: coverImage, size: job.cover.size } }),
+            ...(job.previewAt && { previewAt: job.previewAt }),
+          }
+        : undefined;
+    const msg: ToRender = {
+      type: "burn",
+      jobId: 1,
+      file,
+      words: job.words,
+      settings: settingsOf(job, userFont),
+      userFont,
+      bands: job.bands ? await floats("/__bands") : new Float32Array(0),
+      loudness: job.loudness ? await floats("/__loudness") : new Float32Array(0),
+      lang: job.lang,
+      speakers: job.speakers,
+      dub: job.dub ? await dubMix(job.dub.original) : null,
+      logo,
+      photo,
+      photoVideo,
+      extras,
+      encode: job.encode,
+      // null: the worker writes to the browser's private disk and hands the file back.
+      handle: null,
     };
-    worker.onerror = (e) => reject(new Error(e.message));
-  });
+    const transferables = [...(logo ? [logo.image] : []), ...(photo ? [photo] : []), ...(coverImage ? [coverImage] : [])];
+    worker.postMessage(msg, transferables);
+    transferred = true;
+    const result = await done;
+    worker.terminate();
+    worker = null;
+    if (!result.file) throw new Error("Çıktı dosyası gelmedi.");
 
-  const userFont = job.font ? await addFontFile(new File([await (await fetch("/__font")).arrayBuffer()], job.font.name)) : null;
-  const logo: LogoLayer | null = job.logo ? { ...job.logo, image: await rasterise("/__logo", 1024, "Logo") } : null;
-  const bgMedia = job.photo ? await loadPhoto("/__photo", 3840) : null;
-  const photo: ImageBitmap | null = bgMedia?.bitmap ?? null;
-  const photoVideo: Blob | null = bgMedia?.video ?? null;
-  const coverImage: ImageBitmap | null = job.cover ? await rasterise("/__cover", 1440, "Kapak görseli") : null;
-  const extras: BurnExtras | undefined =
-    job.secondary || coverImage || job.previewAt
-      ? {
-          ...(job.secondary && { secondary: job.secondary }),
-          ...(coverImage && job.cover && { cover: { image: coverImage, size: job.cover.size } }),
-          ...(job.previewAt && { previewAt: job.previewAt }),
-        }
-      : undefined;
-  const msg: ToRender = {
-    type: "burn",
-    jobId: 1,
-    file,
-    words: job.words,
-    settings: settingsOf(job, userFont),
-    userFont,
-    bands: job.bands ? await floats("/__bands") : new Float32Array(0),
-    loudness: job.loudness ? await floats("/__loudness") : new Float32Array(0),
-    lang: job.lang,
-    speakers: job.speakers,
-    dub: job.dub ? await dubMix(job.dub.original) : null,
-    logo,
-    photo,
-    photoVideo,
-    extras,
-    encode: job.encode,
-    // null: the worker writes to the browser's private disk and hands the file back.
-    handle: null,
-  };
-  worker.postMessage(msg, [...(logo ? [logo.image] : []), ...(photo ? [photo] : []), ...(coverImage ? [coverImage] : [])]);
-  const result = await done.finally(() => worker.terminate());
-  await navigator.storage.getDirectory().then((root) => root.removeEntry(SOURCE)).catch(() => {});
-  if (!result.file) throw new Error("Çıktı dosyası gelmedi.");
-
-  // 4 MB at a time so a long video never sits in one message.
-  const STEP = 4 * 1024 * 1024;
-  for (let at = 0; at < result.file.size; at += STEP) {
-    const bytes = new Uint8Array(await result.file.slice(at, at + STEP).arrayBuffer());
-    let bin = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    await host.harfiyenChunk(btoa(bin));
+    // 4 MB at a time so a long video never sits in one message.
+    const STEP = 4 * 1024 * 1024;
+    for (let at = 0; at < result.file.size; at += STEP) {
+      const bytes = new Uint8Array(await result.file.slice(at, at + STEP).arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      await host.harfiyenChunk(btoa(bin));
+    }
+    return { size: result.size, elapsed: result.elapsed, gpu: await gpuInfo(), ...(userFont?.missing && { fontMissing: userFont.missing }) };
+  } finally {
+    worker?.terminate();
+    if (!transferred) {
+      logo?.image.close();
+      photo?.close();
+      coverImage?.close();
+    }
+    await navigator.storage.getDirectory().then((root) => root.removeEntry(SOURCE)).catch(() => {});
   }
-  return { size: result.size, elapsed: result.elapsed, gpu: await gpuInfo(), ...(userFont?.missing && { fontMissing: userFont.missing }) };
 };

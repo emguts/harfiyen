@@ -155,12 +155,18 @@ export async function recognize(
 
 /** Punctuation and capitals, as the app's applyPunct: words already in digits keep their writing. */
 export async function punctuate(words: Word[], progress: Progress): Promise<Word[]> {
+  throwIfCancelled();
   if (!words.length) return words;
   const model = await formatter("punct");
+  throwIfCancelled();
   const written = await model.run(
     words.map((w) => plainWord(w.text) || w.text),
-    (done, total) => progress(done / total, "noktalama"),
+    (done, total) => {
+      throwIfCancelled();
+      progress(done / total, "noktalama");
+    },
   );
+  throwIfCancelled();
   const keep = (old: string, now: string) =>
     /\d/.test(old) ? old.replace(/[.,;:!?…]+$/, "") + (/[.,;:!?…]+$/.exec(now)?.[0] ?? "") : now;
   return words.map((w, i) => ({ ...w, text: keep(w.text, written[i]) }));
@@ -181,6 +187,7 @@ export async function transcribe(o: TranscribeOptions, progress: Progress) {
 export const defaultTarget = (from: string): MtLang => (from === "en" ? "tr" : "en");
 
 export async function translate(t: Transcript, progress: Progress, target?: MtLang): Promise<Translation> {
+  throwIfCancelled();
   if (!t.words.length) throw new Error("Transkript boş.");
   const from = transcriptLang(t.lang, t.detectedLang);
   if (!isMtLang(from)) throw new Error(`Çeviri ${langName(from)} için yok; dil ${MT_LIST} arasında olmalı.`);
@@ -190,13 +197,20 @@ export async function translate(t: Transcript, progress: Progress, target?: MtLa
   progress(0, "çeviri modeli yükleniyor");
   // One after the other: each model is loaded before the sentences start.
   const chain = [];
-  for (const pair of route) chain.push(await translator(pair));
+  for (const pair of route) {
+    throwIfCancelled();
+    chain.push(await translator(pair));
+  }
   const sentences = splitSentences(t.words);
   const texts: string[] = [];
   for (const [i, s] of sentences.entries()) {
+    throwIfCancelled();
     progress(i / sentences.length, "çevriliyor");
     let text = s.text;
-    for (const mt of chain) text = await mt.translate(text);
+    for (const mt of chain) {
+      throwIfCancelled();
+      text = await mt.translate(text);
+    }
     texts.push(text);
   }
   progress(1);
@@ -258,8 +272,10 @@ export async function alignAudioSpans(
       ? await readVocalsSpan(t.source, s.start, s.end, vModel.separator())
       : await readPcmSpan(t.source, s.start, s.end);
     throwIfCancelled();
-    const words = timing.words.slice(s.first, s.last + 1).map((w) => w.text);
-    found.push(await engine.alignText(pcm, s.start, words, lang));
+    const slice = timing.words.slice(s.first, s.last + 1);
+    const words = slice.map((w) => w.text);
+    const lineStarts = slice.map((w) => Boolean(w.cue));
+    found.push(await engine.alignText(pcm, s.start, words, lang, lineStarts));
   }
   progress(1);
   return applySpans(timing, spans, found);
@@ -301,11 +317,16 @@ export async function loudnessOf(file: string, end?: number): Promise<Float32Arr
 }
 
 /** The stretches the jump cut would take out of the transcript's span, in file time. */
-/** `keep`: sound that must stay as well (the dub's lines). */
-export async function planCuts(t: Transcript, jc: Partial<JumpCut>, keep: { start: number; end: number }[] = []) {
+/** `keep`: sound that must stay as well (the dub's lines). `precomputedLoudness`: skips redundant ffmpeg decode. */
+export async function planCuts(
+  t: Transcript,
+  jc: Partial<JumpCut>,
+  keep: { start: number; end: number }[] = [],
+  precomputedLoudness?: Float32Array,
+) {
   if (!t.source) throw new Error("Boşluk kesmek için transkriptin bir ses ya da video dosyası olmalı.");
   const span = t.range ?? { start: 0, end: t.duration };
-  const loudness = await loudnessOf(t.source, span.end);
+  const loudness = precomputedLoudness ?? (await loudnessOf(t.source, span.end));
   // A setting left out arrives as undefined, which would overwrite its default.
   const given = Object.fromEntries(Object.entries(jc).filter(([, v]) => v !== undefined));
   return findCuts(t.words, span, { ...DEFAULT_JUMP_CUT, on: true, ...given }, loudness, keep);

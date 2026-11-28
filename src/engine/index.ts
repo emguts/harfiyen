@@ -12,18 +12,69 @@ export type { Word } from "./tokens";
 export { Recognizer } from "./recognizer";
 export { Resampler, downmix } from "./resampler";
 
+export type BytesSource = Uint8Array | (() => Promise<Uint8Array>);
+
 export interface ModelFiles {
   config: ModelConfig;
-  encoder: Uint8Array;
-  decoder: Uint8Array;
-  joiner: Uint8Array;
+  encoder: BytesSource;
+  decoder: BytesSource;
+  joiner: BytesSource;
   tokens: string;
-  lm?: Uint8Array;
+  lm?: BytesSource;
   lodr?: ArrayBuffer;
   /** The final export's encoder (config.final), used for files. */
-  final?: Uint8Array;
+  final?: BytesSource;
   /** Silero VAD: segments end at pauses instead of by sherpa-onnx's rules. */
-  vad?: Uint8Array;
+  vad?: BytesSource;
+}
+
+const resolveBytes = (src: BytesSource) => (typeof src === "function" ? src() : Promise.resolve(src));
+
+/** Defers compiling an encoder session until its first chunk (e.g. Seda's streaming encoder when files use final). */
+class LazyEncoder implements Encoder {
+  private inner: Encoder | null = null;
+  private loading: Promise<Encoder> | null = null;
+  private source: BytesSource | null;
+
+  constructor(
+    private ort: Ort,
+    source: BytesSource,
+    private provider: EncoderProvider,
+    private cfg: ModelConfig,
+  ) {
+    this.source = source;
+  }
+
+  reset() {
+    this.inner?.reset();
+  }
+
+  async run(x: Float32Array) {
+    if (!this.inner) {
+      this.loading ??= (async () => {
+        const src = this.source;
+        if (!src) throw new Error("encoder already released");
+        const bytes = await resolveBytes(src);
+        const enc = await createEncoder(this.ort, bytes, this.provider, this.cfg);
+        this.source = null;
+        this.inner = enc;
+        return enc;
+      })().catch((e) => {
+        this.loading = null;
+        throw e;
+      });
+      await this.loading;
+    }
+    return this.inner!.run(x);
+  }
+
+  async release() {
+    this.source = null;
+    const enc = this.inner ?? (this.loading ? await this.loading.catch(() => null) : null);
+    this.inner = null;
+    this.loading = null;
+    await enc?.release();
+  }
 }
 
 /** One export of the encoder, with the config it runs with. */
@@ -62,19 +113,24 @@ export class Engine {
     const cfg = files.config;
     const opts = { executionProviders: [small], graphOptimizationLevel: "all" as const, logSeverityLevel: 3 as const };
     // Sequential on purpose: onnxruntime-web initialises its wasm runtime on
-    // the first session and rejects concurrent initialisation.
-    const enc = await createEncoder(ort, files.encoder, provider, cfg);
+    // the first session and rejects concurrent initialisation. When a final
+    // encoder is present (Seda), compile it eagerly so WebGPU health is verified
+    // at init time and defer the streaming encoder until live mode needs it.
+    let streamingEnc: Encoder;
     let final: Pass | null = null;
     if (files.final && cfg.final) {
       const config = { ...cfg, ...cfg.final };
-      final = { config, encoder: await createEncoder(ort, files.final, provider, config) };
+      final = { config, encoder: await createEncoder(ort, await resolveBytes(files.final), provider, config) };
+      streamingEnc = new LazyEncoder(ort, files.encoder, provider, cfg);
+    } else {
+      streamingEnc = await createEncoder(ort, await resolveBytes(files.encoder), provider, cfg);
     }
-    const dec = await ort.InferenceSession.create(files.decoder, opts);
-    const join = await ort.InferenceSession.create(files.joiner, opts);
-    const lm = files.lm ? await ort.InferenceSession.create(files.lm, opts) : null;
-    const vad = files.vad ? await SileroVad.create(ort, files.vad, small) : null;
+    const dec = await ort.InferenceSession.create(await resolveBytes(files.decoder), opts);
+    const join = await ort.InferenceSession.create(await resolveBytes(files.joiner), opts);
+    const lm = files.lm ? await ort.InferenceSession.create(await resolveBytes(files.lm), opts) : null;
+    const vad = files.vad ? await SileroVad.create(ort, await resolveBytes(files.vad), small) : null;
     return new Engine(
-      { config: cfg, encoder: enc },
+      { config: cfg, encoder: streamingEnc },
       final,
       new Decoder(ort, dec, cfg.contextSize),
       new Joiner(ort, join, 512),
@@ -84,6 +140,15 @@ export class Engine {
       vad,
       provider,
     );
+  }
+
+  async release(): Promise<void> {
+    await this.streaming.encoder.release();
+    await this.final?.encoder.release();
+    await this.decoder.release();
+    await this.joiner.release();
+    await this.lm?.release();
+    await this.vad?.release();
   }
 
   get hasLm() {

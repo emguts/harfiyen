@@ -2,23 +2,22 @@
 // draw: the glass caption, the aura, kinetic typography. The framing, the dub and the jump cut are worked out here,
 // as in captions.ts; the worker does the drawing, the sound mix and the encoding.
 
-import { readFileSync } from "node:fs";
+import { statSync } from "node:fs";
 import { basename, extname } from "node:path";
 import type { Corner } from "../../src/captions/style";
-import type { Word } from "../../src/engine";
+import { censorWords, type Censor } from "../../src/lib/bleep";
 import { cropFor, framing, RATIO, type Crop } from "../../src/lib/crop";
-import { bleepRanges, censorWords, type Censor } from "../../src/lib/bleep";
-import { keptLength, keptParts, wordsOutside } from "../../src/lib/cuts";
-import { labelWords } from "../../src/lib/speakers";
+import { wordsOutside } from "../../src/lib/cuts";
 import { wordsIn } from "../../src/lib/trim";
 import type { Encode } from "../../src/worker/render.worker";
 import type { BurnJob } from "../render-host/host";
-import { probe, type MediaInfo } from "./audio";
-import { CROP_CENTER, dubFor, type RenderOptions } from "./captions";
-import { renderInChrome, type ImageInput, type Inputs } from "./chrome";
+import type { MediaInfo } from "./audio";
+import { CROP_CENTER, type RenderOptions } from "./captions";
+import { renderInChrome, type Inputs, type StreamInput } from "./chrome";
 import { dubWavPath } from "./dub";
 import { transcriptLang } from "./lang";
-import { planCuts, waveformOf, type Progress } from "./pipeline";
+import type { Progress } from "./pipeline";
+import { prepareRender } from "./renderPrep";
 import type { Transcript } from "./transcript";
 
 /** The looks only the app's renderer draws, and the settings to start from. All of it is the app's own vocabulary. */
@@ -38,7 +37,7 @@ export interface ChromeStyle {
   /** Corner logo image and its placement. */
   logo?: { file: string; corner: Corner; size: number; opacity: number };
   /** Background photo in place of the aura, and whether to blur and darken it. */
-  photo?: { file: string; blur?: boolean; frame?: "tint" | "solid" | "blur"; frameColor?: string };
+  photo?: { file: string; blur?: boolean; frame?: "tint" | "solid" | "blur"; frameColor?: string; frameSize?: number };
   /** Centered album cover card drawn over the aura/background. */
   cover?: { file: string; size: number };
 }
@@ -59,24 +58,24 @@ const VIDEO_TYPES: Record<string, string> = {
   ".mkv": "video/x-matroska",
 };
 
-function readImage(file: string, maxBytes: number, tooBig: string, badExt: string): ImageInput {
+function checkImageStream(file: string, maxBytes: number, tooBig: string, badExt: string): StreamInput {
   const type = IMAGE_TYPES[extname(file).toLowerCase()];
   if (!type) throw new Error(badExt);
-  const bytes = readFileSync(file);
-  if (bytes.length > maxBytes) throw new Error(tooBig);
-  return { bytes, type };
+  const { size } = statSync(file);
+  if (size > maxBytes) throw new Error(tooBig);
+  return { file, type };
 }
 
-function readPhotoOrVideo(file: string): ImageInput {
+function checkPhotoOrVideoStream(file: string): StreamInput {
   const ext = extname(file).toLowerCase();
   const imgType = IMAGE_TYPES[ext];
   const vidType = VIDEO_TYPES[ext];
   const type = imgType ?? vidType;
   if (!type) throw new Error("Arka plan medyası fotoğraf (JPEG, PNG, WebP, SVG) ya da video (MP4, WebM, MOV) olmalı.");
-  const bytes = readFileSync(file);
-  if (vidType && bytes.length > 250 * 1024 * 1024) throw new Error("Video çok büyük (250 MB üstü).");
-  if (imgType && bytes.length > 25 * 1024 * 1024) throw new Error("Fotoğraf çok büyük (25 MB üstü).");
-  return { bytes, type };
+  const { size } = statSync(file);
+  if (vidType && size > 250 * 1024 * 1024) throw new Error("Video çok büyük (250 MB üstü).");
+  if (imgType && size > 25 * 1024 * 1024) throw new Error("Fotoğraf çok büyük (25 MB üstü).");
+  return { file, type };
 }
 
 const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
@@ -118,41 +117,39 @@ export async function renderChrome(
   c: ChromeStyle,
   progress: Progress,
 ): Promise<{ output: string; seconds: number; cuts: number; size: string; dubbed: boolean; notes: string[]; gpu: string }> {
-  if (!t.source) throw new Error("Video için transkriptin bir ses ya da video dosyası olmalı.");
-  const info = await probe(t.source);
-  if (!info.hasAudio) throw new Error("Bu dosyada ses kanalı yok.");
-  const span = t.range ?? { start: 0, end: t.duration };
-  let words: Word[] = t.words;
-  let secondaryWords: Word[] | undefined;
-  if (o.language === "translation" || o.language === "both") {
-    if (!t.translation) throw new Error("Bu transkriptin çevirisi yok; önce translate veya align_text(as_translation) çalıştırılmalı.");
-    words = t.translation.words;
-    if (o.language === "both") secondaryWords = t.words;
-  }
-  words = labelWords(words, t.speakers);
-
-  const notes: string[] = [];
-  const heard = dubFor(t, o, words, notes);
-  const dub = heard.dub;
-  words = heard.words;
-
-  progress(0, "kesimler aranıyor");
-  // What the dub says is not cut out, as in the app.
-  const keep = dub ? dub.clips.map((x) => ({ start: x.start, end: x.start + x.seconds })) : [];
-  const hasManualCuts = t.words.some((w) => w.cut === true || w.cutGap === true);
-  const cuts = o.jumpCut ? await planCuts(t, o.jumpCut, keep) : hasManualCuts ? await planCuts(t, { on: false }, keep) : [];
-  const parts = keptParts(span, cuts);
-  if (!parts.length) throw new Error("Kesimlerden sonra videoda bir şey kalmıyor.");
-
-  // A sound file, or a video used for its sound, is drawn as an audio project is: on the aura, the photo or the kinetic stage.
   const wantNoPicture =
     c.picture === "aura" ||
     !!c.photo ||
     (c.picture === undefined && (!!c.cover || !!c.kinetic?.backdrop || !!c.patch.aura || !!c.patch.auraStyle));
-  const noPicture =
-    !info.hasVideo ||
-    wantNoPicture ||
-    (c.picture === undefined && (c.settings as { picture?: string } | undefined)?.picture === "hidden");
+  const projectKinetic = !c.preset && !o.hidden && (c.settings as { kinetic?: { on?: boolean } } | undefined)?.kinetic?.on === true;
+  const kineticOn = !!c.kinetic || projectKinetic;
+
+  let noPicture = false;
+  let wantBands = false;
+  let loud = false;
+
+  const prep = await prepareRender(
+    t,
+    o,
+    ({ info, followed }) => {
+      noPicture =
+        !info.hasVideo ||
+        wantNoPicture ||
+        (c.picture === undefined && (c.settings as { picture?: string } | undefined)?.picture === "hidden");
+      const emphasisWanted = !!(o.emphasis ?? c.patch.voiceEmphasis ?? (c.settings as { voiceEmphasis?: boolean } | undefined)?.voiceEmphasis);
+      loud = !o.hidden && emphasisWanted && !followed;
+      wantBands = kineticOn || (noPicture && !c.photo);
+      return {
+        wantBands,
+        wantLoudness: loud,
+        vocalsLoudness: Boolean(t.vocals && loud),
+      };
+    },
+    progress,
+    0.15,
+  );
+  const { info, span, words, secondaryWords, dub, cuts, length, bleeps, bands, loudness, notes } = prep;
+
   const patch: Record<string, unknown> = {
     ...c.patch,
     ...(noPicture ? { picture: "hidden" } : c.picture && { picture: c.picture }),
@@ -162,26 +159,21 @@ export async function renderChrome(
           ...(c.photo.blur !== undefined && { photoBlur: c.photo.blur }),
           photoFrame: c.photo.frame,
           ...(c.photo.frameColor && { photoFrameColor: c.photo.frameColor }),
+          ...(c.photo.frameSize !== undefined && { photoFrameSize: c.photo.frameSize }),
         }
       : { photo: false }),
     ...(o.hidden !== undefined && { hidden: o.hidden }),
     ...(o.emphasis && { voiceEmphasis: true }),
   };
-  const projectKinetic = !c.preset && !o.hidden && (c.settings as { kinetic?: { on?: boolean } } | undefined)?.kinetic?.on === true;
-  const kineticOn = !!c.kinetic || projectKinetic;
   // On the aura or a photo, the kinetic stage must not draw its own dark ground over it unless "stage" was asked for.
   const wantAuraBackdrop = !c.kinetic?.backdrop && (c.picture === "aura" || !!c.photo || !!c.patch.aura || !!c.patch.auraStyle);
   const kinetic =
     c.kinetic || (projectKinetic && wantAuraBackdrop ? {} : undefined);
   const jobKinetic = kinetic ? { ...kinetic, ...(wantAuraBackdrop && { backdrop: "aura" as const }) } : undefined;
-  // The aura and the kinetic stage move with the voice; "Sesle vurgula" needs the loudness (not with captions timed to a voice).
-  const loud = !o.hidden && !!(patch.voiceEmphasis ?? (c.settings as { voiceEmphasis?: boolean } | undefined)?.voiceEmphasis) && !heard.followed;
-  if (heard.followed && o.emphasis) notes.push("Sesle vurgula seslendirmeye hizalı altyazıda kullanılmadı: kelimelerin zamanı sesten gelmiyor.");
-  const wantBands = kineticOn || (noPicture && !c.photo);
 
-  const inputs: Inputs = { source: t.source };
+  const inputs: Inputs = { source: t.source! };
   if (c.logo) {
-    inputs.logo = readImage(
+    inputs.logo = checkImageStream(
       c.logo.file,
       10 * 1024 * 1024,
       "Logo dosyası çok büyük (10 MB üstü).",
@@ -189,24 +181,21 @@ export async function renderChrome(
     );
   }
   if (c.photo) {
-    inputs.photo = readPhotoOrVideo(c.photo.file);
+    inputs.photo = checkPhotoOrVideoStream(c.photo.file);
   }
   if (c.cover) {
-    inputs.cover = readImage(
+    inputs.cover = checkImageStream(
       c.cover.file,
       25 * 1024 * 1024,
       "Kapak görseli çok büyük (25 MB üstü).",
       "Kapak görseli JPEG, PNG, WebP ya da SVG olmalı.",
     );
   }
-  if (wantBands || loud) {
-    const wave = await waveformOf(t.source, span.end, (s) => progress(s * 0.15, "ses okunuyor"), Boolean(t.vocals && loud));
-    inputs.bands = wave.bands;
-    inputs.loudness = wave.loudness;
-  }
-  // 44-byte WAV header, then 16-bit mono PCM at 48 kHz.
-  if (dub) inputs.dub = readFileSync(dubWavPath(t.id)).subarray(44);
-  if (c.fontFile) inputs.font = readFileSync(c.fontFile);
+  if (wantBands && bands) inputs.bands = bands;
+  if (loud && loudness) inputs.loudness = loudness;
+  // 44-byte WAV header skipped via stream offset, streaming 16-bit mono PCM at 48 kHz directly from disk.
+  if (dub) inputs.dub = { file: dubWavPath(t.id), offset: 44 };
+  if (c.fontFile) inputs.font = { file: c.fontFile };
 
   const frame = frameFor(o, info, noPicture);
   const hevc = o.codec === "hevc";
@@ -230,8 +219,6 @@ export async function renderChrome(
           mime: (/\.jpe?g$/i.test(o.output) ? "image/jpeg" : "image/png") as "image/png" | "image/jpeg",
         }
       : undefined;
-  // The file's own sound, in file time: the voice is replaced by the tone there (before the dub goes over it).
-  const bleeps = bleepRanges(t.words).filter((r) => r.end > span.start && r.start < span.end);
   const job = (encoder: Encode["encoder"]): BurnJob => ({
     words: shownWords,
     secondary: shownSecondary,
@@ -275,5 +262,5 @@ export async function renderChrome(
   progress(1);
   if (result.fontMissing) notes.push(`Yazı tipinde şu Türkçe harfler yok: ${result.fontMissing}; bunlar yedek yazı tipiyle çizildi.`);
   const size = frame.out;
-  return { output: o.output, seconds: keptLength(parts), cuts: cuts.length, size: `${size.width}x${size.height}`, dubbed: !!dub, notes, gpu: result.gpu };
+  return { output: o.output, seconds: length, cuts: cuts.length, size: `${size.width}x${size.height}`, dubbed: !!dub, notes, gpu: result.gpu };
 }

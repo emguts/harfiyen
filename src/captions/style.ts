@@ -20,7 +20,14 @@ export const shownPhoto = (s: CaptionSettings, have: boolean): "video" | "blur" 
 
 /** A still photo framed on a ground, the captions below it; null when the photo covers the frame. */
 export const photoLayoutOf = (s: CaptionSettings): PhotoLayout | null =>
-  s.photoFrame && !s.photoBlur ? { backdrop: s.photoFrame, color: s.photoFrameColor ?? "#000000" } : null;
+  s.photoFrame && !s.photoBlur
+    ? {
+        backdrop: s.photoFrame,
+        color: s.photoFrameColor ?? "#000000",
+        ...(s.bottomMargin !== undefined && { bottomMargin: s.bottomMargin }),
+        ...(s.photoFrameSize !== undefined && { size: s.photoFrameSize }),
+      }
+    : null;
 
 export type PresetId =
   | "klasik"
@@ -75,6 +82,8 @@ export interface CaptionSettings {
   italic?: boolean;
   /** Space between letters in em (negative: tighter). Missing: none. */
   tracking?: number;
+  /** Bottom margin as a share of frame height (when position is "bottom"). Missing: 0.16 upright, 0.08 landscape. */
+  bottomMargin?: number;
   position: "bottom" | "middle" | "top";
   textColor: string;
   accentColor: string;
@@ -111,6 +120,8 @@ export interface CaptionSettings {
   photoFrame?: PhotoBackdrop;
   /** The ground for photoFrame "solid" (#rrggbb). Missing: black. */
   photoFrameColor?: string;
+  /** Max framed-photo box size as a share of the shorter side. Missing: automatic padding. */
+  photoFrameSize?: number;
   /** Settings the user changed by hand: switching preset keeps them. Missing before there was this. */
   overrides?: StyleKey[];
 }
@@ -137,6 +148,7 @@ export interface Preset {
     | "weight"
     | "italic"
     | "tracking"
+    | "bottomMargin"
     | "aura"
     | "auraStyle"
     | "voiceEmphasis"
@@ -150,6 +162,7 @@ export interface Preset {
     | "photoBlur"
     | "photoFrame"
     | "photoFrameColor"
+    | "photoFrameSize"
     | "overrides"
   >;
 }
@@ -379,6 +392,7 @@ export const settingsFor = (id: PresetId, prev?: CaptionSettings): CaptionSettin
     weight: prev?.weight,
     italic: prev?.italic,
     tracking: prev?.tracking,
+    bottomMargin: prev?.bottomMargin,
     aura: prev?.aura ?? "cini",
     auraStyle: prev?.auraStyle ?? "aura",
     voiceEmphasis: prev?.voiceEmphasis ?? false,
@@ -392,6 +406,7 @@ export const settingsFor = (id: PresetId, prev?: CaptionSettings): CaptionSettin
     photoBlur: prev?.photoBlur ?? false,
     photoFrame: prev?.photoFrame,
     photoFrameColor: prev?.photoFrameColor,
+    photoFrameSize: prev?.photoFrameSize,
     ...presetById(id).defaults,
     ...Object.fromEntries(overrides.map((k) => [k, prev![k]])),
     overrides,

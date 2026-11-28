@@ -21,6 +21,7 @@ export interface Look {
   photoBlur?: boolean;
   photoFrame?: "tint" | "solid" | "blur";
   photoFrameColor?: string;
+  photoFrameSize?: number;
   /** The project uses a font the user added from a file, which is not inside the project file. */
   missingFont?: boolean;
   aspect?: Aspect;
@@ -102,6 +103,7 @@ export function lookOf(app: Record<string, unknown> | undefined): Look {
     }
     if (s.italic === true) look.captions.italic = true;
     if (num(s.tracking)) look.captions.tracking = s.tracking;
+    if (num(s.bottomMargin)) look.captions.bottomMargin = s.bottomMargin;
     if (num(s.weight)) look.chromeOnly.push({ why: "yazı kalınlığı", note: `Projedeki yazı kalınlığı (${s.weight}) Chrome olmadan çizilemedi; ffmpeg yalnızca kalın ya da normal yazar.` });
     if (hex(s.textColor)) look.captions.color = hex(s.textColor);
     if (hex(s.accentColor)) look.captions.accent = hex(s.accentColor);
@@ -137,6 +139,7 @@ export function lookOf(app: Record<string, unknown> | undefined): Look {
       look.photoBlur = s.photoBlur === true;
       if (s.photoFrame === "tint" || s.photoFrame === "solid" || s.photoFrame === "blur") look.photoFrame = s.photoFrame;
       if (typeof s.photoFrameColor === "string") look.photoFrameColor = s.photoFrameColor;
+      if (num(s.photoFrameSize)) look.photoFrameSize = s.photoFrameSize;
     }
   }
 
@@ -172,7 +175,7 @@ export interface AppLookUpdate {
   emphasis?: boolean;
   speakerNames?: boolean;
   logo?: { corner: Corner; size: number; opacity: number };
-  photo?: { blur?: boolean; frame?: "tint" | "solid" | "blur"; frameColor?: string };
+  photo?: { blur?: boolean; frame?: "tint" | "solid" | "blur"; frameColor?: string; frameSize?: number };
   aspect?: Aspect;
   fit?: "fill" | "fit";
   backdrop?: "black" | "blur";
@@ -208,6 +211,7 @@ export function saveLookToApp(prev: Record<string, unknown> | undefined, u: AppL
     if (u.photo.blur !== undefined) s.photoBlur = u.photo.blur;
     s.photoFrame = u.photo.frame;
     if (u.photo.frameColor !== undefined) s.photoFrameColor = u.photo.frameColor;
+    if (u.photo.frameSize !== undefined) s.photoFrameSize = u.photo.frameSize;
   }
   if (u.logo) {
     s.logo = { on: true, corner: u.logo.corner, size: u.logo.size, opacity: u.logo.opacity };

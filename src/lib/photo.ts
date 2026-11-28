@@ -20,19 +20,44 @@ export interface UserPhoto {
 }
 
 const RASTER = 3840;
+/** Video still bitmaps are only used for preview stills/style cards; cap to 1080p to save ~25 MB/video. */
+const VIDEO_RASTER = 1920;
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 250 * 1024 * 1024;
 
 let state: { photo: UserPhoto | null; ready: boolean } = { photo: null, ready: false };
+/** Incremented on every set/remove so an earlier startup read or slower set never overwrites newer state. */
+let gen = 0;
 const subscribers = new Set<() => void>();
+
+function disposePhoto(p: UserPhoto) {
+  URL.revokeObjectURL(p.url);
+  if (p.thumbUrl !== p.url) URL.revokeObjectURL(p.thumbUrl);
+  try {
+    p.bitmap.close();
+  } catch {
+    /* already closed */
+  }
+}
 
 function publish(photo: UserPhoto | null) {
   const old = state.photo;
   if (old && old !== photo) {
     URL.revokeObjectURL(old.url);
     if (old.thumbUrl !== old.url) URL.revokeObjectURL(old.thumbUrl);
-    // The player may draw it once more before it hears of the new one.
-    setTimeout(() => old.bitmap.close(), 1000);
+    // Defer closing until after the next paint frames so an in-flight draw finishes cleanly.
+    const closeOld = () => {
+      try {
+        old.bitmap.close();
+      } catch {
+        /* already closed */
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(closeOld));
+    } else {
+      setTimeout(closeOld, 100);
+    }
   }
   state = { photo, ready: true };
   for (const f of subscribers) f();
@@ -76,6 +101,8 @@ async function decodeVideo(name: string, blob: Blob): Promise<UserPhoto> {
   v.playsInline = true;
   v.preload = "auto";
   v.src = url;
+  let bitmap: ImageBitmap | null = null;
+  let thumbCanvas: OffscreenCanvas | null = null;
   try {
     await new Promise<void>((resolve, reject) => {
       v.onloadeddata = () => resolve();
@@ -93,22 +120,27 @@ async function decodeVideo(name: string, blob: Blob): Promise<UserPhoto> {
         v.onerror = () => resolve();
       });
     }
-    const scale = Math.min(1, RASTER / Math.max(w, h));
-    const bitmap = await createImageBitmap(v, {
+    const scale = Math.min(1, VIDEO_RASTER / Math.max(w, h));
+    bitmap = await createImageBitmap(v, {
       resizeWidth: Math.max(1, Math.round(w * scale)),
       resizeHeight: Math.max(1, Math.round(h * scale)),
       resizeQuality: "high",
     });
     const tScale = Math.min(1, 320 / Math.max(w, h));
-    const thumbCanvas = new OffscreenCanvas(Math.max(1, Math.round(w * tScale)), Math.max(1, Math.round(h * tScale)));
+    thumbCanvas = new OffscreenCanvas(Math.max(1, Math.round(w * tScale)), Math.max(1, Math.round(h * tScale)));
     thumbCanvas.getContext("2d")!.drawImage(bitmap, 0, 0, thumbCanvas.width, thumbCanvas.height);
     const thumbBlob = await thumbCanvas.convertToBlob({ type: "image/jpeg", quality: 0.82 });
     const thumbUrl = URL.createObjectURL(thumbBlob);
     return { kind: "video", name, url, thumbUrl, bitmap, video: blob };
   } catch (e) {
+    bitmap?.close();
     URL.revokeObjectURL(url);
     throw e;
   } finally {
+    if (thumbCanvas) {
+      thumbCanvas.width = 0;
+      thumbCanvas.height = 0;
+    }
     v.removeAttribute("src");
     v.load();
   }
@@ -119,9 +151,20 @@ async function toMedia(name: string, blob: Blob): Promise<UserPhoto> {
   return decodeImage(name, blob);
 }
 
+const initGen = gen;
 getAsset("photo")
-  .then(async (l) => publish(l ? await toMedia(l.name, l.blob) : null))
-  .catch(() => publish(null));
+  .then(async (l) => {
+    if (initGen !== gen) return;
+    const media = l ? await toMedia(l.name, l.blob) : null;
+    if (initGen !== gen) {
+      if (media) disposePhoto(media);
+      return;
+    }
+    publish(media);
+  })
+  .catch(() => {
+    if (initGen === gen) publish(null);
+  });
 
 /** The background photo or video, null when there is none; `ready` once storage has been read. */
 export const usePhoto = () => useSyncExternalStore(subscribe, () => state);
@@ -130,6 +173,7 @@ export async function setPhotoFile(file: File): Promise<void> {
   const video = isVideoBlob(file, file.name);
   if (video && file.size > MAX_VIDEO_BYTES) throw new Error("Video çok büyük (250 MB üstü).");
   if (!video && file.size > MAX_IMAGE_BYTES) throw new Error("Fotoğraf çok büyük (25 MB üstü).");
+  const myGen = ++gen;
   let media: UserPhoto;
   try {
     media = await toMedia(stripExt(file.name), file);
@@ -140,12 +184,25 @@ export async function setPhotoFile(file: File): Promise<void> {
         : "Bu dosya resim olarak açılamadı (JPEG, PNG, WebP ya da SVG olmalı).",
     );
   }
-  await saveAsset("photo", { name: media.name, blob: file });
+  if (myGen !== gen) {
+    disposePhoto(media);
+    return;
+  }
+  try {
+    await saveAsset("photo", { name: media.name, blob: file });
+  } catch (e) {
+    disposePhoto(media);
+    throw e;
+  }
+  if (myGen !== gen) {
+    disposePhoto(media);
+    return;
+  }
   publish(media);
 }
 
 export async function removePhoto(): Promise<void> {
+  const myGen = ++gen;
   await deleteAsset("photo");
-  publish(null);
+  if (myGen === gen) publish(null);
 }
-

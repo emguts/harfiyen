@@ -151,6 +151,31 @@ const RANGES = [
 ];
 
 const loaded = new WeakMap<FontFaceSet, Map<string, Promise<void>>>();
+const registeredFaces = new WeakMap<FontFaceSet, Map<FontId, FontFace[]>>();
+
+function trackFace(set: FontFaceSet, id: FontId, face: FontFace) {
+  let byId = registeredFaces.get(set);
+  if (!byId) registeredFaces.set(set, (byId = new Map()));
+  let list = byId.get(id);
+  if (!list) byId.set(id, (list = []));
+  list.push(face);
+  set.add(face);
+}
+
+/** Remove a font's registered FontFaces from a FontFaceSet and clear its load cache. */
+export function unloadCaptionFont(id: FontId, set: FontFaceSet) {
+  const byId = registeredFaces.get(set);
+  const faces = byId?.get(id);
+  if (faces) {
+    for (const face of faces) set.delete(face);
+    byId!.delete(id);
+  }
+  const m = loaded.get(set);
+  if (m) {
+    m.delete(id);
+    m.delete(`${id}|italic`);
+  }
+}
 
 /**
  * Register a caption font on a FontFaceSet (document.fonts or a worker's self.fonts).
@@ -164,28 +189,33 @@ export function loadCaptionFont(id: FontId, set: FontFaceSet, italic = false): P
   const cacheKey = withItalic ? `${id}|italic` : id;
   let p = m.get(cacheKey);
   if (!p) {
-    p = (isUserFont(id) ? userFontsReady.catch(() => {}) : Promise.resolve()).then(async () => {
-      const f = fontById(id);
-      if (f.id !== id) return loadCaptionFont(f.id, set, italic); // Not here: its fallback.
-      if (f.data) {
-        const face = new FontFace(captionFamily(id), f.data, f.weightRange ? { weight: f.weightRange } : {});
-        await Promise.all([face.load().then((x) => set.add(x)), loadCaptionFont(FALLBACK, set)]);
-        return;
-      }
-      const faces = (files: string[], style: "normal" | "italic") =>
-        files.map(async (url, i) => {
-          const face = new FontFace(captionFamily(id), `url(${url})`, {
-            weight: f.weightRange,
-            style,
-            unicodeRange: RANGES[i],
+    p = (isUserFont(id) ? userFontsReady.catch(() => {}) : Promise.resolve())
+      .then(async () => {
+        const f = fontById(id);
+        if (f.id !== id) return loadCaptionFont(f.id, set, italic); // Not here: its fallback.
+        if (f.data) {
+          const face = new FontFace(captionFamily(id), f.data, f.weightRange ? { weight: f.weightRange } : {});
+          await Promise.all([face.load().then((x) => trackFace(set, id, x)), loadCaptionFont(FALLBACK, set)]);
+          return;
+        }
+        const faces = (files: string[], style: "normal" | "italic") =>
+          files.map(async (url, i) => {
+            const face = new FontFace(captionFamily(id), `url(${url})`, {
+              weight: f.weightRange,
+              style,
+              unicodeRange: RANGES[i],
+            });
+            trackFace(set, id, await face.load());
           });
-          set.add(await face.load());
-        });
-      await Promise.all([
-        ...faces(f.files!, "normal"),
-        ...(withItalic ? faces(f.italicFiles!, "italic") : []),
-      ]);
-    });
+        await Promise.all([
+          ...faces(f.files!, "normal"),
+          ...(withItalic ? faces(f.italicFiles!, "italic") : []),
+        ]);
+      })
+      .catch((e) => {
+        m.delete(cacheKey);
+        throw e;
+      });
     m.set(cacheKey, p);
   }
   return p;

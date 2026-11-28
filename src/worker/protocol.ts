@@ -28,13 +28,16 @@ export type ToWorker =
   /** Punctuate and true-case plain words (one entry per transcript word). */
   | { type: "punctuate"; id: number; words: string[] }
   /** Whisper only: times for known words in parts of a file (a pasted text); `vocals`: in the separated vocals. */
-  | { type: "align"; id: number; file: File; lang: string; spans: AlignSpan[]; vocals?: boolean };
+  | { type: "align"; id: number; file: File; lang: string; spans: AlignSpan[]; vocals?: boolean }
+  /** Release all loaded ONNX sessions and WebGPU device before worker termination. */
+  | { type: "unload" };
 
 /** Words said somewhere in start..end (at most 30 s) of a file. */
 export interface AlignSpan {
   start: number;
   end: number;
   words: string[];
+  lineStarts?: boolean[];
 }
 
 /** `gpu`: WebGPU failed; the page restarts the worker on the CPU. */
@@ -89,7 +92,8 @@ export type FromWorker =
   /** Per span, a time per word, or null where that span could not be aligned. */
   | { type: "aligned"; id: number; spans: ({ start: number; end: number }[] | null)[] }
   | { type: "align-error"; id: number; message: string }
-  | { type: "error"; jobId: number | null; code: ErrorCode; message: string };
+  | { type: "error"; jobId: number | null; code: ErrorCode; message: string }
+  | { type: "unloaded" };
 
 export const PEAK_STEP = 0.1;
 export { BAND_RATE } from "../render/aura";
