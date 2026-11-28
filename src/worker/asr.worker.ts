@@ -16,7 +16,7 @@ import { modelFileUrl, modelInfo, packFileUrl, PUNCT_PACK, VOCALS_PACK, type Mod
 import { Formatter, type FormatterConfig } from "../punct/formatter";
 import type { WordPieceVocab } from "../punct/wordpiece";
 import { createBatchFetcher, fetchAll, fetchManifest, fetchOne } from "./modelStore";
-import { readPcm, readVocals } from "./pcm";
+import { pcmFloat, readPcm, readVocals } from "./pcm";
 import { OnlineFbank } from "../engine/fbank";
 import { BandTracker } from "../render/aura";
 import { WhisperEngine, type WhisperConfig } from "../whisper";
@@ -651,13 +651,13 @@ async function alignAudio(id: number, file: File, lang: string, spans: AlignSpan
   }
 }
 
-async function transcribePcm(job: Job, pcm: Float32Array, sampleRate: number, endAt?: number) {
+async function transcribePcm(job: Job, pcm: Float32Array | Int16Array, sampleRate: number, endAt?: number) {
   post({ type: "meta", jobId: job.id, duration: pcm.length / sampleRate });
   job.setSampleRate(sampleRate);
   const step = sampleRate * 2;
   const end = endAt === undefined ? pcm.length : Math.min(pcm.length, Math.round(endAt * sampleRate));
   for (let i = Math.round(job.offset * sampleRate); i < end && !job.isCancelled; i += step) {
-    await job.pushChannels([pcm.subarray(i, Math.min(end, i + step))]);
+    await job.pushChannels([pcmFloat(pcm, i, Math.min(end, i + step))]);
   }
 }
 

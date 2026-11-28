@@ -14,7 +14,8 @@ export type ToWorker =
   | {
       type: "transcribe-pcm";
       jobId: number;
-      pcm: Float32Array;
+      /** 16-bit: the file's audio decoded once by the waveform worker (src/lib/sharedPcm.ts). */
+      pcm: Float32Array | Int16Array;
       sampleRate: number;
       options: DecodeOptions;
       startAt?: number;
