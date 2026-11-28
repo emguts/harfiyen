@@ -2,7 +2,7 @@
 // translation, the jump cut and the exports all keep the file's times, so
 // any word, old or new, finds its speaker by when it is said.
 
-import { turnsOf, type Turn } from "../diarize";
+import { turnsOf, type Turn } from "../diarize/turns";
 import type { Word } from "../engine";
 
 export type { Turn };

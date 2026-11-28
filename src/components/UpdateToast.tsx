@@ -1,13 +1,25 @@
 import { useEffect, useState } from "react";
+import { onStaleBuild } from "../lib/staleBuild";
 import { IconClose } from "./icons";
 
 /**
  * Shown when a service worker from a newer build takes over a page that runs
- * older code. Reloading is the user's call: a running transcription would be
- * lost.
+ * older code, or when a file of this page's build (a lazy panel, a worker) is
+ * gone from the host since a deploy. Reloading is the user's call: a running
+ * transcription would be lost.
  */
 export function UpdateToast({ busy }: { busy: boolean }) {
   const [ready, setReady] = useState(false);
+  const [stale, setStale] = useState(false);
+
+  useEffect(
+    () =>
+      onStaleBuild(() => {
+        setStale(true);
+        setReady(true);
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
@@ -30,6 +42,7 @@ export function UpdateToast({ busy }: { busy: boolean }) {
         <span className="size-2 flex-none rounded-full bg-firuze shadow-[0_0_8px_rgba(54,194,180,0.7)]" aria-hidden />
         <span className="min-w-0">
           <span className="font-medium text-fg-strong">Yeni sürüm hazır</span>
+          {stale && !busy && <span className="text-fg-3"> · devam etmek için sayfayı yenileyin</span>}
           {busy && <span className="text-fg-3"> · işlem sürüyor, yenileyince kesilir</span>}
         </span>
         <button

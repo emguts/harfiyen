@@ -1,9 +1,26 @@
 import { captionStack, fontById, type FontId } from "../../../captions/fonts";
 import type { Word } from "../../../engine";
 import type { Cue } from "../../../lib/cues";
-import { Kinetic3DStage } from "../../kinetic3d";
+import type { Kinetic3DStage } from "../../kinetic3d";
 import { easeInCubic, easeOutCubic, groupAt, upperWord, withAlpha, wrapWords } from "../drawUtils";
 import type { KineticPalette } from "../types";
+
+// The WebGL2 stage (kinetic3d.ts) is only needed by "dugum": it is fetched when that style is first used.
+let Stage3D: typeof Kinetic3DStage | null = null;
+let stage3DLoad: Promise<void> | null = null;
+
+/** Loads the 3D knot stage's code; resolves once drawKnotScene can draw the knot. */
+export function loadStage3D(): Promise<void> {
+  return (stage3DLoad ??= import("../../kinetic3d").then(
+    (m) => {
+      Stage3D = m.Kinetic3DStage;
+    },
+    (err) => {
+      stage3DLoad = null;
+      throw err;
+    },
+  ));
+}
 
 let sharedStage3D: Kinetic3DStage | null = null;
 let stage3DRefs = 0;
@@ -43,9 +60,10 @@ export function disposeStage3D() {
   }
 }
 
-function getStage3D(): Kinetic3DStage {
+function getStage3D(): Kinetic3DStage | null {
   cancelIdleDispose();
-  return (sharedStage3D ??= new Kinetic3DStage());
+  if (!Stage3D) return null;
+  return (sharedStage3D ??= new Stage3D());
 }
 
 export function drawKnotScene(
@@ -67,7 +85,8 @@ export function drawKnotScene(
   const g3 = groups[ci];
   let active3 = 0;
   for (let i = 0; i < g3.words.length && g3.words[i].start <= t; i++) active3 = i;
-  getStage3D().render(ctx, W, H, g3, active3, t, energy, punch, fontId, pal, lang, loud);
+  // Until the stage's code has arrived only the line is drawn.
+  getStage3D()?.render(ctx, W, H, g3, active3, t, energy, punch, fontId, pal, lang, loud);
 
   drawKnotLine(ctx, groups, W, H, pal, fontId, lang, loud, t, punch);
 }

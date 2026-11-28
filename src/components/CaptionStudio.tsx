@@ -14,7 +14,7 @@ import { hasDottedI, TRANSCRIPT_LANG } from "../lib/lang";
 import { OPT, OPT_NOTE, OPT_TEXT, OPT_TITLE, Select } from "./Select";
 import { LogoSection } from "./LogoSection";
 import { StylePicker } from "./StylePicker";
-import { Hint, LinkButton, Range, Row, RowGroup, RowLabel, RowValue, Section, Switch } from "./ui";
+import { Hint, LinkButton, Range, Row, RowGroup, RowLabel, RowValue, Section, STUDIO, Switch } from "./ui";
 
 const SWATCH =
   "relative size-[22px] cursor-pointer rounded-full border border-line-strong p-0 transition-[transform,outline-color] duration-150 ease-[ease] hover:scale-112";
@@ -28,9 +28,6 @@ const BG_LOOK = {
   shadow: "[text-shadow:0_1px_4px_rgba(0,0,0,0.9)]",
   glass: "shadow-[inset_0_0_0_5px_rgba(255,255,255,0.25)] [text-shadow:0_1px_2px_rgba(0,0,0,0.5)]",
 };
-
-/** Inspector body: no border or padding of its own; dims while disabled. */
-export const STUDIO = "m-0 min-w-0 border-0 p-0 pb-5 disabled:opacity-50";
 
 export function Swatches({
   label,

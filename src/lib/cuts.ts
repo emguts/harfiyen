@@ -4,7 +4,7 @@
 // leave them out (output time).
 
 import type { Word } from "../engine";
-import { BAND_RATE } from "../render/aura";
+import { BAND_RATE } from "../render/bands";
 import type { TimeRange } from "./useTranscriber";
 
 export interface JumpCut {

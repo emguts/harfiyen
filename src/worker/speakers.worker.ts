@@ -2,7 +2,8 @@
 // Who speaks when (src/diarize), on the CPU: the audio is read and turned into fbank frames
 // as it is decoded, then each window of speech gets a voice print.
 
-import { ALL_FORMATS, AudioSampleSink, BlobSource, Input } from "mediabunny";
+import { AudioSampleSink } from "mediabunny";
+import { openInput } from "../lib/mediaFormats";
 import * as ort from "onnxruntime-web/webgpu";
 import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url";
 import ortMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url";
@@ -110,7 +111,7 @@ async function run(m: Extract<ToSpeakers, { type: "diarize" }>) {
     return;
   }
 
-  const input = new Input({ source: new BlobSource(m.file!), formats: ALL_FORMATS });
+  const input = openInput(m.file!);
   try {
     let track;
     try {

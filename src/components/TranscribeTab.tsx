@@ -11,7 +11,6 @@ import type { TranslationLang } from "../lib/translation";
 import type { EngineState, Job } from "../lib/useTranscriber";
 import { translateProgress, type TranslateState } from "../lib/useTranslator";
 import { modelInfo, MT_PACKS, mtRoute, type ModelId } from "../models";
-import { STUDIO } from "./CaptionStudio";
 import { CheckSection } from "./CheckSection";
 import { Progress } from "./Indicators";
 import { JumpCutSection, type JumpCutSummary } from "./JumpCutSection";
@@ -19,7 +18,7 @@ import { MethodPicker, methodTitle } from "./MethodPicker";
 import { OPT, OPT_NOTE, OPT_TEXT, OPT_TITLE, Select, type Option } from "./Select";
 import { SpeakersSection } from "./SpeakersSection";
 import { TimingSection } from "./TimingSection";
-import { Button, Hint, Row, RowGroup, RowLabel, Section, SectionActions, Switch } from "./ui";
+import { Button, Hint, Row, RowGroup, RowLabel, Section, SectionActions, STUDIO, Switch } from "./ui";
 import { VideoLang } from "./VideoLang";
 
 // Each option shows its result rather than its rule.

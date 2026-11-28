@@ -69,13 +69,18 @@ function KineticCard({
     if (!g) return;
     g.clearRect(0, 0, c.width, c.height);
     const r = new KineticRenderer(SAMPLE, { ...kinetic, on: true, style: id, backdrop }, FRAME.w, FRAME.h);
-    try {
-      const img = r.frame(1.22, { low: 0.5, mid: 0.65, high: 0.4 });
-      if (img) g.drawImage(img.source, 0, 0, c.width, c.height);
-    } finally {
-      (r as { destroy?: () => void }).destroy?.();
-    }
+    let live = true;
+    // Some styles fetch their scene's code first.
+    r.ready
+      .catch(() => {})
+      .then(() => {
+        if (!live) return;
+        const img = r.frame(1.22, { low: 0.5, mid: 0.65, high: 0.4 });
+        if (img) g.drawImage(img.source, 0, 0, c.width, c.height);
+      })
+      .finally(() => r.destroy());
     return () => {
+      live = false;
       c.width = 0;
       c.height = 0;
     };

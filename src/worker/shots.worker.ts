@@ -3,7 +3,8 @@
 // before (src/lib/shots.ts decides which differences are cuts). Only the picture is decoded, at a
 // tiny size, so it reads many times faster than real time.
 
-import { ALL_FORMATS, BlobSource, CanvasSink, Input } from "mediabunny";
+import { CanvasSink } from "mediabunny";
+import { openInput } from "../lib/mediaFormats";
 import { CutDetector, frameDiff, grey } from "../lib/shots";
 
 declare const self: DedicatedWorkerGlobalScope;
@@ -22,7 +23,7 @@ let queue: Promise<void> = Promise.resolve();
 
 async function read(id: number, file: File) {
   if (id !== current) return;
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = openInput(file);
   try {
     const track = await input.getPrimaryVideoTrack();
     if (id !== current) return;

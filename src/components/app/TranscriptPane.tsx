@@ -1,4 +1,4 @@
-import type { ComponentProps } from "react";
+import { Suspense, type ComponentProps } from "react";
 import type { LangChoice, Word } from "../../engine";
 import type { JumpCut } from "../../lib/cuts";
 import { clock, duration as fmtDuration } from "../../lib/format";
@@ -8,13 +8,17 @@ import type { Translation, TranslationLang } from "../../lib/translation";
 import type { Player } from "../../lib/usePlayer";
 import type { EngineState, Job, TimeRange } from "../../lib/useTranscriber";
 import { modelInfo, type ModelInfo } from "../../models";
-import { AlignBar, type TapPlayback } from "../AlignBar";
+import type { TapPlayback } from "../AlignBar";
 import { FindBar, type Find } from "../FindBar";
 import { IconAlignText, IconSearch, IconUndo } from "../icons";
 import { SideBySide } from "../SideBySide";
 import { Transcript } from "../Transcript";
 import { Button, EmptyNote, IconButton, Pane, PaneBody, PaneHead, PaneMeta, PaneTitle } from "../ui";
 import { VideoLang } from "../VideoLang";
+import { lazyNamed } from "../LazyPanel";
+
+// The align window (paste lyrics or a script, tap along) is fetched when it is first opened.
+const AlignBar = lazyNamed(() => import("../AlignBar"), "AlignBar");
 
 /** TR / EN in the transcript pane's head. */
 const LANG_BTN =
@@ -226,19 +230,21 @@ export function TranscriptPane({
         )}
       </PaneHead>
       {aligning && canAlign && (
-        <AlignBar
-          text={alignDraft}
-          onText={setAlignDraft}
-          lang={sourceLang}
-          lineCount={alignLineCount}
-          refineIssue={refineIssue}
-          progress={alignProgress}
-          playback={job?.file ? tapPlayback : null}
-          onAlign={onAlign}
-          onPlaceLines={onPlaceLines}
-          onTaps={onTaps}
-          onClose={() => setAligning(false)}
-        />
+        <Suspense fallback={null}>
+          <AlignBar
+            text={alignDraft}
+            onText={setAlignDraft}
+            lang={sourceLang}
+            lineCount={alignLineCount}
+            refineIssue={refineIssue}
+            progress={alignProgress}
+            playback={job?.file ? tapPlayback : null}
+            onAlign={onAlign}
+            onPlaceLines={onPlaceLines}
+            onTaps={onTaps}
+            onClose={() => setAligning(false)}
+          />
+        </Suspense>
       )}
       {found && (
         <FindBar
