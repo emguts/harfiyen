@@ -35,8 +35,13 @@ class Score {
   examples: { fp: string[]; fn: string[] } = { fp: [], fn: [] };
   add(ref: boolean, ours: boolean, context: () => string) {
     if (ref && ours) this.tp++;
-    else if (ours) this.examples.fp.push(context()), this.fp++;
-    else if (ref) this.examples.fn.push(context()), this.fn++;
+    else if (ours) {
+      this.examples.fp.push(context());
+      this.fp++;
+    } else if (ref) {
+      this.examples.fn.push(context());
+      this.fn++;
+    }
   }
   line(name: string) {
     const pct = (a: number, b: number) => (b ? ((100 * a) / b).toFixed(1).padStart(5) + "%" : "    -");

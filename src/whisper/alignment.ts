@@ -282,7 +282,7 @@ export function alignWords(
     else if (isStart && isEnd) {
       if (peakSec !== null) {
         let ns = Math.max(w.start, peakSec - cap / 2);
-        let ne = Math.min(w.end, ns + cap);
+        const ne = Math.min(w.end, ns + cap);
         ns = Math.max(w.start, ne - cap);
         w.start = ns;
         w.end = ne;
@@ -294,7 +294,7 @@ export function alignWords(
       const midCap = Math.max(cap, 2.5);
       if (peakSec !== null) {
         let ns = Math.max(w.start, peakSec - midCap / 2);
-        let ne = Math.min(w.end, ns + midCap);
+        const ne = Math.min(w.end, ns + midCap);
         ns = Math.max(w.start, ne - midCap);
         w.start = ns;
         w.end = ne;
