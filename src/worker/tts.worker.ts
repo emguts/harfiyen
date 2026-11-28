@@ -112,6 +112,7 @@ let usedWebGpu = false;
 
 async function load(jobId: number, model: VoiceModel): Promise<Speaker> {
   const pack = VOICE_PACKS[model];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- each engine casts it to its own manifest type
   const { data: meta } = await fetchManifest<Record<string, any>>(packFileUrl(pack, pack.manifest));
   if (!meta) throw new Error("Seslendirme modeli bulunamadı. Önce `npm run models` çalıştırılmalı.");
   const names = pack.files;

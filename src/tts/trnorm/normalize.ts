@@ -307,11 +307,13 @@ const UNIT_WORDS_RE = byLength(
 // --------------------------------------------------------------------------- passes
 
 // emoji, pictographs, flags, skin tones, keycap marks: not read aloud (a raw emoji reaches the TTS model otherwise)
+// eslint-disable-next-line no-misleading-character-class -- lone variation selectors / keycap mark are meant to be stripped
 const EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{1FC00}-\u{1FFFD}☀-➿⬀-⯿⌀-⏿︎️⃣]+/gu;
 
 function preclean(text: string): string {
   text = text.normalize("NFC").replaceAll(MARK, "");
   text = text.replace(EMOJI_RE, " ");
+  // eslint-disable-next-line no-misleading-character-class -- zero-width characters, stripped one by one
   text = text.replace(/[​‌‍﻿]/g, "");
   text = text.replaceAll("\xa0", " ").replaceAll(" ", " ");
   // apostrophes between word characters -> '

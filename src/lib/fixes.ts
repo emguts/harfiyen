@@ -15,7 +15,7 @@ export const FIXES: { id: FixId; name: string }[] = [
 ];
 
 const PUNCT_ONLY = /^[.,;:!?…)\]»”]+$/;
-const OPENER_END = /[(\[«“]$/;
+const OPENER_END = /[([«“]$/;
 const SENTENCE_END = /[.?!…]$/;
 /** Least length a line keeps when its end is pulled back. */
 const MIN_LEN = 0.05;
