@@ -5,6 +5,7 @@ import { DEFAULT_MODEL, isModelId, modelFileUrl, modelInfo, MODELS, type ModelId
 import { allCached, desktop } from "../worker/modelStore";
 import { BAND_RATE, PEAK_STEP, type AlignSpan, type FromWorker, type ProviderChoice, type ToWorker } from "../worker/protocol";
 import { decodeWithAudioContext } from "./decodeFallback";
+import { sharedPcm } from "./sharedPcm";
 import { LiveMeter, type AuraLevels } from "../render/aura";
 import { MicError, startMicrophone, type Microphone } from "./microphone";
 import type { Speakers } from "./speakers";
@@ -171,6 +172,18 @@ class GrowableF32 {
     this.len = 0;
     return out;
   }
+}
+
+/**
+ * Transcribe `file` from `startAt`: from the audio the waveform worker already decoded when there is
+ * some (shared, or copied when the page is not cross-origin isolated), else the worker decodes the
+ * file. Music mode separates the vocals from the file's own stereo audio, so it always decodes.
+ */
+function transcribeMessage(jobId: number, file: File, options: DecodeOptions, startAt: number, endAt?: number): ToWorker {
+  const pcm = options.vocals ? null : sharedPcm(file);
+  return pcm
+    ? { type: "transcribe-pcm", jobId, pcm, sampleRate: 16000, options, startAt, endAt }
+    : { type: "transcribe", jobId, file, options, startAt, endAt };
 }
 
 export function useTranscriber() {
@@ -646,7 +659,7 @@ export function useTranscriber() {
       };
       jobRef.current = j;
       setJob(j);
-      send({ type: "transcribe", jobId: j.id, file: prev.file, options, startAt: at, endAt: range?.end });
+      send(transcribeMessage(j.id, prev.file, options, at, range?.end));
     },
     [prepare, send, stopOthers],
   );
@@ -982,7 +995,7 @@ export function useTranscriber() {
         bands: bandsBuf.current.view(),
         loudness: loudnessBuf.current.view(),
       }));
-      send({ type: "transcribe", jobId: j.id, file: j.file, options: j.options, startAt: at, endAt: range?.end });
+      send(transcribeMessage(j.id, j.file, j.options, at, range?.end));
     },
     [prepare, send, update, setModel],
   );

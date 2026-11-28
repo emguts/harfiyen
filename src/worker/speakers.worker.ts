@@ -11,12 +11,13 @@ import type { Word } from "../engine";
 import type { Ort } from "../engine/models";
 import { packFileUrl, SPEAKER_PACK } from "../models";
 import { createBatchFetcher, fetchManifest } from "./modelStore";
-import { pcmChunks } from "./pcm";
+import { pcmChunks, pcmFloat, type Pcm16 } from "./pcm";
 
 declare const self: DedicatedWorkerGlobalScope;
 
 /**
- * `file` or, for a file the worker cannot decode, its whole audio as `pcm` (16 kHz mono).
+ * `file` or its whole audio as `pcm` (16 kHz mono): already decoded by the waveform worker
+ * (16-bit), or by the page for a file the worker cannot decode.
  * The audio of start..end is read; word times are the file's.
  */
 export type ToSpeakers =
@@ -24,7 +25,7 @@ export type ToSpeakers =
       type: "diarize";
       jobId: number;
       file?: File;
-      pcm?: Float32Array;
+      pcm?: Float32Array | Pcm16;
       start: number;
       end: number;
       words: Word[];
@@ -85,12 +86,12 @@ function getEmbedder(jobId: number) {
   return embedder;
 }
 
-/** Yields slices of a pre-decoded 16 kHz mono Float32Array in small pieces. */
-function* slicePcm(pcm: Float32Array, start: number, end: number): Generator<Float32Array> {
+/** Yields slices of pre-decoded 16 kHz mono audio in small pieces. */
+function* slicePcm(pcm: Float32Array | Pcm16, start: number, end: number): Generator<Float32Array> {
   const from = Math.max(0, Math.round(start * 16000));
   const to = Math.min(pcm.length, Math.round(end * 16000));
   const step = 16000 * 2;
-  for (let i = from; i < to; i += step) yield pcm.subarray(i, Math.min(to, i + step));
+  for (let i = from; i < to; i += step) yield pcmFloat(pcm, i, Math.min(to, i + step));
 }
 
 async function run(m: Extract<ToSpeakers, { type: "diarize" }>) {

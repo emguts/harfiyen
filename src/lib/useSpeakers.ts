@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Word } from "../engine";
 import type { FromSpeakers, ToSpeakers } from "../worker/speakers.worker";
 import { decodeWithAudioContext } from "./decodeFallback";
+import { sharedPcm } from "./sharedPcm";
 import { fromLabels, type Speakers } from "./speakers";
 import { useIdleWorker } from "./useIdleWorker";
 import type { TimeRange } from "./useTranscriber";
@@ -125,7 +126,17 @@ export function useSpeakers() {
       const plain = words.map((x) => ({ text: x.text, start: x.start, end: x.end }));
       pending.current = { words: plain, file, span, speakers, onDone };
       setState({ status: "running", phase: "read", done: 0 });
-      w.postMessage({ type: "diarize", jobId: id, file, start: span.start, end: span.end, words: plain, speakers } satisfies ToSpeakers);
+      // The audio the waveform worker already decoded, if it has (shared, or copied when not isolated).
+      const pcm = sharedPcm(file);
+      w.postMessage({
+        type: "diarize",
+        jobId: id,
+        ...(pcm ? { pcm } : { file }),
+        start: span.start,
+        end: span.end,
+        words: plain,
+        speakers,
+      } satisfies ToSpeakers);
     },
     [ensure, jobId],
   );
