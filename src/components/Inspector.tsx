@@ -4,6 +4,7 @@ import type { GroundPreview } from "../lib/groundPreview";
 import type { DubState, PreviewState, Voice } from "../lib/useDubber";
 import { CaptionStudio } from "./CaptionStudio";
 import { DubPanel } from "./DubPanel";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { SceneStudio } from "./SceneStudio";
 import { TranscribeTab, type TranscribeTabProps } from "./TranscribeTab";
 import { Pane, PaneBody } from "./ui";
@@ -126,61 +127,64 @@ export function Inspector(props: InspectorProps) {
         ))}
       </div>
       <PaneBody>
-        {tab === "captions" ? (
-          <CaptionStudio
-            settings={settings}
-            ground={ground}
-            onChange={onSettings}
-            disabled={burning}
-            lang={captionLang}
-            onScene={() => setTab("scene")}
-            speakerCount={speakers.speakers?.names.length}
-            bleepCount={bleepCount}
-          />
-        ) : tab === "scene" ? (
-          <SceneStudio
-            settings={settings}
-            ground={ground}
-            onChange={onSettings}
-            onCaptions={() => setTab("captions")}
-            video={!audioOnly}
-            disabled={burning}
-          />
-        ) : tab === "dub" ? (
-          <DubPanel
-            state={dub}
-            stale={dubStale}
-            canDub={canDub}
-            busy={burning}
-            onDub={onDub}
-            onCancel={onCancelDub}
-            on={dubOn}
-            onOn={onDubOn}
-            original={dubOriginal}
-            onOriginal={onDubOriginal}
-            onOverflow={onDubOverflow}
-            onExtendTrim={onExtendTrim}
-            fileName={dubName}
-            voice={voice}
-            onVoice={onVoice}
-            preview={preview}
-            onListen={onListen}
-            translation={translation}
-            translationLang={translationLang}
-            sourceLang={sourceLang}
-            translationStale={translationStale}
-            translate={translate}
-            canTranslateDub={canTranslateDub}
-            onTranslateDub={onTranslateDub}
-            onCancelTranslate={onCancelTranslate}
-            textMode={textMode}
-            customText={customText}
-            onCustomText={onCustomText}
-            textRef={textRef}
-          />
-        ) : (
-          <TranscribeTab {...props} />
-        )}
+        {/* Keyed by tab: a tab that failed is tried again when it is opened again. */}
+        <ErrorBoundary key={tab}>
+          {tab === "captions" ? (
+            <CaptionStudio
+              settings={settings}
+              ground={ground}
+              onChange={onSettings}
+              disabled={burning}
+              lang={captionLang}
+              onScene={() => setTab("scene")}
+              speakerCount={speakers.speakers?.names.length}
+              bleepCount={bleepCount}
+            />
+          ) : tab === "scene" ? (
+            <SceneStudio
+              settings={settings}
+              ground={ground}
+              onChange={onSettings}
+              onCaptions={() => setTab("captions")}
+              video={!audioOnly}
+              disabled={burning}
+            />
+          ) : tab === "dub" ? (
+            <DubPanel
+              state={dub}
+              stale={dubStale}
+              canDub={canDub}
+              busy={burning}
+              onDub={onDub}
+              onCancel={onCancelDub}
+              on={dubOn}
+              onOn={onDubOn}
+              original={dubOriginal}
+              onOriginal={onDubOriginal}
+              onOverflow={onDubOverflow}
+              onExtendTrim={onExtendTrim}
+              fileName={dubName}
+              voice={voice}
+              onVoice={onVoice}
+              preview={preview}
+              onListen={onListen}
+              translation={translation}
+              translationLang={translationLang}
+              sourceLang={sourceLang}
+              translationStale={translationStale}
+              translate={translate}
+              canTranslateDub={canTranslateDub}
+              onTranslateDub={onTranslateDub}
+              onCancelTranslate={onCancelTranslate}
+              textMode={textMode}
+              customText={customText}
+              onCustomText={onCustomText}
+              textRef={textRef}
+            />
+          ) : (
+            <TranscribeTab {...props} />
+          )}
+        </ErrorBoundary>
       </PaneBody>
     </Pane>
   );

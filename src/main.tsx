@@ -4,6 +4,7 @@ import "./lib/theme";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { desktop, moveCacheToDisk } from "./worker/modelStore";
 import "./index.css";
 
@@ -12,7 +13,9 @@ void moveCacheToDisk().catch(() => {});
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary whole>
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );
 
