@@ -165,8 +165,14 @@ function matchNormalized(a: string[], b: string[]): number[] {
       const left = score[i * W + j - 1] - GAP_HEARD;
       let best = diag;
       let m = 0;
-      if (up > best) (best = up), (m = 1);
-      if (left > best) (best = left), (m = 2);
+      if (up > best) {
+        best = up;
+        m = 1;
+      }
+      if (left > best) {
+        best = left;
+        m = 2;
+      }
       score[i * W + j] = best;
       move[i * W + j] = m;
     }

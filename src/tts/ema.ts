@@ -25,6 +25,7 @@ const TYPOGRAPHY: Record<string, string> = {
   "’": "'", "‘": "'", "ʼ": "'", "´": "'", "`": "'", "“": '"', "”": '"', "„": '"',
   "«": '"', "»": '"', "–": "-", "—": "-", "−": "-", "…": "...",
 };
+// eslint-disable-next-line no-control-regex -- stripping control characters is the point
 export const UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/g;
 const BLOCK_BYTES = 8 * 1024;
 
