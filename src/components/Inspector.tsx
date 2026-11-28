@@ -1,13 +1,16 @@
-import { useState, type RefObject } from "react";
+import { Suspense, useState, type RefObject } from "react";
 import type { CaptionSettings } from "../captions/style";
 import type { GroundPreview } from "../lib/groundPreview";
 import type { DubState, PreviewState, Voice } from "../lib/useDubber";
-import { CaptionStudio } from "./CaptionStudio";
-import { DubPanel } from "./DubPanel";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { SceneStudio } from "./SceneStudio";
+import { lazyNamed, PanelFallback } from "./LazyPanel";
 import { TranscribeTab, type TranscribeTabProps } from "./TranscribeTab";
 import { Pane, PaneBody } from "./ui";
+
+// Each tab's studio is fetched when the tab is first shown.
+const CaptionStudio = lazyNamed(() => import("./CaptionStudio"), "CaptionStudio");
+const SceneStudio = lazyNamed(() => import("./SceneStudio"), "SceneStudio");
+const DubPanel = lazyNamed(() => import("./DubPanel"), "DubPanel");
 
 const TAB =
   "h-[26px] flex-1 rounded-[5px] border-0 bg-transparent text-[12px] font-medium tracking-[-0.01em] text-fg-2 transition-all duration-150 ease-[ease] hover:not-aria-selected:text-fg aria-selected:bg-raised aria-selected:font-[550] aria-selected:text-fg-strong aria-selected:shadow-[0_1px_3px_var(--shadow-pop),inset_0_1px_0_var(--tint)]";
@@ -129,61 +132,63 @@ export function Inspector(props: InspectorProps) {
       <PaneBody>
         {/* Keyed by tab: a tab that failed is tried again when it is opened again. */}
         <ErrorBoundary key={tab}>
-          {tab === "captions" ? (
-            <CaptionStudio
-              settings={settings}
-              ground={ground}
-              onChange={onSettings}
-              disabled={burning}
-              lang={captionLang}
-              onScene={() => setTab("scene")}
-              speakerCount={speakers.speakers?.names.length}
-              bleepCount={bleepCount}
-            />
-          ) : tab === "scene" ? (
-            <SceneStudio
-              settings={settings}
-              ground={ground}
-              onChange={onSettings}
-              onCaptions={() => setTab("captions")}
-              video={!audioOnly}
-              disabled={burning}
-            />
-          ) : tab === "dub" ? (
-            <DubPanel
-              state={dub}
-              stale={dubStale}
-              canDub={canDub}
-              busy={burning}
-              onDub={onDub}
-              onCancel={onCancelDub}
-              on={dubOn}
-              onOn={onDubOn}
-              original={dubOriginal}
-              onOriginal={onDubOriginal}
-              onOverflow={onDubOverflow}
-              onExtendTrim={onExtendTrim}
-              fileName={dubName}
-              voice={voice}
-              onVoice={onVoice}
-              preview={preview}
-              onListen={onListen}
-              translation={translation}
-              translationLang={translationLang}
-              sourceLang={sourceLang}
-              translationStale={translationStale}
-              translate={translate}
-              canTranslateDub={canTranslateDub}
-              onTranslateDub={onTranslateDub}
-              onCancelTranslate={onCancelTranslate}
-              textMode={textMode}
-              customText={customText}
-              onCustomText={onCustomText}
-              textRef={textRef}
-            />
-          ) : (
-            <TranscribeTab {...props} />
-          )}
+          <Suspense fallback={<PanelFallback />}>
+            {tab === "captions" ? (
+              <CaptionStudio
+                settings={settings}
+                ground={ground}
+                onChange={onSettings}
+                disabled={burning}
+                lang={captionLang}
+                onScene={() => setTab("scene")}
+                speakerCount={speakers.speakers?.names.length}
+                bleepCount={bleepCount}
+              />
+            ) : tab === "scene" ? (
+              <SceneStudio
+                settings={settings}
+                ground={ground}
+                onChange={onSettings}
+                onCaptions={() => setTab("captions")}
+                video={!audioOnly}
+                disabled={burning}
+              />
+            ) : tab === "dub" ? (
+              <DubPanel
+                state={dub}
+                stale={dubStale}
+                canDub={canDub}
+                busy={burning}
+                onDub={onDub}
+                onCancel={onCancelDub}
+                on={dubOn}
+                onOn={onDubOn}
+                original={dubOriginal}
+                onOriginal={onDubOriginal}
+                onOverflow={onDubOverflow}
+                onExtendTrim={onExtendTrim}
+                fileName={dubName}
+                voice={voice}
+                onVoice={onVoice}
+                preview={preview}
+                onListen={onListen}
+                translation={translation}
+                translationLang={translationLang}
+                sourceLang={sourceLang}
+                translationStale={translationStale}
+                translate={translate}
+                canTranslateDub={canTranslateDub}
+                onTranslateDub={onTranslateDub}
+                onCancelTranslate={onCancelTranslate}
+                textMode={textMode}
+                customText={customText}
+                onCustomText={onCustomText}
+                textRef={textRef}
+              />
+            ) : (
+              <TranscribeTab {...props} />
+            )}
+          </Suspense>
         </ErrorBoundary>
       </PaneBody>
     </Pane>

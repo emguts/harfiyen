@@ -11,7 +11,6 @@ import {
   type Voice,
   type VoiceModel,
 } from "../lib/useDubber";
-import { STUDIO } from "./CaptionStudio";
 import { Progress } from "./Indicators";
 import { OPT_NOTE, OPT_TEXT, OPT_TITLE, Select, type Option } from "./Select";
 import {
@@ -24,6 +23,7 @@ import {
   RowValue,
   Section,
   SectionActions,
+  STUDIO,
   Switch,
 } from "./ui";
 

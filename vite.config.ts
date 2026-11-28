@@ -55,6 +55,8 @@ export default defineConfig(({ mode }) => {
   // Emits sw.js with the app shell asset list (HTML, JS, workers, CSS, fonts,
   // icons, and model.json manifests). Large model weights and the 27 MB ONNX
   // WASM binary are excluded because modelStore.ts manages them in seda-models-v1.
+  // Site pages (/mcp, /support, /privacy, /terms) and their shared files (/site): not part of the app.
+  const sitePages = ["mcp", "support", "privacy", "terms", "site"];
   const offlineSw = (): Plugin => ({
     name: "harfiyen-offline-sw",
     apply: "build",
@@ -71,7 +73,7 @@ export default defineConfig(({ mode }) => {
           const path = rel ? `${rel}/${entry}` : entry;
           if (statSync(full).isDirectory()) {
             // Site pages (/mcp, /support, /privacy, /terms) and their shared files (/site) are not part of the app: they stay off every user's precache.
-            if (["mcp", "support", "privacy", "terms", "site"].includes(path)) continue;
+            if (sitePages.includes(path)) continue;
             walk(full, path);
             continue;
           }
@@ -94,6 +96,8 @@ export default defineConfig(({ mode }) => {
 const CACHE_NAME = ${JSON.stringify(cacheName)};
 const BUILD_ID = ${JSON.stringify(buildId)};
 const PRECACHE = ${JSON.stringify(urls)};
+// Holds BUILD_ID in each build's cache, so a later worker knows which build a cache belongs to.
+const BUILD_KEY = "/__harfiyen-build";
 
 // The files of this build, by the path a request has (percent-encoded as the browser sends it).
 const SHELL = new Set(PRECACHE.map((p) => new URL(p, self.location.origin).pathname));
@@ -127,27 +131,56 @@ self.addEventListener("install", (event) => {
               .then((res) => (keep(res, url) ? cache.put(url, cleanResponse(res)) : undefined))
               .catch(() => undefined),
           ),
-        ),
+        ).then(() => cache.put(BUILD_KEY, new Response(BUILD_ID))),
       )
       .then(() => self.skipWaiting()),
   );
 });
 
+// Older builds' caches stay while a page may still run that build: such a page asks for its own lazy chunks and
+// worker scripts by their old names, which the host no longer serves after a deploy. Each page says which build
+// it runs ("page-build"); a cache goes once no open page runs its build. A page that has not said (one still
+// running a build from before this was added, or just opening) keeps every cache until it reloads.
+const STATE_CACHE = "harfiyen-sw-state";
+const PAGES_KEY = "/__harfiyen-pages";
+// Site pages share the scope but not the app's code; they never say a build and need none.
+const SITE = ${JSON.stringify(sitePages)};
+
+async function prune(page) {
+  const state = await caches.open(STATE_CACHE);
+  const saved = await state.match(PAGES_KEY);
+  const known = saved ? await saved.json().catch(() => ({})) : {};
+  if (page) known[page.id] = page.build;
+  const open = (await self.clients.matchAll({ type: "window", includeUncontrolled: true })).filter(
+    (c) => !SITE.includes(new URL(c.url).pathname.split("/")[1]),
+  );
+  const pages = {};
+  for (const c of open) if (known[c.id]) pages[c.id] = known[c.id];
+  await state.put(PAGES_KEY, new Response(JSON.stringify(pages), { headers: { "content-type": "application/json" } }));
+  if (open.some((c) => !pages[c.id])) return;
+  const builds = new Set(Object.values(pages));
+  const old = (await caches.keys()).filter((k) => k.startsWith("harfiyen-shell-") && k !== CACHE_NAME);
+  await Promise.all(
+    old.map(async (k) => {
+      const marker = await (await caches.open(k)).match(BUILD_KEY);
+      if (!marker || !builds.has(await marker.text())) await caches.delete(k);
+    }),
+  );
+}
+
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((k) => k.startsWith("harfiyen-shell-") && k !== CACHE_NAME)
-            .map((k) => caches.delete(k)),
-        ),
-      )
-      .then(() => self.clients.claim())
+    self.clients
+      .claim()
+      .then(() => prune().catch(() => {}))
       .then(() => self.clients.matchAll({ type: "window" }))
       .then((clients) => clients.forEach((c) => c.postMessage({ type: "sw-build", id: BUILD_ID }))),
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data?.type !== "page-build" || !event.source || typeof event.data.id !== "string") return;
+  event.waitUntil(prune({ id: event.source.id, build: event.data.id }).catch(() => {}));
 });
 
 self.addEventListener("fetch", (event) => {
@@ -191,9 +224,20 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Not a file of this build (an older build's chunk asked for by a tab still running it, say): straight to the
-  // network, and nothing is kept.
-  if (!SHELL.has(url.pathname)) return;
+  // Not a file of this build: an older build's chunk asked for by a tab still running it, say. From that build's
+  // cache when it is still there (the host only serves the newest deploy), else the network; nothing is kept.
+  if (!SHELL.has(url.pathname)) {
+    event.respondWith(
+      caches.keys().then(async (keys) => {
+        for (const k of keys.filter((k) => k.startsWith("harfiyen-shell-"))) {
+          const hit = await (await caches.open(k)).match(url.pathname);
+          if (hit) return hit;
+        }
+        return fetch(req);
+      }),
+    );
+    return;
+  }
 
   // App shell assets (JS, workers, .mjs, CSS, fonts, icons): Cache-First.
   event.respondWith(

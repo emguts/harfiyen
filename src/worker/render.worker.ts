@@ -26,11 +26,9 @@
 // sit in memory.
 
 import {
-  ALL_FORMATS,
   AudioSample,
   AudioSampleSink,
   AudioSampleSource,
-  BlobSource,
   CanvasSource,
   Conversion,
   getFirstEncodableAudioCodec,
@@ -42,6 +40,7 @@ import {
   VideoSample,
   VideoSampleSink,
 } from "mediabunny";
+import { openInput } from "../lib/mediaFormats";
 import { historyAt, levelsAt, paletteById, usesHistory, type AuraLevels } from "../render/aura";
 import { addUserFont, loadCaptionFont, type UserFont } from "../captions/fonts";
 import { CaptionRenderer, type CaptionImage } from "../captions/renderer";
@@ -314,7 +313,10 @@ async function textLayer(
   const k = settings.kinetic?.on ? { ...settings.kinetic, backdrop: backdropFor(settings.kinetic, picture) } : null;
   if (!k) return { captions: new CaptionRenderer(words, settings, width, height, loudness, lang, speakers), kinetic: null };
   await loadCaptionFont(k.font, self.fonts);
-  return { captions: null, kinetic: new KineticRenderer(words, k, width, height, loudness, lang, speakers) };
+  const kinetic = new KineticRenderer(words, k, width, height, loudness, lang, speakers);
+  // Some styles fetch their scene's code first; the first frame written must already have it.
+  await kinetic.ready;
+  return { captions: null, kinetic };
 }
 
 interface OverlayHandle {
@@ -492,7 +494,7 @@ async function burn(
   const started = performance.now();
   // The 2D canvas in a worker only sees fonts registered on the worker.
   await loadCaptionFont(settings.font, self.fonts, settings.italic);
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = openInput(file);
   let delegated = false;
   let canvas: OffscreenCanvas | null = null;
   let compositor: Compositor | null = null;
@@ -663,7 +665,7 @@ async function burn(
 }
 
 async function openBgVideo(blob: Blob) {
-  const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+  const input = openInput(blob);
   const track = await input.getPrimaryVideoTrack();
   if (!track || !(await track.canDecode())) {
     input.dispose();

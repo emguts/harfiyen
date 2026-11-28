@@ -6,7 +6,8 @@
 // audio is handed back, so transcription and speaker diarization do not decode
 // the file again (src/lib/sharedPcm.ts).
 
-import { ALL_FORMATS, AudioSampleSink, BlobSource, Input } from "mediabunny";
+import { AudioSampleSink } from "mediabunny";
+import { openInput } from "../lib/mediaFormats";
 import { PEAK_STEP } from "./protocol";
 import { pcmChunks, writePcm16, type Pcm16 } from "./pcm";
 
@@ -41,7 +42,7 @@ function alloc(samples: number): Pcm16 {
 async function read(id: number, file: File) {
   if (id !== current) return;
   const started = performance.now();
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = openInput(file);
   try {
     const track = await input.getPrimaryAudioTrack();
     if (id !== current) return;

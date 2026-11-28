@@ -6,11 +6,11 @@ import { TRANSCRIPT_LANG } from "../../lib/lang";
 import type { AuraLevels } from "../aura";
 import { drawSpeakerBadge, drawStageBackground, OutlineScratch, type SpeakerTurn, withAlpha } from "./drawUtils";
 import { BoardScene } from "./scenes/board";
-import { CameraScene } from "./scenes/camera";
+import type { CameraScene } from "./scenes/camera";
 import { drawDarbeScene } from "./scenes/darbe";
-import { acquireStage3D, drawKnotScene, releaseStage3D } from "./scenes/knot";
+import { acquireStage3D, drawKnotScene, loadStage3D, releaseStage3D } from "./scenes/knot";
 import { drawMaskeScene } from "./scenes/maske";
-import { PhysicsScene } from "./scenes/physics";
+import type { PhysicsScene } from "./scenes/physics";
 import { drawPosterScene } from "./scenes/poster";
 import { drawTunelScene } from "./scenes/tunel";
 import { kineticPaletteById, type KineticSettings, VEIL } from "./types";
@@ -31,6 +31,14 @@ export class KineticRenderer {
   private board: BoardScene | null = null;
   private physics: PhysicsScene | null = null;
   private camera: CameraScene | null = null;
+
+  /**
+   * Settles once the active style's code is here. "fizik" (matter-js), "kamera" and "dugum" (WebGL2 stage) are
+   * fetched on first use; until then frame() draws the backdrop only (the knot's line for "dugum"). An export
+   * awaits this so its first frame is complete; the preview just redraws when it settles.
+   */
+  readonly ready: Promise<void> = Promise.resolve();
+  private loaded = true;
 
   constructor(
     private words: Word[],
@@ -62,15 +70,24 @@ export class KineticRenderer {
         });
         acquireStage3D();
         this.holdsStage3D = true;
+        this.ready = this.track(loadStage3D());
         break;
       case "pano":
         this.board = new BoardScene(words, W, H, lang);
         break;
       case "fizik":
-        this.physics = new PhysicsScene(words, W, H, k.font, lang, loudness, this.loud);
+        this.ready = this.track(
+          import("./scenes/physics").then(({ PhysicsScene }) => {
+            if (!this.destroyed) this.physics = new PhysicsScene(words, W, H, k.font, lang, loudness, this.loud);
+          }),
+        );
         break;
       case "kamera":
-        this.camera = new CameraScene(words, W, H, k.font, lang, this.loud);
+        this.ready = this.track(
+          import("./scenes/camera").then(({ CameraScene }) => {
+            if (!this.destroyed) this.camera = new CameraScene(words, W, H, k.font, lang, this.loud);
+          }),
+        );
         break;
       case "poster":
       case "maske":
@@ -84,6 +101,15 @@ export class KineticRenderer {
         this.groups = buildCues(words, { gap: 0.4, maxDuration: 1.8, maxChars: 22, maxWords: 2, minDuration: 0.22 });
         break;
     }
+    // The preview never awaits it; a failed fetch is reported by the page (see lib/staleBuild.ts).
+    this.ready.catch(() => {});
+  }
+
+  private track(load: Promise<void>): Promise<void> {
+    this.loaded = false;
+    return load.then(() => {
+      this.loaded = true;
+    });
   }
 
   frame(t: number, levels: AuraLevels = { low: 0, mid: 0, high: 0 }): CaptionImage | null {
@@ -138,7 +164,7 @@ export class KineticRenderer {
     const tick = Math.floor(t * 240);
     return {
       source: this.canvas,
-      key: `kin|${this.id}|${k.style}|${k.palette}|${k.backdrop}|${W}x${H}|${tick}`,
+      key: `kin|${this.id}|${k.style}|${this.loaded ? 1 : 0}|${k.palette}|${k.backdrop}|${W}x${H}|${tick}`,
       x: 0,
       y: 0,
       w: W,

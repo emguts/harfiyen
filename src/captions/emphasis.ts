@@ -8,7 +8,7 @@
 // gets its own emphasis.
 
 import type { Word } from "../engine";
-import { BAND_RATE } from "../render/aura";
+import { BAND_RATE } from "../render/bands";
 
 /** Seconds either side a word is compared within. */
 const WINDOW = 10;

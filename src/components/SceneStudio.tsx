@@ -4,11 +4,11 @@ import type { GroundPreview } from "../lib/groundPreview";
 import { removePhoto, setPhotoFile, usePhoto } from "../lib/photo";
 import { AURA_PALETTES, AURA_STYLES, paletteById, type AuraPaletteId, type AuraStyleId } from "../render/aura";
 import { DEFAULT_KINETIC, kineticPaletteById } from "../render/kinetic";
-import { STUDIO, Swatches } from "./CaptionStudio";
+import { Swatches } from "./CaptionStudio";
 import { PHOTO_BACKDROPS } from "../render/photoLayout";
 import { KineticControls } from "./KineticStudio";
 import { OPT, OPT_TITLE, Select } from "./Select";
-import { Hint, LinkButton, RowGroup, RowLabel, Section } from "./ui";
+import { Hint, LinkButton, RowGroup, RowLabel, Section, STUDIO } from "./ui";
 
 /** What is written over the picture. */
 export type TextMode = "captions" | "kinetic" | "none";

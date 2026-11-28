@@ -97,4 +97,4 @@ export type FromWorker =
   | { type: "unloaded" };
 
 export const PEAK_STEP = 0.1;
-export { BAND_RATE } from "../render/aura";
+export { BAND_RATE } from "../render/bands";

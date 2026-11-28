@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
-import { ALL_FORMATS, AudioSampleSink, BlobSource, Input } from "mediabunny";
+import { AudioSampleSink } from "mediabunny";
+import { openInput } from "../lib/mediaFormats";
 import * as ort from "onnxruntime-web/webgpu";
 import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url";
 import ortMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url";
@@ -18,7 +19,7 @@ import type { WordPieceVocab } from "../punct/wordpiece";
 import { createBatchFetcher, fetchAll, fetchManifest, fetchOne } from "./modelStore";
 import { pcmFloat, readPcm, readVocals } from "./pcm";
 import { OnlineFbank } from "../engine/fbank";
-import { BandTracker } from "../render/aura";
+import { BandTracker } from "../render/bands";
 import { WhisperEngine, type WhisperConfig } from "../whisper";
 import { DuyuEngine, type DuyuConfig } from "../duyu";
 import { VocalModel, type VocalSeparator, type VocalsConfig } from "../separate/vocals";
@@ -576,7 +577,7 @@ class Job {
 }
 
 async function transcribeFile(job: Job, file: File, endAt?: number) {
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = openInput(file);
   try {
     let track;
     try {
@@ -618,7 +619,7 @@ async function transcribeFile(job: Job, file: File, endAt?: number) {
 
 /** A pasted text: Whisper times its known words span by span; `vocals`: in the separated vocals. */
 async function alignAudio(id: number, file: File, lang: string, spans: AlignSpan[], vocals = false) {
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = openInput(file);
   try {
     const engine = await getEngine();
     if (!(engine instanceof WhisperEngine)) {

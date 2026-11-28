@@ -1,4 +1,4 @@
-import type { ComponentProps, RefObject } from "react";
+import { Suspense, useState, type ComponentProps, type RefObject } from "react";
 import type { CaptionSettings } from "../../captions/style";
 import type { Word } from "../../engine";
 import type { Project } from "../../lib/projectStore";
@@ -8,14 +8,17 @@ import type { Job } from "../../lib/useTranscriber";
 import type { BurnState } from "../../lib/useBurner";
 import type { SourceInfo, VideoOutput } from "../../lib/videoOutput";
 import { modelInfo } from "../../models";
-import { ExportMenu } from "../ExportMenu";
 import { IconGitHub, IconOpen, IconSettings, IconStar } from "../icons";
 import { ModelMenu, type ModelProps } from "../ModelMenu";
 import { MoreMenu } from "../MoreMenu";
 import { ProjectName, ProjectsMenu } from "../ProjectsMenu";
 import { ProviderMenu, type ProviderProps } from "../ProviderMenu";
-import { Settings } from "../Settings";
+import { lazyNamed } from "../LazyPanel";
 import { TbLabel, toolbarButton } from "../ui";
+
+// Fetched when first needed: the menu once a file is open, the settings once they are opened.
+const ExportMenu = lazyNamed(() => import("../ExportMenu"), "ExportMenu");
+const Settings = lazyNamed(() => import("../Settings"), "Settings");
 
 export function AppHeader({
   picker,
@@ -75,6 +78,10 @@ export function AppHeader({
   settingsOpen: boolean;
   onSettingsOpen: (open: boolean) => void;
 }) {
+  // Kept once opened, so the dialog closes as it did and keeps its section.
+  const [settingsUsed, setSettingsUsed] = useState(settingsOpen);
+  if (settingsOpen && !settingsUsed) setSettingsUsed(true);
+
   const exportMenuProps: ComponentProps<typeof ExportMenu> | null = job
     ? {
         ...exportProps,
@@ -144,7 +151,11 @@ export function AppHeader({
           title={title}
           onRename={current ? (n) => onRenameProject(current.id, n) : undefined}
         />
-        {exportMenuProps && <ExportMenu {...exportMenuProps} />}
+        {exportMenuProps && (
+          <Suspense fallback={null}>
+            <ExportMenu {...exportMenuProps} />
+          </Suspense>
+        )}
         <div className="max-[480px]:hidden">
           <ModelMenu {...modelProps} />
         </div>
@@ -182,7 +193,11 @@ export function AppHeader({
           <MoreMenu model={modelProps} provider={providerProps} onSettings={() => onSettingsOpen(true)} />
         </div>
       </header>
-      <Settings open={settingsOpen} onClose={() => onSettingsOpen(false)} />
+      {settingsUsed && (
+        <Suspense fallback={null}>
+          <Settings open={settingsOpen} onClose={() => onSettingsOpen(false)} />
+        </Suspense>
+      )}
     </>
   );
 }

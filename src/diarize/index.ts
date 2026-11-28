@@ -10,6 +10,9 @@ import type * as OrtWeb from "onnxruntime-web";
 import type { Word } from "../engine";
 import { OnlineFbank } from "../engine/fbank";
 import type { Ort } from "../engine/models";
+import { turnsOf, type Turn } from "./turns";
+
+export { turnsOf, type Turn };
 
 /** Fbank frames per second. */
 const FPS = 100;
@@ -20,12 +23,6 @@ const HOP = 0.5;
 const MIN_WINDOW = 1;
 /** Words closer than this are one stretch of speech, seconds. */
 const JOIN = 0.3;
-
-export interface Turn {
-  start: number;
-  end: number;
-  speaker: number;
-}
 
 export interface DiarizeOptions {
   /** How many people speak; missing to guess. */
@@ -444,15 +441,4 @@ function byFirstSpeech(labels: number[]): number[] {
   const order = new Map<number, number>();
   for (const l of labels) if (!order.has(l)) order.set(l, order.size);
   return labels.map((l) => order.get(l)!);
-}
-
-/** Runs of words by one speaker, as time ranges. */
-export function turnsOf(words: Word[], labels: number[]): Turn[] {
-  const out: Turn[] = [];
-  words.forEach((w, i) => {
-    const last = out.at(-1);
-    if (last && last.speaker === labels[i]) last.end = w.end;
-    else out.push({ start: w.start, end: w.end, speaker: labels[i] });
-  });
-  return out;
 }
