@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { About } from "./About";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { IconClose } from "./icons";
@@ -6,7 +6,8 @@ import { ModelSettings } from "./ModelSettings";
 import { IconButton } from "./ui";
 
 // The settings window: sections on the left, the chosen one on the right.
-// It stays mounted while closed, so a model download keeps going.
+// Sections mount lazily on first visit and stay mounted once visited so an
+// in-flight model download keeps going when closed or switching sections.
 
 type SectionId = "models" | "appearance" | "about";
 
@@ -19,6 +20,7 @@ const SECTIONS: { id: SectionId; label: string }[] = [
 export function Settings({ open, onClose }: { open: boolean; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [section, setSection] = useState<SectionId>("models");
+  const [visited, setVisited] = useState<Set<SectionId>>(() => (open ? new Set([section]) : new Set()));
 
   useEffect(() => {
     const d = dialog.current;
@@ -27,11 +29,10 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
     if (!open && d.open) d.close();
   }, [open]);
 
-  const content: Record<SectionId, ReactNode> = {
-    models: <ModelSettings active={open} />,
-    appearance: <AppearanceSettings />,
-    about: <About />,
-  };
+  useEffect(() => {
+    if (!open) return;
+    setVisited((prev) => (prev.has(section) ? prev : new Set(prev).add(section)));
+  }, [open, section]);
 
   return (
     <dialog
@@ -64,12 +65,20 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
           ))}
         </nav>
         <div className="min-h-0 overflow-y-auto p-4 [scrollbar-color:var(--raised)_transparent] [scrollbar-width:thin]">
-          {/* Every section stays mounted, so switching does not drop its state. */}
-          {SECTIONS.map((s) => (
-            <div key={s.id} hidden={s.id !== section}>
-              {content[s.id]}
-            </div>
-          ))}
+          {/* Mount each section lazily when first visited; keep mounted afterward so state/downloads persist. */}
+          {SECTIONS.map((s) =>
+            visited.has(s.id) ? (
+              <div key={s.id} hidden={s.id !== section}>
+                {s.id === "models" ? (
+                  <ModelSettings active={open && section === "models"} />
+                ) : s.id === "appearance" ? (
+                  <AppearanceSettings />
+                ) : (
+                  <About />
+                )}
+              </div>
+            ) : null,
+          )}
         </div>
       </div>
     </dialog>

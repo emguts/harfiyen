@@ -13,7 +13,7 @@ export type OutputQuality = "source" | "low" | "medium" | "high" | "very-high";
 /** The short side of the picture ("720" is 1280×720, or 720×1280 upright); "source" keeps the file's size. */
 export type OutputResolution = "source" | "720" | "1080" | "2160";
 /**
- * "source": the file's own frame rate (30 for auras); "60": at least 60, so the captions and kinetic type move as
+ * "source": the file's own frame rate (AUDIO_VIDEO.fps for auras); "60": at least 60, so the captions and kinetic type move as
  * smoothly as in the preview. A video's picture keeps its frames (each is shown for as many output frames as it
  * lasts); only the text is drawn anew for every frame.
  */
@@ -27,7 +27,7 @@ export interface VideoOutput {
 }
 
 /** Aura videos for audio files and recordings, at 1080p unless another size is chosen. */
-export const AUDIO_VIDEO = { width: 1920, height: 1080, fps: 30 };
+export const AUDIO_VIDEO = { width: 1920, height: 1080, fps: 60 };
 
 const LEVELS: Record<Exclude<OutputQuality, "source">, number> = { low: 0.25, medium: 0.5, high: 0.75, "very-high": 1 };
 /** Bits needed for the same picture, relative to H.264. */
@@ -138,7 +138,7 @@ export function resolutionOf(output: VideoOutput, source: SourceInfo): Resolutio
 /** Whether "60" can raise this file's frame rate: it is below 60 fps. */
 export const canRaiseFps = (source: SourceInfo) => source.fps < SMOOTH_FPS;
 
-/** The frame rate to write at when it is not the file's own (or the auras' 30); null to keep that. */
+/** The frame rate to write at when it is not the file's own (or the auras'); null to keep that. */
 export function outputFps(output: VideoOutput, source: SourceInfo): number | null {
   return output.fps === "60" && canRaiseFps(source) ? 60 : null;
 }

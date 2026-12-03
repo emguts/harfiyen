@@ -3,9 +3,11 @@
 // share that span by length.
 
 import type { Word } from "../engine";
+import type { MtLang } from "../engine/languages";
+import { buildCues, importedCues, READING_RULES, type Cue } from "./cues";
 
-/** The language translated into: the transcript's other one. */
-export type TranslationLang = "en" | "tr";
+/** The language translated into. */
+export type TranslationLang = MtLang;
 
 export interface Translation {
   lang: TranslationLang;
@@ -82,4 +84,54 @@ export function sourceKey(words: Word[]): string {
     for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
   }
   return `${words.length}:${(h >>> 0).toString(16)}`;
+}
+
+/** A source line with the contiguous run of translation words that falls in its time span. */
+export interface LinePair {
+  line: Cue;
+  first: number;
+  count: number;
+}
+
+/**
+ * Pairs each source line with its translation words: a target word belongs to the line whose
+ * [start, next line's start) holds the word's midpoint (before the first line: the first; after the last: the last).
+ * `count` is 0 when no word falls there; `first` is then where words would be inserted.
+ */
+export function pairLines(source: Word[], target: Word[]): LinePair[] {
+  const lines = importedCues(source) ?? buildCues(source, READING_RULES);
+  const pairs: LinePair[] = lines.map((line) => ({ line, first: 0, count: 0 }));
+  if (!pairs.length) return pairs;
+  const owner = (w: Word) => {
+    const mid = (w.start + w.end) / 2;
+    let k = 0;
+    while (k + 1 < lines.length && mid >= lines[k + 1].start) k++;
+    return k;
+  };
+  let i = 0;
+  for (let n = 0; n < pairs.length; n++) {
+    // Words of earlier lines are skipped past (target is in time order); a line with none inserts at i.
+    while (i < target.length && owner(target[i]) < n) i++;
+    pairs[n].first = i;
+    let c = 0;
+    while (i + c < target.length && owner(target[i + c]) === n) c++;
+    pairs[n].count = c;
+    i += c;
+  }
+  return pairs;
+}
+
+/** New words for `text`, spread over start..end by length, spliced into `target` at `at`. */
+export function insertLine(target: Word[], at: number, text: string, start: number, end: number): Word[] {
+  const parts = text.split(/\s+/).filter(Boolean);
+  if (!parts.length) return target;
+  const weights = parts.map((p) => [...p].length + 1);
+  const total = weights.reduce((a, b) => a + b, 0);
+  let done = 0;
+  const made = parts.map((t, k): Word => {
+    const a = start + ((end - start) * done) / total;
+    done += weights[k];
+    return { text: t, start: a, end: start + ((end - start) * done) / total };
+  });
+  return [...target.slice(0, at), ...made, ...target.slice(at)];
 }

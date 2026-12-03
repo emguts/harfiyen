@@ -48,6 +48,9 @@ export const IconButton = ({ className = "", ...props }: ComponentProps<"button"
   />
 );
 
+/** Inspector body: no border or padding of its own; dims while disabled. */
+export const STUDIO = "m-0 min-w-0 border-0 p-0 pb-5 disabled:opacity-50";
+
 // ---- toolbar buttons ----
 
 const TB_FILL = {

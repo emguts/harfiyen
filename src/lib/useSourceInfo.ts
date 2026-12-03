@@ -32,8 +32,8 @@ export function useSourceInfo(file: File | null, crop: Crop | null): SourceInfo 
     if (!file) return;
     let stale = false;
     void (async () => {
-      const { ALL_FORMATS, BlobSource, Input } = await import("mediabunny");
-      const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+      const { openInput } = await import("./mediaFormats");
+      const input = openInput(file);
       try {
         const [track, audio, duration] = await Promise.all([
           input.getPrimaryVideoTrack(),

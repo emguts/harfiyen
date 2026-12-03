@@ -51,23 +51,39 @@ function KineticCard({
 
   useEffect(() => {
     let live = true;
-    loadCaptionFont(kinetic.font, document.fonts).then(() => live && setFontTick((n) => n + 1));
+    loadCaptionFont(kinetic.font, document.fonts)
+      .then(() => live && setFontTick((n) => n + 1))
+      .catch(() => {});
     return () => {
       live = false;
     };
   }, [kinetic.font]);
 
   useEffect(() => {
-    const c = canvas.current!;
+    const c = canvas.current;
+    if (!c) return;
     const dpr = window.devicePixelRatio || 1;
     c.width = Math.round(c.clientWidth * dpr);
     c.height = Math.round(c.clientHeight * dpr);
-    const g = c.getContext("2d")!;
+    const g = c.getContext("2d");
+    if (!g) return;
     g.clearRect(0, 0, c.width, c.height);
     const r = new KineticRenderer(SAMPLE, { ...kinetic, on: true, style: id, backdrop }, FRAME.w, FRAME.h);
-    const img = r.frame(1.22, { low: 0.5, mid: 0.65, high: 0.4 });
-    if (!img) return;
-    g.drawImage(img.source, 0, 0, c.width, c.height);
+    let live = true;
+    // Some styles fetch their scene's code first.
+    r.ready
+      .catch(() => {})
+      .then(() => {
+        if (!live) return;
+        const img = r.frame(1.22, { low: 0.5, mid: 0.65, high: 0.4 });
+        if (img) g.drawImage(img.source, 0, 0, c.width, c.height);
+      })
+      .finally(() => r.destroy());
+    return () => {
+      live = false;
+      c.width = 0;
+      c.height = 0;
+    };
   }, [id, kinetic.palette, kinetic.font, backdrop, fontTick]);
 
   return (
@@ -129,7 +145,7 @@ export function KineticControls({
   const font = fontById(kinetic.font);
 
   useEffect(() => {
-    for (const f of [...FONTS, ...userFonts.fonts]) void loadCaptionFont(f.id, document.fonts);
+    for (const f of [...FONTS, ...userFonts.fonts]) void loadCaptionFont(f.id, document.fonts).catch(() => {});
   }, [userFonts.fonts]);
 
   const fontOptions = [

@@ -1,6 +1,6 @@
 // The dubbed voice: one clip of synthetic speech per caption line, each placed at its own start time.
 
-import { BAND_RATE } from "../render/aura";
+import { BAND_RATE } from "../render/bands";
 import { PEAK_STEP } from "../worker/protocol";
 import { RATE } from "./ema";
 

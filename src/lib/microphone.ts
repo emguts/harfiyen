@@ -61,20 +61,46 @@ export async function startMicrophone(onChunk: (pcm: Float32Array) => void): Pro
     throw new MicError(`Mikrofon açılamadı (${name ?? e}).`);
   }
 
-  const ctx = new AudioContext();
-  // Started after waiting for the model, i.e. outside the click; some
-  // browsers then create the context suspended.
-  if (ctx.state === "suspended") void ctx.resume().catch(() => {});
-  const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
+  let ctx: AudioContext | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let tap: AudioWorkletNode | null = null;
   try {
-    await ctx.audioWorklet.addModule(url);
-  } finally {
-    URL.revokeObjectURL(url);
+    ctx = new AudioContext();
+    // Started after waiting for the model, i.e. outside the click; some
+    // browsers then create the context suspended.
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
+    try {
+      await ctx.audioWorklet.addModule(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    source = ctx.createMediaStreamSource(stream);
+    tap = new AudioWorkletNode(ctx, "harfiyen-tap", { numberOfOutputs: 0 });
+    tap.port.onmessage = (e: MessageEvent<Float32Array>) => onChunk(e.data);
+    source.connect(tap);
+  } catch (e) {
+    try {
+      source?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    if (tap) {
+      tap.port.onmessage = null;
+      try {
+        tap.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+    stream.getTracks().forEach((t) => t.stop());
+    if (ctx) void ctx.close().catch(() => {});
+    throw e;
   }
-  const source = ctx.createMediaStreamSource(stream);
-  const tap = new AudioWorkletNode(ctx, "harfiyen-tap", { numberOfOutputs: 0 });
-  tap.port.onmessage = (e: MessageEvent<Float32Array>) => onChunk(e.data);
-  source.connect(tap);
+
+  const audioCtx = ctx;
+  const audioSource = source;
+  const audioTap = tap;
 
   const type = ["audio/webm;codecs=opus", "audio/mp4", "audio/webm"].find((t) => MediaRecorder.isTypeSupported(t));
   let recorder: MediaRecorder | null = null;
@@ -87,24 +113,44 @@ export async function startMicrophone(onChunk: (pcm: Float32Array) => void): Pro
     recorder = null; // live captions still work without a recording
   }
 
+  let stopPromise: Promise<File | null> | null = null;
+
   return {
-    sampleRate: ctx.sampleRate,
-    async stop() {
-      const done = recorder
-        ? new Promise<void>((r) => {
-            recorder!.onstop = () => r();
-            recorder!.stop();
-          })
-        : Promise.resolve();
-      await done;
-      source.disconnect();
-      tap.port.onmessage = null;
-      stream.getTracks().forEach((t) => t.stop());
-      await ctx.close();
-      if (!recorder || !parts.length) return null;
-      const mime = recorder.mimeType || "audio/webm";
-      const ext = mime.includes("mp4") ? "m4a" : "webm";
-      return new File(parts, `${recordingName()}.${ext}`, { type: mime.split(";")[0] });
+    sampleRate: audioCtx.sampleRate,
+    stop() {
+      stopPromise ??= (async () => {
+        const done =
+          recorder && recorder.state !== "inactive"
+            ? new Promise<void>((r) => {
+                recorder!.onstop = () => r();
+                recorder!.onerror = () => r();
+                try {
+                  recorder!.stop();
+                } catch {
+                  r();
+                }
+              })
+            : Promise.resolve();
+        await done;
+        try {
+          audioSource.disconnect();
+        } catch {
+          /* ignore */
+        }
+        audioTap.port.onmessage = null;
+        try {
+          audioTap.disconnect();
+        } catch {
+          /* ignore */
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        await audioCtx.close().catch(() => {});
+        if (!recorder || !parts.length) return null;
+        const mime = recorder.mimeType || "audio/webm";
+        const ext = mime.includes("mp4") ? "m4a" : "webm";
+        return new File(parts, `${recordingName()}.${ext}`, { type: mime.split(";")[0] });
+      })();
+      return stopPromise;
     },
   };
 }

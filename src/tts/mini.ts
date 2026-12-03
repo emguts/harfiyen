@@ -45,4 +45,10 @@ export class Mini {
     }
     return all;
   }
+
+  async release(): Promise<void> {
+    const sessions = (this.engine as unknown as { sessions?: Record<string, { release?: () => Promise<void> }> }).sessions;
+    if (!sessions) return;
+    for (const s of Object.values(sessions)) await s?.release?.();
+  }
 }

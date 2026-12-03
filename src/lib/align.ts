@@ -9,6 +9,7 @@
 // Adapted from emguts/harfiyen (sarki-ozellikleri branch, src/lib/lyrics.ts).
 
 import type { Word } from "../engine";
+import { buildCues, importedCues, READING_RULES, type Cue } from "./cues";
 
 /** Cost of a text word with no transcribed word, and of a transcribed word with no text word. */
 const GAP_TEXT = 0.5;
@@ -20,6 +21,19 @@ const WORD_BASE = 0.22;
 const WORD_PER_CHAR = 0.05;
 /** No one says or sings words faster than this, seconds per word. */
 const MIN_WORD = 0.15;
+/** Single heard word longer than this likely swallowed a silence across a missed section. */
+const MAX_HEARD_WORD_SEC = 10.0;
+const CLAMP_STRETCHED_SEC = 4.0;
+/** Anchors in the same line/sentence farther apart than this jumped across a missed section. */
+const MAX_INTRA_GROUP_GAP_SEC = 10.0;
+/** Minimum usable cue duration when neighbor gap room exists. */
+const MIN_CUE_SEC = 0.5;
+const TARGET_CUE_FLOOR_SEC = 0.65;
+const TARGET_CUE_CEIL_SEC = 1.2;
+const MIN_REPAIR_GAP_SEC = 0.085;
+const ZERO_CUE_SEC = 0.05;
+/** Inter-cue silence threshold for caller diagnostic warnings. */
+export const LARGE_GAP_WARN_SEC = 12.0;
 /**
  * Long texts are matched this many words at a time, each block against the
  * transcript from where the one before it ended: a one-hour talk would
@@ -57,14 +71,33 @@ export const normalize = (s: string) =>
     .replace(/ı/g, "i")
     .replace(/[^\p{L}\p{N}]/gu, "");
 
-function editDistance(a: string, b: string) {
-  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+// Two rows reused by every editDistance call; they grow with the longest word seen.
+let rowA = new Int32Array(64);
+let rowB = new Int32Array(64);
+
+/** Levenshtein distance; once every way through is past `limit`, stops and returns limit + 1. */
+function editDistance(a: string, b: string, limit = Infinity) {
+  if (rowA.length <= b.length) {
+    rowA = new Int32Array(b.length * 2 + 1);
+    rowB = new Int32Array(b.length * 2 + 1);
+  }
+  let prev = rowA;
+  let cur = rowB;
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
   for (let i = 1; i <= a.length; i++) {
-    const cur = [i];
+    cur[0] = i;
+    let low = i;
+    const ca = a.charCodeAt(i - 1);
     for (let j = 1; j <= b.length; j++) {
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      const sub = prev[j - 1] + (ca === b.charCodeAt(j - 1) ? 0 : 1);
+      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, sub);
+      cur[j] = v;
+      if (v < low) low = v;
     }
+    if (low > limit) return limit + 1;
+    const t = prev;
     prev = cur;
+    cur = t;
   }
   return prev[b.length];
 }
@@ -74,6 +107,16 @@ export function similarity(a: string, b: string) {
   if (!a || !b) return 0;
   if (a === b) return 1;
   return 1 - editDistance(a, b) / Math.max(a.length, b.length);
+}
+
+/** similarity(a, b), or 0 when it is below `min` (worked out only as far as needed to know). */
+function similarityAtLeast(a: string, b: string, min: number) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const len = Math.max(a.length, b.length);
+  const d = editDistance(a, b, Math.floor((1 - min) * len));
+  const s = 1 - d / len;
+  return s >= min ? s : 0;
 }
 
 /**
@@ -86,14 +129,24 @@ function matchNormalized(a: string[], b: string[]): number[] {
   const N = a.length;
   const M = b.length;
   const W = M + 1;
-  // Speech says the same words again and again: each pair is compared once.
-  const seen = new Map<string, number>();
-  const sim = (x: string, y: string) => {
+  // Speech says the same words again and again: each pair of distinct spellings is compared once.
+  const ids = new Map<string, number>();
+  const idOf = (w: string) => {
+    let id = ids.get(w);
+    if (id === undefined) ids.set(w, (id = ids.size));
+    return id;
+  };
+  const ai = a.map(idOf);
+  const bi = b.map(idOf);
+  const seen = new Map<number, number>();
+  const sim = (x: number, y: number) => {
+    const sx = a[x];
+    const sy = b[y];
     // Lengths this far apart cannot reach MIN_SIM.
-    if (Math.min(x.length, y.length) < MIN_SIM * Math.max(x.length, y.length)) return 0;
-    const key = `${x}\0${y}`;
+    if (Math.min(sx.length, sy.length) < MIN_SIM * Math.max(sx.length, sy.length)) return 0;
+    const key = ai[x] * ids.size + bi[y];
     let v = seen.get(key);
-    if (v === undefined) seen.set(key, (v = similarity(x, y)));
+    if (v === undefined) seen.set(key, (v = similarityAtLeast(sx, sy, MIN_SIM)));
     return v;
   };
   const score = new Float32Array((N + 1) * W);
@@ -106,14 +159,20 @@ function matchNormalized(a: string[], b: string[]): number[] {
     for (let j = 1; j <= M; j++) {
       // Words spelled too differently never match: a part in another language
       // must not claim lines just because skipping costs more.
-      const s = sim(a[i - 1], b[j - 1]);
+      const s = sim(i - 1, j - 1);
       const diag = s >= MIN_SIM ? score[(i - 1) * W + j - 1] + 2 * s - 1 : -Infinity;
       const up = score[(i - 1) * W + j] - GAP_TEXT;
       const left = score[i * W + j - 1] - GAP_HEARD;
       let best = diag;
       let m = 0;
-      if (up > best) (best = up), (m = 1);
-      if (left > best) (best = left), (m = 2);
+      if (up > best) {
+        best = up;
+        m = 1;
+      }
+      if (left > best) {
+        best = left;
+        m = 2;
+      }
       score[i * W + j] = best;
       move[i * W + j] = m;
     }
@@ -273,10 +332,21 @@ function fill(out: Word[], p: Parsed, startAt: number) {
   }
 }
 
+/** Diagnostic warning emitted during text alignment or cue timing repair. */
+export interface AlignWarning {
+  kind: "zero_repaired" | "short_repaired" | "zero_unrepaired" | "stretched_clamped" | "intra_line_jump" | "large_gap";
+  /** 1-based cue/line number where applicable. */
+  line?: number;
+  start: number;
+  end: number;
+  message: string;
+}
+
 /** Timed text words, and which of them got their time from a matched word. */
 export interface TextTiming {
   words: Word[];
   anchored: boolean[];
+  warnings?: AlignWarning[];
 }
 
 /**
@@ -304,10 +374,332 @@ function timesFromHeard(p: Parsed, idx: number[], heard: Word[], out: Word[], an
   });
 }
 
+function cueRanges(words: Word[]): { first: number; last: number }[] {
+  if (!words.length) return [];
+  if (words.some((w) => w.cue)) {
+    const out: { first: number; last: number }[] = [];
+    for (let i = 0; i < words.length; i++) {
+      if (i === 0 || words[i].cue) out.push({ first: i, last: i });
+      else out[out.length - 1].last = i;
+    }
+    return out;
+  }
+  return buildCues(words).map((c) => ({ first: c.first, last: c.first + c.words.length - 1 }));
+}
+
+function distributeWords(words: Word[], first: number, last: number, start: number, end: number) {
+  const count = last - first + 1;
+  if (count <= 0) return;
+  const origSpan = words[last].end - words[first].start;
+  if (origSpan >= ZERO_CUE_SEC) {
+    if (start < words[first].start) words[first].start = start;
+    if (end > words[last].end) words[last].end = end;
+    for (let i = first; i <= last; i++) {
+      words[i].start = Math.max(start, Math.min(end, words[i].start));
+      words[i].end = Math.max(words[i].start, Math.min(end, words[i].end));
+    }
+    return;
+  }
+  const weights = Array.from({ length: count }, (_, k) => [...words[first + k].text].length + 1);
+  const total = weights.reduce((a, b) => a + b, 0);
+  let cur = start;
+  let acc = 0;
+  for (let k = 0; k < count; k++) {
+    acc += weights[k];
+    const wEnd = k === count - 1 ? end : start + ((end - start) * acc) / total;
+    words[first + k].start = cur;
+    words[first + k].end = wEnd;
+    cur = wEnd;
+  }
+}
+
+function clampStretchedWords(p: Parsed, out: Word[], anchored: boolean[], warnings: AlignWarning[]) {
+  for (let i = 0; i < out.length; i++) {
+    if (!anchored[i]) continue;
+    const dur = out[i].end - out[i].start;
+    if (dur <= MAX_HEARD_WORD_SEC) continue;
+    const g = p.groupOf[i];
+    const hasPrevInGroup = i > 0 && p.groupOf[i - 1] === g && anchored[i - 1];
+    const hasNextInGroup = i + 1 < out.length && p.groupOf[i + 1] === g && anchored[i + 1];
+    const origStart = out[i].start;
+    const origEnd = out[i].end;
+    if (hasNextInGroup && !hasPrevInGroup) {
+      out[i].start = Math.max(origStart, origEnd - CLAMP_STRETCHED_SEC);
+    } else {
+      out[i].end = origStart + CLAMP_STRETCHED_SEC;
+    }
+    warnings.push({
+      kind: "stretched_clamped",
+      line: g + 1,
+      start: origStart,
+      end: origEnd,
+      message: `Satır ${g + 1} ("${out[i].text}") ${dur.toFixed(1)} sn uzadığı için ${CLAMP_STRETCHED_SEC.toFixed(1)} sn ile sınırlandı.`,
+    });
+  }
+}
+
+function breakIntraGroupJumps(p: Parsed, out: Word[], anchored: boolean[], warnings: AlignWarning[]) {
+  const byGroup = new Map<number, number[]>();
+  for (let i = 0; i < out.length; i++) {
+    let arr = byGroup.get(p.groupOf[i]);
+    if (!arr) byGroup.set(p.groupOf[i], (arr = []));
+    arr.push(i);
+  }
+  for (const [g, idxs] of byGroup) {
+    while (true) {
+      const anchors = idxs.filter((i) => anchored[i]);
+      if (anchors.length < 2) break;
+      let maxGap = 0;
+      let splitAt = -1;
+      for (let r = 0; r < anchors.length - 1; r++) {
+        const gap = out[anchors[r + 1]].start - out[anchors[r]].end;
+        if (gap > maxGap) {
+          maxGap = gap;
+          splitAt = r;
+        }
+      }
+      if (maxGap <= MAX_INTRA_GROUP_GAP_SEC || splitAt < 0) break;
+      const left = anchors.slice(0, splitAt + 1);
+      const right = anchors.slice(splitAt + 1);
+      let drop: number[];
+      if (left.length !== right.length) {
+        drop = left.length < right.length ? left : right;
+      } else {
+        let prevAnchor = -1;
+        for (let k = idxs[0] - 1; k >= 0; k--) {
+          if (anchored[k]) {
+            prevAnchor = k;
+            break;
+          }
+        }
+        let nextAnchor = -1;
+        for (let k = idxs[idxs.length - 1] + 1; k < out.length; k++) {
+          if (anchored[k]) {
+            nextAnchor = k;
+            break;
+          }
+        }
+        const leftDist = prevAnchor >= 0 ? Math.max(0, out[left[0]].start - out[prevAnchor].end) : Infinity;
+        const rightDist = nextAnchor >= 0 ? Math.max(0, out[nextAnchor].start - out[right[right.length - 1]].end) : Infinity;
+        drop = leftDist <= rightDist ? right : left;
+      }
+      const jumpStart = out[anchors[splitAt]].end;
+      const jumpEnd = out[anchors[splitAt + 1]].start;
+      for (const u of drop) {
+        anchored[u] = false;
+        out[u].start = NaN;
+        out[u].end = NaN;
+      }
+      warnings.push({
+        kind: "intra_line_jump",
+        line: g + 1,
+        start: jumpStart,
+        end: jumpEnd,
+        message: `Satır ${g + 1} içinde ${maxGap.toFixed(1)} sn'lik kopuk eşleşme düzeltildi.`,
+      });
+    }
+  }
+}
+
+/**
+ * Repairs collapsed (0.0s) or ultra-short (<0.5s) cues/clusters using free neighbor gap room,
+ * and clamps any remaining single word stretched past MAX_HEARD_WORD_SEC.
+ */
+function repairCues(out: Word[], warnings: AlignWarning[], allowLastExtend = true) {
+  const ranges = cueRanges(out);
+  for (let r = 0; r < ranges.length; r++) {
+    const { first, last } = ranges[r];
+    for (let i = first; i <= last; i++) {
+      const dur = out[i].end - out[i].start;
+      if (dur > MAX_HEARD_WORD_SEC) {
+        const origStart = out[i].start;
+        const origEnd = out[i].end;
+        out[i].end = origStart + CLAMP_STRETCHED_SEC;
+        warnings.push({
+          kind: "stretched_clamped",
+          line: r + 1,
+          start: origStart,
+          end: origEnd,
+          message: `Satır ${r + 1} ("${out[i].text}") ${dur.toFixed(1)} sn uzadığı için ${CLAMP_STRETCHED_SEC.toFixed(1)} sn ile sınırlandı.`,
+        });
+      }
+    }
+  }
+
+  let r = 0;
+  while (r < ranges.length) {
+    const cueDur = (k: number) => out[ranges[k].last].end - out[ranges[k].first].start;
+    if (cueDur(r) >= MIN_CUE_SEC - 1e-6) {
+      r++;
+      continue;
+    }
+    const lo = r;
+    let hi = r;
+    while (
+      hi + 1 < ranges.length &&
+      cueDur(hi + 1) < MIN_CUE_SEC - 1e-6 &&
+      out[ranges[hi + 1].first].start - out[ranges[hi].last].end < 0.05
+    ) {
+      hi++;
+    }
+    if (!allowLastExtend && ranges.length === 1 && lo === 0 && hi === 0) {
+      r = hi + 1;
+      continue;
+    }
+    const origDurs = Array.from({ length: hi - lo + 1 }, (_, k) => cueDur(lo + k));
+    const curStart = out[ranges[lo].first].start;
+    const curEnd = out[ranges[hi].last].end;
+    const curSpan = Math.max(0, curEnd - curStart);
+    const prevEnd = lo > 0 ? out[ranges[lo - 1].last].end : 0;
+    const nextStart = hi + 1 < ranges.length ? out[ranges[hi + 1].first].start : Infinity;
+    const wants = Array.from({ length: hi - lo + 1 }, (_, k) => {
+      const { first, last } = ranges[lo + k];
+      let need = 0;
+      for (let i = first; i <= last; i++) need += length(out[i].text);
+      return Math.max(origDurs[k], Math.min(TARGET_CUE_CEIL_SEC, Math.max(TARGET_CUE_FLOOR_SEC, need)));
+    });
+    const wantTotal = wants.reduce((a, b) => a + b, 0);
+    const extra = Math.max(0, wantTotal - curSpan);
+
+    const rawAfter = nextStart < Infinity ? Math.max(0, nextStart - curEnd) : Infinity;
+    const roomAfter =
+      rawAfter === Infinity
+        ? Infinity
+        : rawAfter > MIN_REPAIR_GAP_SEC
+          ? rawAfter - MIN_REPAIR_GAP_SEC
+          : curSpan < ZERO_CUE_SEC
+            ? rawAfter
+            : 0;
+    const rawBefore = Math.max(0, curStart - prevEnd);
+    const roomBefore =
+      lo === 0
+        ? rawBefore
+        : rawBefore > MIN_REPAIR_GAP_SEC
+          ? rawBefore - MIN_REPAIR_GAP_SEC
+          : curSpan < ZERO_CUE_SEC
+            ? rawBefore
+            : 0;
+
+    const takeAfter = Math.min(extra, roomAfter);
+    const takeBefore = Math.min(extra - takeAfter, roomBefore);
+    let newStart = curStart - takeBefore;
+    let newEnd = curEnd + takeAfter;
+
+    // Last resort for completely collapsed 0.0s cues boxed in by long touching neighbours.
+    if (newEnd - newStart < ZERO_CUE_SEC) {
+      if (lo > 0) {
+        const prevRange = ranges[lo - 1];
+        const prevDur = out[prevRange.last].end - out[prevRange.first].start;
+        if (prevDur > 1.2) {
+          const borrow = Math.min(0.3, prevDur - 0.9);
+          newStart -= borrow;
+          out[prevRange.last].end = Math.min(out[prevRange.last].end, newStart);
+          for (let i = prevRange.last; i >= prevRange.first; i--) {
+            out[i].end = Math.min(out[i].end, newStart);
+            out[i].start = Math.min(out[i].start, out[i].end);
+          }
+        }
+      }
+      if (newEnd - newStart < ZERO_CUE_SEC && hi + 1 < ranges.length) {
+        const nextRange = ranges[hi + 1];
+        const nextDur = out[nextRange.last].end - out[nextRange.first].start;
+        if (nextDur > 1.2) {
+          const borrow = Math.min(0.3, nextDur - 0.9);
+          newEnd += borrow;
+          for (let i = nextRange.first; i <= nextRange.last; i++) {
+            out[i].start = Math.max(out[i].start, newEnd);
+            out[i].end = Math.max(out[i].end, out[i].start);
+          }
+        }
+      }
+    }
+
+    if (newEnd - newStart > curSpan + 1e-6) {
+      const span = newEnd - newStart;
+      if (lo === hi && curSpan >= ZERO_CUE_SEC) {
+        distributeWords(out, ranges[lo].first, ranges[lo].last, newStart, newEnd);
+      } else {
+        const count = hi - lo + 1;
+        const innerGap = count > 1 && span >= wantTotal + (count - 1) * MIN_REPAIR_GAP_SEC ? MIN_REPAIR_GAP_SEC : 0;
+        const usable = span - innerGap * (count - 1);
+        let cursor = newStart;
+        for (let k = 0; k < count; k++) {
+          const durK = (usable * wants[k]) / wantTotal;
+          const cStart = cursor;
+          const cEnd = k === count - 1 ? newEnd : cursor + durK;
+          distributeWords(out, ranges[lo + k].first, ranges[lo + k].last, cStart, cEnd);
+          cursor = cEnd + innerGap;
+        }
+      }
+      const hadZero = origDurs.some((d) => d < ZERO_CUE_SEC);
+      warnings.push({
+        kind: hadZero ? "zero_repaired" : "short_repaired",
+        line: lo + 1,
+        start: newStart,
+        end: newEnd,
+        message: hadZero
+          ? `Satır ${lo === hi ? lo + 1 : `${lo + 1}–${hi + 1}`} sıfır/çökmüş süreden boşluğa genişletildi.`
+          : `Kısa satır ${lo === hi ? lo + 1 : `${lo + 1}–${hi + 1}`} (${origDurs[0].toFixed(2)} sn) komşu boşluğa uzatıldı.`,
+      });
+    } else if (origDurs.some((d) => d < ZERO_CUE_SEC)) {
+      warnings.push({
+        kind: "zero_unrepaired",
+        line: lo + 1,
+        start: curStart,
+        end: curEnd,
+        message: `Satır ${lo === hi ? lo + 1 : `${lo + 1}–${hi + 1}`} 0.0 sn olarak kaldı (çevresinde boşluk yok); sesi kontrol edin.`,
+      });
+    }
+    r = hi + 1;
+  }
+}
+
+/** Inspects aligned or placed cues for remaining zero-duration collapses and >12s silent gaps. */
+export function diagnoseCues(words: Word[], anchored?: boolean[]): AlignWarning[] {
+  const warnings: AlignWarning[] = [];
+  const ranges = cueRanges(words);
+  for (let r = 0; r < ranges.length; r++) {
+    const { first, last } = ranges[r];
+    const start = words[first].start;
+    const end = words[last].end;
+    if (end - start < ZERO_CUE_SEC) {
+      warnings.push({
+        kind: "zero_unrepaired",
+        line: r + 1,
+        start,
+        end,
+        message: `Satır ${r + 1} sıfır süreli (${(end - start).toFixed(2)} sn); sesi kontrol edin.`,
+      });
+    }
+    if (r + 1 < ranges.length) {
+      const nextStart = words[ranges[r + 1].first].start;
+      const gap = nextStart - end;
+      if (gap > LARGE_GAP_WARN_SEC) {
+        const hasMiss =
+          anchored &&
+          (Array.from({ length: last - first + 1 }, (_, k) => first + k).some((i) => !anchored[i]) ||
+            Array.from(
+              { length: ranges[r + 1].last - ranges[r + 1].first + 1 },
+              (_, k) => ranges[r + 1].first + k,
+            ).some((i) => !anchored[i]));
+        warnings.push({
+          kind: "large_gap",
+          line: r + 1,
+          start: end,
+          end: nextStart,
+          message: `Satır ${r + 1}→${r + 2} arasında ${gap.toFixed(1)} sn büyük boşluk var${hasMiss ? " (eşleşmeyen kelimeler mevcut)" : ""}; ses/vokal atlanmış olabilir.`,
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
 export function alignText(heard: Word[], text: string, { lines }: { lines: boolean }): TextTiming {
   const p = parse(text, lines);
   const out = blank(p);
   const anchored = p.words.map(() => false);
+  const warnings: AlignWarning[] = [];
   timesFromHeard(
     p,
     p.words.map((_, i) => i),
@@ -316,8 +708,68 @@ export function alignText(heard: Word[], text: string, { lines }: { lines: boole
     anchored,
   );
   if (!anchored.some(Boolean)) throw new Error("Metin dökümle eşleşmedi; doğru dosya ve dil mi?");
+  clampStretchedWords(p, out, anchored, warnings);
+  breakIntraGroupJumps(p, out, anchored, warnings);
   fill(out, p, heard[0]?.start ?? 0);
-  return { words: out, anchored };
+  repairCues(out, warnings, true);
+  for (const w of diagnoseCues(out, anchored)) {
+    if (w.kind === "large_gap" || !warnings.some((x) => x.kind === w.kind && x.line === w.line)) warnings.push(w);
+  }
+  return { words: out, anchored, warnings };
+}
+
+/** Existing cues (lines) in a transcript, matching what the transcript/subtitle editor displays. */
+export function existingCues(words: Word[]): Cue[] {
+  return importedCues(words) ?? buildCues(words, READING_RULES);
+}
+
+/**
+ * Places each line of `text` directly onto the time span of the corresponding existing cue (1-to-1).
+ * Word timings inside each line are distributed proportionally by character length.
+ * Throws if either side is empty or if the line counts do not match.
+ */
+export function placeByLines(
+  existing: Word[],
+  text: string,
+  { lines = true }: { lines?: boolean } = {},
+): Word[] {
+  const cues = existingCues(existing);
+  const lineWords = textLines(text);
+  if (!lineWords.length) throw new Error("Yerleştirilecek metin boş.");
+  if (!cues.length) throw new Error("Mevcut dökümde yerleştirilecek satır yok.");
+  if (lineWords.length !== cues.length) {
+    throw new Error(
+      `Satır sayısı uyuşmuyor: mevcut ${cues.length} satır, yapıştırılan ${lineWords.length} satır.`,
+    );
+  }
+  const out: Word[] = [];
+  for (let i = 0; i < cues.length; i++) {
+    const tokens = lineWords[i];
+    const cueWords = cues[i].words;
+    const cueStart = cueWords[0]?.start ?? 0;
+    const cueEnd = Math.max(cueStart, cueWords[cueWords.length - 1]?.end ?? cueStart);
+    const span = cueEnd - cueStart;
+    const weights = tokens.map((w) => [...w].length + 1);
+    const total = weights.reduce((a, b) => a + b, 0);
+    let cur = cueStart;
+    let acc = 0;
+    for (let k = 0; k < tokens.length; k++) {
+      acc += weights[k];
+      const end = k === tokens.length - 1 ? cueEnd : cueStart + (span * acc) / total;
+      out.push({
+        text: tokens[k],
+        start: cur,
+        end,
+        ...(lines && k === 0 && { cue: true }),
+      });
+      cur = end;
+    }
+  }
+  if (cues.length > 1) {
+    const warnings: AlignWarning[] = [];
+    repairCues(out, warnings, true);
+  }
+  return out;
 }
 
 /**
@@ -451,5 +903,6 @@ export function applySpans(
     w.end = Math.max(w.end, w.start);
     last = w.start;
   }
+  repairCues(out, [], true);
   return out;
 }

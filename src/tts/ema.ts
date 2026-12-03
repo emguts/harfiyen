@@ -25,6 +25,7 @@ const TYPOGRAPHY: Record<string, string> = {
   "’": "'", "‘": "'", "ʼ": "'", "´": "'", "`": "'", "“": '"', "”": '"', "„": '"',
   "«": '"', "»": '"', "–": "-", "—": "-", "−": "-", "…": "...",
 };
+// eslint-disable-next-line no-control-regex -- stripping control characters is the point
 export const UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/g;
 const BLOCK_BYTES = 8 * 1024;
 
@@ -228,6 +229,12 @@ export class Ema {
     return alphabet(blocks(text).map(this.normalize).join(" "), this.alpha);
   }
 
+  async release(): Promise<void> {
+    await this.sessions.text.release?.();
+    await this.sessions.sound.release?.();
+    await this.sessions.decoder.release?.();
+  }
+
   /** All of the text as one buffer of 48 kHz audio. `speed` above 1 speaks faster. */
   async speak(text: string, speed = 1, seed = 0): Promise<Float32Array> {
     const { ort, meta } = this;
@@ -243,21 +250,42 @@ export class Ema {
       const [piece, pause] = pieces[k];
       const ids = [...piece].map((ch) => this.stoi.get(ch) ?? 1);
       const { cw, wstart } = words(piece);
-      const { h, dur } = await this.sessions.text.run({ ids: i64(ids) });
-      const { T, fw, cg, fg } = plan(cw, wstart, (await dur.getData()) as Float32Array, speed);
-      const noise = gaussian(seed * 1000003 + k)(nSteps * T * D);
-      const { latents } = await this.sessions.sound.run({
-        h,
-        cg: f32(cg, [1, cg.length]),
-        fg: f32(fg, [1, T]),
-        cw: i64(cw),
-        fw: i64(fw),
-        noise: f32(noise, [1, nSteps, T, D]),
-      });
-      const lat = (await latents.getData()) as Float32Array; // [T, D]
-      h.dispose();
-      dur.dispose();
-      latents.dispose();
+      const idsT = i64(ids);
+      let h: InstanceType<Ort["Tensor"]> | undefined;
+      let dur: InstanceType<Ort["Tensor"]> | undefined;
+      let latents: InstanceType<Ort["Tensor"]> | undefined;
+      let lat: Float32Array;
+      let T: number;
+      try {
+        const textOut = await this.sessions.text.run({ ids: idsT });
+        h = textOut.h;
+        dur = textOut.dur;
+        const planned = plan(cw, wstart, (await dur.getData()) as Float32Array, speed);
+        T = planned.T;
+        const { fw, cg, fg } = planned;
+        const noise = gaussian(seed * 1000003 + k)(nSteps * T * D);
+        const cgT = f32(cg, [1, cg.length]);
+        const fgT = f32(fg, [1, T]);
+        const cwT = i64(cw);
+        const fwT = i64(fw);
+        const noiseT = f32(noise, [1, nSteps, T, D]);
+        try {
+          const soundOut = await this.sessions.sound.run({ h, cg: cgT, fg: fgT, cw: cwT, fw: fwT, noise: noiseT });
+          latents = soundOut.latents;
+        } finally {
+          cgT.dispose?.();
+          fgT.dispose?.();
+          cwT.dispose?.();
+          fwT.dispose?.();
+          noiseT.dispose?.();
+        }
+        lat = ((await latents.getData()) as Float32Array).slice(); // [T, D]
+      } finally {
+        idsT.dispose?.();
+        h?.dispose?.();
+        dur?.dispose?.();
+        latents?.dispose?.();
+      }
       for (let s = 0; s < T; s += WINDOW) {
         const e = Math.min(T, s + WINDOW);
         const a = Math.max(0, s - CONTEXT);
@@ -265,9 +293,16 @@ export class Ema {
         const n = b - a;
         const z = new Float32Array(D * n); // [1, D, n]
         for (let f = 0; f < n; f++) for (let d = 0; d < D; d++) z[d * n + f] = lat[(a + f) * D + d];
-        const { audio } = await this.sessions.decoder.run({ z: f32(z, [1, D, n]) });
-        out.push(((await audio.getData()) as Float32Array).slice((s - a) * hop, (e - a) * hop));
-        audio.dispose();
+        const zT = f32(z, [1, D, n]);
+        let audio: InstanceType<Ort["Tensor"]> | undefined;
+        try {
+          const decOut = await this.sessions.decoder.run({ z: zT });
+          audio = decOut.audio;
+          out.push(((await audio.getData()) as Float32Array).slice((s - a) * hop, (e - a) * hop));
+        } finally {
+          zT.dispose?.();
+          audio?.dispose?.();
+        }
       }
       if (pause) out.push(new Float32Array(Math.round(pause * RATE)));
     }

@@ -11,6 +11,7 @@
 // faster, as far as the model allows, from the last back. What still runs over is reported, so a line can be
 // shortened.
 
+import type { MtLang } from "../engine/languages";
 import * as ort from "onnxruntime-web/webgpu";
 import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url";
 import ortMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url";
@@ -20,7 +21,7 @@ import type { DubClip } from "../tts/dub";
 import { Ema, loadNormalizer, RATE, type EmaMeta } from "../tts/ema";
 import { Mini, type MiniManifest } from "../tts/mini";
 import { Supertonic, type SupertonicManifest } from "../tts/supertonic";
-import { fetchAll } from "./modelStore";
+import { createBatchFetcher, fetchManifest } from "./modelStore";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -30,11 +31,11 @@ export interface DubLine {
   text: string;
 }
 
-/** The text-to-speech models; Supertonic is the only one that reads English. */
+/** The text-to-speech models; Supertonic is the only one that reads a language other than Turkish. */
 export type VoiceModel = "ema" | "mini" | "ahenk" | "supertonic";
 
-/** The language the dub is read in: the transcript's, or its English translation. */
-export type DubLang = "tr" | "en";
+/** The language the dub is read in: the transcript's, or its translation. */
+export type DubLang = MtLang;
 
 export interface Voice {
   lang: DubLang;
@@ -57,7 +58,8 @@ export type ToTts =
   /** `end`: where the dub must be over by, at the latest. */
   | { type: "dub"; jobId: number; lines: DubLine[]; duration: number; end: number; voice: Voice }
   | { type: "preview"; jobId: number; text: string; voice: Voice }
-  | { type: "cancel"; jobId: number };
+  | { type: "cancel"; jobId: number }
+  | { type: "unload" };
 
 export type FromTts =
   | { type: "download"; jobId: number; loaded: number; total: number }
@@ -65,7 +67,8 @@ export type FromTts =
   | { type: "done"; jobId: number; clips: DubClip[]; overflow: DubOverflow | null; elapsed: number }
   | { type: "preview"; jobId: number; audio: Float32Array }
   | { type: "cancelled"; jobId: number }
-  | { type: "error"; jobId: number; message: string };
+  | { type: "error"; jobId: number; message: string }
+  | { type: "unloaded" };
 
 /** Approximate; the real size is settled once the download finishes. */
 const ORT_WASM_SIZE = 26_800_000;
@@ -82,39 +85,48 @@ const GAP = 0.05;
 const FREE_GAP = 0.22;
 
 const post = (m: FromTts, transfer: Transferable[] = []) => self.postMessage(m, transfer);
+const activeJobs = new Set<number>();
 const cancelled = new Set<number>();
+let queue: Promise<void> = Promise.resolve();
 
 interface Speaker {
   /** Samples per second of what speak() returns. */
   rate: number;
   speak(text: string, speed: number, voice: Voice): Promise<Float32Array>;
+  release(): Promise<void>;
 }
 
 /** One of the Turkish-only models, which speak at RATE. */
-const turkish = (m: { speak(text: string, speed?: number, seed?: number): Promise<Float32Array> }): Speaker => ({
+const turkish = (m: { speak(text: string, speed?: number, seed?: number): Promise<Float32Array>; release(): Promise<void> }): Speaker => ({
   rate: RATE,
   speak: (text, speed, voice) => m.speak(text, speed, voice.seed),
+  release: () => m.release(),
 });
 
-const speakers = new Map<VoiceModel, Promise<Speaker>>();
+/** Only the active voice model stays loaded; switching releases the previous one. */
+let activeModel: VoiceModel | null = null;
+let activeSpeaker: Promise<Speaker> | null = null;
 /** WebGPU adapter, or null for the CPU; set with the runtime, once, before the first session. */
 let adapter: GPUAdapter | null | undefined;
+let usedWebGpu = false;
 
 async function load(jobId: number, model: VoiceModel): Promise<Speaker> {
   const pack = VOICE_PACKS[model];
-  const res = await fetch(packFileUrl(pack, pack.manifest), { cache: "no-cache" });
-  if (!res.ok) throw new Error("Seslendirme modeli bulunamadı. Önce `npm run models` çalıştırılmalı.");
-  const meta = await res.json();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- each engine casts it to its own manifest type
+  const { data: meta } = await fetchManifest<Record<string, any>>(packFileUrl(pack, pack.manifest));
+  if (!meta) throw new Error("Seslendirme modeli bulunamadı. Önce `npm run models` çalıştırılmalı.");
   const names = pack.files;
-  const runtime = adapter === undefined ? [{ url: ortWasmUrl, size: ORT_WASM_SIZE, approx: true }] : [];
-  const files = await fetchAll(
-    [...names.map((n) => ({ url: packFileUrl(pack, n), size: meta.files[n] as number })), ...runtime],
-    (loaded, total) => post({ type: "download", jobId, loaded, total }),
-  );
+  const needRuntime = adapter === undefined;
+  const reqs = [
+    ...names.map((n) => ({ url: packFileUrl(pack, n), size: meta.files[n] as number })),
+    ...(needRuntime ? [{ url: ortWasmUrl, size: ORT_WASM_SIZE, approx: true }] : []),
+  ];
+  const batch = createBatchFetcher(reqs, (loaded, total) => post({ type: "download", jobId, loaded, total }));
 
-  if (adapter === undefined) {
+  if (needRuntime) {
+    const wasm = await batch.get(names.length);
     adapter = (await navigator.gpu?.requestAdapter().catch(() => null)) ?? null;
-    ort.env.wasm.wasmBinary = files[names.length].buffer as ArrayBuffer;
+    ort.env.wasm.wasmBinary = wasm.buffer as ArrayBuffer;
     // See asr.worker.ts: wasm threads load this script, not the worker bundle.
     if (import.meta.env.PROD) ort.env.wasm.wasmPaths = { mjs: new URL(ortMjsUrl, self.location.href) };
     ort.env.wasm.numThreads =
@@ -122,49 +134,72 @@ async function load(jobId: number, model: VoiceModel): Promise<Speaker> {
     ort.env.logLevel = "error";
   }
 
+  // Note: for WebGPU fallback to CPU, if WebGPU fails mid-create we re-read from cache/disk rather than holding all raw buffers in RAM.
   const create = async (providers: string[]): Promise<Speaker> => {
-    if (model === "mini") return turkish(await Mini.load(ort, meta as MiniManifest, files.slice(0, names.length), providers));
+    if (model === "mini") {
+      const files: Uint8Array[] = [];
+      for (let i = 0; i < names.length; i++) files.push(await batch.get(i));
+      return turkish(await Mini.load(ort, meta as MiniManifest, files, providers));
+    }
     const opts = { executionProviders: providers, graphOptimizationLevel: "all" as const };
     if (model === "supertonic") {
-      const st = await Supertonic.load(ort, meta as SupertonicManifest, files.slice(0, names.length), opts);
-      return { rate: st.rate, speak: (text, speed, voice) => st.speak(text, voice.lang, voice.style, speed, voice.seed) };
+      const loaders = names.map((_, i) => () => batch.get(i));
+      const st = await Supertonic.load(ort, meta as SupertonicManifest, loaders, opts);
+      return {
+        rate: st.rate,
+        speak: (text, speed, voice) => st.speak(text, voice.lang, voice.style, speed, voice.seed),
+        release: () => st.release(),
+      };
     }
-    // Sequential: the wasm runtime rejects concurrent initialisation.
+    // Sequential: the wasm runtime rejects concurrent initialisation, and each raw buffer is GC'd right after create().
     if (model === "ahenk") {
-      const [text, cond, step, decoder] = files;
       const sessions = {
-        text: await ort.InferenceSession.create(text, opts),
-        cond: await ort.InferenceSession.create(cond, opts),
-        step: await ort.InferenceSession.create(step, opts),
-        decoder: await ort.InferenceSession.create(decoder, opts),
+        text: await ort.InferenceSession.create(await batch.get(0), opts),
+        cond: await ort.InferenceSession.create(await batch.get(1), opts),
+        step: await ort.InferenceSession.create(await batch.get(2), opts),
+        decoder: await ort.InferenceSession.create(await batch.get(3), opts),
       };
       return turkish(new Ahenk(ort, meta as AhenkManifest, sessions));
     }
-    const [text, sound, decoder] = files;
     const sessions = {
-      text: await ort.InferenceSession.create(text, opts),
-      sound: await ort.InferenceSession.create(sound, opts),
-      decoder: await ort.InferenceSession.create(decoder, opts),
+      text: await ort.InferenceSession.create(await batch.get(0), opts),
+      sound: await ort.InferenceSession.create(await batch.get(1), opts),
+      decoder: await ort.InferenceSession.create(await batch.get(2), opts),
     };
-    return turkish(new Ema(ort, meta as EmaMeta, sessions, await loadNormalizer(files[3])));
+    return turkish(new Ema(ort, meta as EmaMeta, sessions, await loadNormalizer(await batch.get(3))));
   };
+  let speaker: Speaker;
   try {
-    return await create(adapter ? ["webgpu", "wasm"] : ["wasm"]);
+    if (adapter) usedWebGpu = true;
+    speaker = await create(adapter ? ["webgpu", "wasm"] : ["wasm"]);
   } catch (e) {
     if (!adapter) throw e;
     console.warn("WebGPU session failed, using the CPU", e);
-    return create(["wasm"]);
+    speaker = await create(["wasm"]);
   }
+  batch.finish();
+  ort.env.wasm.wasmBinary = undefined;
+  return speaker;
 }
 
-/** Loaded once per model; all stay loaded. */
-function getSpeaker(jobId: number, model: VoiceModel) {
-  let p = speakers.get(model);
-  if (!p) {
-    p = load(jobId, model);
-    speakers.set(model, p);
-    p.catch(() => speakers.delete(model));
+/** Keeps only the active voice loaded; switching releases the previous voice's ONNX sessions. */
+async function getSpeaker(jobId: number, model: VoiceModel): Promise<Speaker> {
+  if (activeModel === model && activeSpeaker) return activeSpeaker;
+  if (activeSpeaker) {
+    const prev = activeSpeaker;
+    activeSpeaker = null;
+    activeModel = null;
+    await prev.then((s) => s.release()).catch(() => {});
   }
+  activeModel = model;
+  const p = load(jobId, model);
+  activeSpeaker = p;
+  p.catch(() => {
+    if (activeSpeaker === p) {
+      activeSpeaker = null;
+      activeModel = null;
+    }
+  });
   return p;
 }
 
@@ -299,19 +334,54 @@ async function dub(jobId: number, lines: DubLine[], duration: number, end: numbe
   );
 }
 
+async function unloadAll() {
+  const prev = activeSpeaker;
+  activeSpeaker = null;
+  activeModel = null;
+  if (prev) await prev.then((s) => s.release()).catch(() => {});
+  if (usedWebGpu) {
+    usedWebGpu = false;
+    try {
+      const dev = await (ort.env.webgpu.device as unknown as Promise<GPUDevice> | GPUDevice | undefined);
+      dev?.destroy?.();
+    } catch {
+      // Device already lost or unavailable.
+    }
+  }
+  post({ type: "unloaded" });
+}
+
 self.onmessage = (ev: MessageEvent<ToTts>) => {
   const m = ev.data;
   if (m.type === "cancel") {
-    cancelled.add(m.jobId);
+    if (activeJobs.has(m.jobId)) cancelled.add(m.jobId);
     return;
   }
-  const job =
-    m.type === "dub"
-      ? dub(m.jobId, m.lines, m.duration, m.end, m.voice)
-      : getSpeaker(m.jobId, m.voice.model)
-          .then((speaker) => speak(speaker, m.text, m.voice))
-          .then((audio) => post({ type: "preview", jobId: m.jobId, audio }, [audio.buffer as ArrayBuffer]));
-  job
-    .catch((e) => post({ type: "error", jobId: m.jobId, message: e instanceof Error ? e.message : String(e) }))
-    .finally(() => cancelled.delete(m.jobId));
+  if (m.type === "unload") {
+    for (const id of activeJobs) cancelled.add(id);
+    queue = queue.then(() => unloadAll());
+    return;
+  }
+  activeJobs.add(m.jobId);
+  // Serialise jobs: ONNX Runtime rejects concurrent inference / model switches on the same runtime.
+  queue = queue.then(() => {
+    if (cancelled.has(m.jobId)) {
+      post({ type: "cancelled", jobId: m.jobId });
+      activeJobs.delete(m.jobId);
+      cancelled.delete(m.jobId);
+      return;
+    }
+    const job =
+      m.type === "dub"
+        ? dub(m.jobId, m.lines, m.duration, m.end, m.voice)
+        : getSpeaker(m.jobId, m.voice.model)
+            .then((speaker) => speak(speaker, m.text, m.voice))
+            .then((audio) => post({ type: "preview", jobId: m.jobId, audio }, [audio.buffer as ArrayBuffer]));
+    return job
+      .catch((e) => post({ type: "error", jobId: m.jobId, message: e instanceof Error ? e.message : String(e) }))
+      .finally(() => {
+        activeJobs.delete(m.jobId);
+        cancelled.delete(m.jobId);
+      });
+  });
 };

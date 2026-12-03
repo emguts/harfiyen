@@ -21,8 +21,20 @@ export interface Word {
   end: number;
   /** Starts a line of an imported subtitle file; such lines are kept as they were. */
   cue?: true;
+  /** Starts the second row of its subtitle: a line break placed by hand. */
+  br?: true;
   /** Who says it, by number, when the speakers were told apart (src/lib/speakers.ts sets it from the turns). */
   speaker?: number;
+  /** Cut from the video in the transcript (`true`), or kept even when automatic filler cutting is on (`false`). */
+  cut?: boolean;
+  /** Shorten the silence before this word (`true`), or keep it even when automatic silence cutting is on (`false`). */
+  cutGap?: boolean;
+  /** Replaced by a bleep in the sound and masked in the captions ("s****"). */
+  bleep?: true;
+  /** Where its subtitle sits on screen, overriding the style's position; set on every word of the line. */
+  pos?: "top" | "middle" | "bottom";
+  /** Its own text colour ("#rrggbb"), overriding the style's. */
+  color?: string;
 }
 
 /**

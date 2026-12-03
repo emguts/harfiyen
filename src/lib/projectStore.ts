@@ -10,7 +10,8 @@
 
 import type { UserFont } from "../captions/fonts";
 import type { CaptionSettings } from "../captions/style";
-import type { DecodingMethod, LangChoice, Word } from "../engine";
+import type { DecodingMethod, LangChoice, SpeechLang, Word } from "../engine";
+import { isMtLang, SPEECH_LANGS } from "../engine/languages";
 import { readCrop, type Crop } from "./crop";
 import { DEFAULT_JUMP_CUT, type JumpCut } from "./cuts";
 import { DEFAULT_MODEL, isModelId, type ModelId } from "../models";
@@ -85,6 +86,43 @@ const FONTS = "fonts";
 const ASSETS = "assets";
 const DUBS = "dubs";
 
+const EMPTY_WORDS: Word[] = [];
+const EMPTY_F32 = new Float32Array(0);
+
+/**
+ * Strip heavy transcript/waveform/translation/speaker payloads from a project for
+ * lightweight list display without retaining megabytes per project in React state.
+ * Full project data is fetched on demand via `getProject(id)`.
+ */
+export function projectSummary(p: Project): Project {
+  return {
+    id: p.id,
+    name: p.name,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+    live: p.live,
+    model: p.model,
+    imported: p.imported,
+    method: p.method,
+    lang: p.lang,
+    detectedLang: p.detectedLang,
+    music: p.music,
+    vocals: p.vocals,
+    duration: p.duration,
+    elapsed: p.elapsed,
+    stoppedAt: p.stoppedAt,
+    words: EMPTY_WORDS,
+    peaks: EMPTY_F32,
+    bands: EMPTY_F32,
+    settings: p.settings,
+    crop: p.crop,
+    trim: p.trim,
+    jumpCut: p.jumpCut,
+    media: p.media,
+    storage: p.storage,
+  };
+}
+
 let db: Promise<IDBDatabase> | null = null;
 
 function open(): Promise<IDBDatabase> {
@@ -131,10 +169,29 @@ async function tx(stores: string[], mode: IDBTransactionMode, fn: (t: IDBTransac
   });
 }
 
+/**
+ * List saved projects as lightweight metadata summaries (newest first).
+ * Iterates via cursor so heavy word/waveform TypedArrays are discarded per record
+ * instead of loading every project's full payload into RAM simultaneously.
+ */
 export async function listProjects(): Promise<Project[]> {
   const t = (await open()).transaction(PROJECTS);
-  const all = await done(t.objectStore(PROJECTS).getAll() as IDBRequest<Project[]>);
-  return all.sort((a, b) => b.updatedAt - a.updatedAt);
+  const store = t.objectStore(PROJECTS);
+  const summaries: Project[] = [];
+  await new Promise<void>((resolve, reject) => {
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      summaries.push(projectSummary(cursor.value as Project));
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+  return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export async function getProject(id: string): Promise<Project | undefined> {
@@ -316,12 +373,24 @@ export function projectToFile(p: Project): string {
     ...(p.crop && { crop: p.crop }),
     ...(p.trim && { trim: p.trim }),
     ...(p.jumpCut && { jumpCut: p.jumpCut }),
-    words: p.words.map((w) => ({ text: w.text, start: r(w.start), end: r(w.end), ...(w.cue && { cue: true }) })),
+    words: p.words.map((w) => ({
+      text: w.text,
+      start: r(w.start),
+      end: r(w.end),
+      ...(w.cue && { cue: true }),
+      ...(typeof w.cut === "boolean" && { cut: w.cut }),
+      ...(typeof w.cutGap === "boolean" && { cutGap: w.cutGap }),
+    })),
     ...(p.translation && {
       translation: {
         lang: p.translation.lang,
         source: p.translation.source,
-        words: p.translation.words.map((w) => ({ text: w.text, start: r(w.start), end: r(w.end) })),
+        words: p.translation.words.map((w) => ({
+          text: w.text,
+          start: r(w.start),
+          end: r(w.end),
+          ...(w.cue && { cue: true }),
+        })),
       },
     }),
     ...(p.speakers && {
@@ -377,11 +446,13 @@ export function projectFromFile(text: string, defaults: CaptionSettings): Projec
         start: w.start as number,
         end: w.end as number,
         ...(w.cue === true && { cue: true }),
+        ...(typeof w.cut === "boolean" && { cut: w.cut }),
+        ...(typeof w.cutGap === "boolean" && { cutGap: w.cutGap }),
       }));
   const words = readWords(d.words);
   const t = d.translation as Record<string, unknown> | undefined;
   const translation: Translation | undefined =
-    (t?.lang === "en" || t?.lang === "tr") && typeof t.source === "string"
+    typeof t?.lang === "string" && isMtLang(t.lang) && typeof t.source === "string"
       ? { lang: t.lang, source: t.source, words: readWords(t.words) }
       : undefined;
   const media = d.media as MediaInfo | null;
@@ -395,7 +466,12 @@ export function projectFromFile(text: string, defaults: CaptionSettings): Projec
     model: isModelId(d.model) ? d.model : DEFAULT_MODEL,
     imported: typeof d.imported === "string" ? d.imported : undefined,
     method: (d.method as DecodingMethod) ?? "beam-lm",
-    lang: d.lang === "en" || d.lang === "auto" ? d.lang : undefined,
+    lang:
+      d.lang === "auto"
+        ? "auto"
+        : SPEECH_LANGS.some((l) => l.code === d.lang && l.code !== "tr")
+          ? (d.lang as SpeechLang)
+          : undefined,
     detectedLang:
       d.lang === "auto" && typeof d.detectedLang === "string" && /^[a-z]{2,3}$/.test(d.detectedLang) ? d.detectedLang : undefined,
     music: d.music === true || undefined,

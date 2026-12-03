@@ -5,7 +5,7 @@
 // changes, never while playing.
 
 import { useEffect, useRef, useState } from "react";
-import { shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
+import { photoLayoutOf, shownPhoto, shownPicture, type CaptionSettings } from "../captions/style";
 import { historyAt, paletteById, usesHistory, type AuraLevels } from "../render/aura";
 import { createCompositor, type Compositor, type Picture } from "../render/compositor";
 
@@ -23,25 +23,76 @@ const LEVELS: AuraLevels = { low: 0.55, mid: 0.6, high: 0.45, punch: 0.15 };
 /** The aura's clock for the still: any moment; a fixed one keeps it the same. */
 const TIME = 7;
 
-/** One compositor for every still, so its pipelines are built once. */
+/** One compositor for every still, so its pipelines are built once; disposed when idle. */
 let shared: Promise<{ canvas: OffscreenCanvas; compositor: Compositor }> | null = null;
 /** Stills are made one at a time on it. */
 let queue: Promise<unknown> = Promise.resolve();
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingStills = 0;
+const IDLE_MS = 20_000;
+
+function cancelIdle() {
+  if (idleTimer !== null) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+/** Releases the shared still-preview compositor and its offscreen canvas. */
+export function disposeGroundPreview() {
+  cancelIdle();
+  const current = shared;
+  shared = null;
+  if (current) {
+    void current.then(
+      ({ canvas, compositor }) => {
+        compositor.destroy();
+        canvas.width = 0;
+        canvas.height = 0;
+      },
+      () => {},
+    );
+  }
+}
+
+function scheduleIdleDispose() {
+  cancelIdle();
+  if (pendingStills > 0 || !shared) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (pendingStills === 0) disposeGroundPreview();
+  }, IDLE_MS);
+}
 
 function still(picture: Picture, blur: boolean, width: number, height: number): Promise<Blob> {
+  pendingStills++;
+  cancelIdle();
   const run = async () => {
-    shared ??= (async () => {
-      const canvas = new OffscreenCanvas(2, 2);
-      return { canvas, compositor: await createCompositor(canvas) };
-    })();
-    const { canvas, compositor } = await shared;
-    compositor.resize(width, height);
-    compositor.setBlur(blur);
-    compositor.render(picture, null);
-    // Taken at once: a WebGPU canvas lets go of its picture after the task.
-    const out = new OffscreenCanvas(width, height);
-    out.getContext("bitmaprenderer")!.transferFromImageBitmap(canvas.transferToImageBitmap());
-    return out.convertToBlob({ type: "image/jpeg", quality: 0.82 });
+    try {
+      shared ??= (async () => {
+        const canvas = new OffscreenCanvas(2, 2);
+        return { canvas, compositor: await createCompositor(canvas) };
+      })().catch((e) => {
+        shared = null;
+        throw e;
+      });
+      const { canvas, compositor } = await shared;
+      compositor.resize(width, height);
+      compositor.setBlur(blur);
+      compositor.render(picture, null);
+      // Taken at once: a WebGPU canvas lets go of its picture after the task.
+      const out = new OffscreenCanvas(width, height);
+      try {
+        out.getContext("bitmaprenderer")!.transferFromImageBitmap(canvas.transferToImageBitmap());
+        return await out.convertToBlob({ type: "image/jpeg", quality: 0.82 });
+      } finally {
+        out.width = 0;
+        out.height = 0;
+      }
+    } finally {
+      pendingStills = Math.max(0, pendingStills - 1);
+      scheduleIdleDispose();
+    }
   };
   const next = queue.then(run, run);
   queue = next.catch(() => {});
@@ -71,10 +122,19 @@ export function useGroundPreview({
   const ground = shownPic ?? photoPic;
   const palette = settings.aura;
   const style = settings.auraStyle ?? "aura";
+  const layoutKey = JSON.stringify(photoLayoutOf(settings));
   const [url, setUrl] = useState<string | null>(null);
   // Let go of the last still when a new one replaces it, and when the cards go for good.
   const shown = useRef<string | null>(null);
-  useEffect(() => () => void (shown.current && URL.revokeObjectURL(shown.current)), []);
+  useEffect(
+    () => () => {
+      if (shown.current) {
+        URL.revokeObjectURL(shown.current);
+        shown.current = null;
+      }
+    },
+    [],
+  );
   /** Bumped when the video gets a frame it did not have. */
   const [frameTick, setFrameTick] = useState(0);
 
@@ -99,7 +159,7 @@ export function useGroundPreview({
       height = Math.round(video.videoHeight * k);
       picture = video;
     } else if (photoPic && photo) {
-      picture = { kind: "photo", image: photo };
+      picture = { kind: "photo", image: photo, layout: JSON.parse(layoutKey) };
     } else {
       picture = {
         kind: "aura",
@@ -125,7 +185,7 @@ export function useGroundPreview({
     return () => {
       live = false;
     };
-  }, [active, shownPic, photoPic, ground, video, src, photo, palette, style, frameTick]);
+  }, [active, shownPic, photoPic, ground, video, src, photo, palette, style, frameTick, layoutKey]);
 
   return { url, ground };
 }

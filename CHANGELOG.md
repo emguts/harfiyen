@@ -2,6 +2,130 @@
 
 Yeni sürümler en üstte.
 
+## v0.7.2 (26 Kasım 2026)
+
+- **Oynatırken daha az ekran kartı:** Zaman çizelgesi her karede baştan çiziliyordu; artık yalnız oynatma çizgisi
+  çiziliyor, dalga formu ve altyazı blokları değişince yenileniyor. 1080p video oynatırken ekran kartı kullanımı
+  ölçümde %22'den %7'ye indi.
+
+## v0.7.1 (26 Kasım 2026)
+
+- **Çerçeveli fotoğraf:** Sahne sekmesinde Medya seçiliyken fotoğraf için yeni **Çerçeve** görünümü var. Fotoğrafın
+  tamamı üstte, yuvarlak köşeli durur; altyazı altındaki zemine iner, böylece fotoğrafın renkleri yazıyı bozmaz. Zemin
+  üç türlü olabilir: **Renginden** (fotoğrafın baskın renginin koyusu), **Tek renk** (seçilen renk) ya da **Bulanık**
+  (fotoğrafın kendisi bulanık ve koyu). MCP'de `photo_frame` (`tint`, `solid`, `blur`) ve `photo_frame_color` ile
+  seçilir.
+- **Varsayılan altyazı Sade:** Yeni kurulumda altyazı kutusuz, hafif gölgeli beyaz yazıyla başlar (önce Karaoke idi).
+  Daha önce seçilmiş stil değişmez.
+- **Düzeltme:** Boş bir dökümde ilk kelimeler gelince (yazıya dökme bitince) uygulama boş ekrana düşüyordu; düzeldi.
+- **Düzeltme:** Dublajın süreleri gösterilirken zaman çizelgesinde blok sürüklenmez (asıl altyazının sürelerine
+  yazılıyordu). Sonradan eklenen hızlı düzeltmeler, eski kayıtlı seçimlerde de açık gelir. Regex aramada Türkçe İ/ı
+  doğru eşleşir (`istanbul`, "İstanbul"u bulur).
+
+## v0.7.0 (26 Kasım 2026)
+
+- **Satır zamanlarına yerleştirme:** Metni sese hizalama penceresinde yeni **Satır zamanlarına** modu var.
+  Yapıştırılan metin (örneğin hazır bir çeviri) mevcut satırlara bire bir, satırların kendi zamanlarıyla yerleşir;
+  ses yeniden hizalanmaz. Pencere mevcut ve yapıştırılan satır sayısını gösterir, sayılar tutmazsa kaç satır fazla ya
+  da eksik olduğunu söyler. **Çeviri olarak ekle** ile metin, seçilen dilde çeviri olarak eklenir.
+- **MCP sunucusunda ekran kartı:** Windows'ta Whisper ve vokal ayırma DirectML ile ekran kartında çalışır; ekran
+  kartı yoksa işlemciye geçer (`HARFIYEN_EP` ile seçilebilir). Whisper hizalama iyileştirmesi, dalga formu, kırpma
+  algılama, iş bekleme ve yeni model kaynakları eklendi.
+- **MCP ile altyazılı videoda yenilikler:** İki dilli altyazı (ikinci satırda çeviri), albüm kapağı kartı, döngüde
+  arka plan videosu ve tek kare önizleme (`previewAt`).
+- **Daha az yer kaplayan MCP çıktısı:** Araç tanımları kısaldı (parametre adları aynı). `get_transcript` JSON'da
+  kelimeleri `[metin, başlangıç, bitiş, konuşmacı?]` dizileri olarak döndürür; 790 kelimelik bir transkript 60 bin
+  karakterden (kesiliyordu) 17 bine indi. Araç sonuçları yalnızca ilk 15 satırı önizler, sunucu talimatları araçların
+  olağan sırasını anlatır.
+- **Altyazı denetimi:** **Metin** sekmesindeki yeni bölüm, dışa aktarılacak altyazıları okuma hızına (saniyedeki
+  karakter), süreye, satır uzunluğuna ve altyazılar arası boşluğa göre denetler. Standart, Rahat ve Çocuk kuralları
+  seçilebilir; sorunlu satıra tıklayınca oynatıcı oraya gider.
+- **Sık hataları düzelt:** Altyazı denetiminden tek tıkla fazla boşluklar, noktalamadan önceki boşluk, cümle başındaki
+  küçük harf, çakışan zamanlar, çok kısa altyazılar ve altyazılar arasındaki çok kısa boşluklar düzeltilir. Hangilerinin
+  yapılacağı seçilir; düğme kaç değişiklik olacağını gösterir.
+- **Satırı böl ve birleştir:** Transkriptte bir kelime seçip **Buradan böl** (ya da **Enter**) ile satır o kelimeden
+  bölünür; satırın **Sonrakiyle birleştir** düğmesi iki satırı birleştirir. Bölünen ve birleştirilen satırlar SRT, VTT
+  ve altyazıda da öyle kalır; **Satırları otomatiğe döndür** ile otomatik satırlara dönülür.
+- **Zaman çizelgesinde sürükle:** Zaman çizelgesindeki altyazı blokları kenarından çekilerek uzatılıp kısaltılır,
+  ortasından tutulup kaydırılır. **Esc** sürüklemeyi bırakır. Çok kısa blokların kenarı hemen dışından tutulur.
+- **Zaman çizelgesinde yakınlaştırma:** **Ctrl/⌘ + tekerlek** imlecin olduğu yere yakınlaştırır, tekerlek
+  yakınlaşmışken kaydırır, **0** hepsini gösterir. Oynatırken görünüm oynatma çizgisini izler.
+- **Satır içi kırılım:** Bir kelime seçip **Alt satıra geç** (ya da **Shift+Enter**) ile altyazının ikinci satırı o
+  kelimeden başlar; transkriptte ↵ ile gösterilir. SRT, VTT, ASS, SBV, TTML ve videodaki altyazı bu kırılıma uyar.
+- **Kesmelere oturt:** **Metin → Zamanlama**'daki **Sahne kesmelerini bul** videonun görüntüsünün değiştiği anları
+  bulur ve zaman çizelgesinde işaretler; **Kesmelere oturt**, kesmeye 0,3 sn'den yakın başlangıç ve bitişleri tam o
+  ana taşır.
+- **Kareye oturt:** **Metin → Zamanlama**'daki düğme başlangıç ve bitişleri videonun karelerine yuvarlar; kaç zamanın
+  kare dışında olduğu yanında yazar.
+- **Yeni altyazı biçimleri:** ASS/SSA, SBV (YouTube), LRC (şarkı sözü) ve TTML/DFXP dosyaları açılır. ASS, SBV, LRC ve
+  TTML olarak da dışa aktarılır; ASS altyazının yazı tipini, boyutunu, rengini ve konumunu taşır.
+- **Çeviri yan yana:** Çeviri varken transkriptin dil düğmelerinin yanındaki **Yan yana** ile kaynak ve çeviri satır
+  satır yan yana görünür ve ikisi de buradan düzenlenir; çevirisi olmayan satıra da çeviri yazılabilir. Elle
+  kaydırınca oynatma takibi birkaç saniye bekler.
+- **Altyazı düzenleyicisi gibi zaman çizelgesi:** Zaman çizelgesi daha yüksek. Her altyazı dalga formunun üstünde tam
+  boy bir bölge olarak görünür: üstünde metni, altında numarası ve süresi (SRT'deki numarayla aynı), şu an çalınan
+  altyazının dalga formu kendi renginde. Kenarlar her yükseklikten tutulup çekilerek süre değişir, altyazı her
+  yerinden tutulup kaydırılır (üstüne geldiği komşu kısalır, en az 0,05 sn kalır); altyazının üstüne tıklamak ya da
+  altyazıların dışında sürüklemek oynatma yerini değiştirir. Altta, yakınlaştıkça
+  sıklaşan bir zaman cetveli var. Kırpma modunda bölgeler soluk görünür. Bir altyazıya tıklayınca seçilir (beyaz
+  çerçeve, **Esc** bırakır). Bitişik iki altyazının ortak kenarında önce seçilen, seçim yoksa imlecin içinde olduğu
+  altyazı kırpılır; komşusu yerinde kalır, üstüne uzatılamaz.
+- **Altyazıya kendi yeri ve rengi:** Transkriptte kelime seçince araç çubuğundaki **Konum** ile o satır ekranın
+  üstüne, ortasına ya da altına alınır; **Renk** ile seçili kelimelere kendi rengi verilir (× ile kaldırılır). Videodaki
+  altyazı buna uyar. ASS'de `{\an8}` ve satır içi renk, SRT'de `{\an8}` ve `<font color>`, VTT'de `line:` olarak
+  yazılır; ASS ve SRT'deki `{\an8}` açılırken okunur.
+- **Bul ve değiştirde düzenli ifade:** Bul çubuğundaki **.\*** düğmesi aramayı düzenli ifadeye (regex) çevirir;
+  yerine yazılanda `$1`, `$2` grupları kullanılabilir. Hatalı ifadede sayaç "Hatalı" der.
+- **Hızlı altyazıları uzat:** **Sık hataları düzelt**'e yeni seçenek: okuma hızını aşan altyazıların bitişi, sonraki
+  altyazıya kadar yer varsa okuma hızına inene kadar uzatılır.
+- **Kesmeler kendiliğinden:** Video açılınca sahne kesmeleri arka planda kendiliğinden aranır; **Metin → Zamanlama**'da
+  kapatılabilir.
+- SRT, ASS, SBV ve TTML açılırken altyazının satır kırılımı korunur ve dışa aktarırken aynı yerden kırılır.
+- `npm run models` Windows'ta da çalışır: proje `.venv`'i ya da `python` kullanılır, dosyalar UTF-8 okunur.
+- Metni sese hizalama uzun metinlerde yaklaşık dört kat hızlandı.
+- Altyazı denetimi, alt alta gelen altyazıları yuvarlama farkı yüzünden artık "Çakışıyor" diye göstermiyor.
+
+## v0.6.0 (7 Kasım 2026)
+
+- **Metinden kurgu:** Transkriptte kelime seçip **Delete** (ya da **Alt+tıkla**) ile videodan kesilir. **Kurgu**
+  modunda kelimeye tıklamak ya da üstünden sürüklemek yeter. Satırın makas düğmesi bütün satırı keser, kelimeler
+  arasındaki **⏸** rozetleri tek tek sessizliği kısaltır; boşluktaki "eee" ya da nefes de birlikte gider. Kesilen
+  yerler üstü çizili kalır, tekrar tıklayınca geri gelir; ⌘Z / Ctrl+Z ile de geri alınır. Oynatıcı, video, SRT ve
+  VTT kesilmiş hâli kullanır.
+- **Kelime bip'leme:** Transkriptte seçilen kelimeler **B** ile (ya da **Kelimeyi bip'le** ile) bip sesiyle
+  değiştirilir. Kelimenin sesi tamamen gider. Altyazıda nasıl görüneceği **Altyazı → Bip'lenen kelimeler**'den
+  seçilir: **Yıldız** (s****), **Buzlama** (kelimenin yeri yazıyla aynı boyda pikselleşir), **Bant**, **Gizle** ya
+  da **Açık**. SRT ve VTT'de buzlama ve bant yıldız olarak yazılır.
+- **Mihu:** [mihuai/turkish-stt-66m-v2](https://huggingface.co/mihuai/turkish-stt-66m-v2) Türkçe konuşma tanıma
+  modeli eklendi (~70 MB). Çok hızlı ve düşük gecikmelidir, canlı mikrofonda ve her cihazda çalışır.
+- **Whisper ile 31 dil:** **Videodaki dil** iki düğmeden açılır menüye geçti. Whisper Türkçe ve İngilizcenin yanında
+  Almanca, Fransızca, İspanyolca, İtalyanca, Portekizce, Hollandaca, Rusça, Lehçe ve 21 dilde daha yazıya döker
+  (bu 21 dil deneysel). Seda, Mihu ve Duyu yalnızca Türkçe bilir; başka bir dil seçilince model Whisper Turbo
+  Hafif'e geçer.
+- **Çeviri altı dil arasında:** Türkçe, İngilizce, Almanca, Fransızca, İspanyolca ve Rusça arasında çevrilir;
+  **Hedef dil** menüden seçilir. İngilizce olmayan çiftler İngilizce üzerinden iki adımda çevrilir. Çeviri
+  seslendirmesi (Supertonic 3) bu dillerin hepsinde okur.
+- **Kalınlık, italik ve harf aralığı:** Altyazıya üç yeni ayar geldi. Kalınlık, değişken yazı tiplerinde (Montserrat,
+  Inter, Schibsted Grotesk, Literata ve yüklediğin değişken yazı tipleri) kendi aralığında ayarlanır. Gerçek italiği
+  olan yazı tiplerinde italik kendi dosyasıyla, diğerlerinde eğilerek çizilir.
+- **Arka planda video:** **Sahne → Arka plan**'a fotoğrafın yanında video da (MP4, WebM, MOV; en fazla 250 MB)
+  konabilir. Sessiz ve döngüde oynar, kareyi kaplar; **Net** ya da **Bulanık** seçilir.
+- **Çevrimdışı çalışma:** Uygulama bir kez açıldıktan sonra internet olmadan da açılır. Yeni sürüm yayınlanınca
+  üstte **Yeni sürüm hazır** bildirimi çıkar; yenileyince yeni sürüme geçilir.
+- **Sekmede ilerleme:** Yazıya dökme ve dışa aktarma sürerken ilerleme sekme başlığında ve favicon'da görünür;
+  başka sekmedeyken de takip edilir.
+- **MCP sunucusu:** Harfiyen'in motorları [MCP](https://modelcontextprotocol.io) sunucusu olarak da çalışır
+  (`harfiyen-mcp`, ayrıntılar [mcp/README.md](mcp/README.md)'de). Yazıya döküm, çeviri, konuşmacı ayırma,
+  seslendirme, metinden kurgu, bip'leme ve altyazılı video Claude Code gibi yapay zeka araçlarından kullanılabilir.
+- Dil rozetleri, GitHub düğmesinde yıldız sayısı ve `llms.txt` eklendi.
+
+**Düzeltmeler**
+
+- Başka dile yeniden çevirip geri alınca çeviri artık eski diliyle geri geliyor.
+- Videodaki dil yeni dosyada ve yeni projede Türkçeye dönüyor; önceki projeninki hatırlanmıyor.
+- Service worker yalnızca bu sürümün dosyalarını önbelleğe alıyor; sunucunun döndürdüğü yedek sayfa artık script ya
+  da manifest diye saklanmıyor.
+
 ## v0.5.0 (23 Ekim 2026)
 
 Bu sürümdeki zaman düzenleme, metni sese hizalama ve elle tempo tutma

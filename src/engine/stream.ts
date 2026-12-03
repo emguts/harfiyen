@@ -32,4 +32,6 @@ export interface SpeechEngine {
   readonly provider: EncoderProvider;
   /** One stream at a time: streams share the model's buffers. `live`: the microphone, which needs text as it is spoken. */
   createRecognizer(opts: DecodeOptions, live?: boolean): SpeechStream;
+  /** Release underlying ONNX sessions and GPU/WASM buffers. */
+  release?(): Promise<void>;
 }

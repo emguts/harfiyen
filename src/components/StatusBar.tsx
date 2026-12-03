@@ -8,10 +8,10 @@ const ITEM =
 const ERROR = `${ITEM} text-mercan`;
 const DIM = "text-fg-3";
 
-function EngineItem({ engine }: { engine: EngineState }) {
+function EngineItem({ engine, modelCached }: { engine: EngineState; modelCached?: boolean }) {
   switch (engine.phase) {
     case "idle":
-      return <span className={ITEM}>Model ilk dosyada indirilecek</span>;
+      return <span className={ITEM}>{modelCached ? "Model önbellekte hazır" : "Model ilk dosyada indirilecek"}</span>;
     case "downloading": {
       const pct = engine.total ? engine.loaded / engine.total : 0;
       return (
@@ -159,6 +159,7 @@ const ACTION =
 
 export function StatusBar({
   engine,
+  modelCached,
   job,
   burn,
   notice,
@@ -170,6 +171,7 @@ export function StatusBar({
   onResume,
 }: {
   engine: EngineState;
+  modelCached?: boolean;
   job: Job | null;
   liveWaiting: boolean;
   burn: BurnState;
@@ -215,7 +217,7 @@ export function StatusBar({
       <PunctItem punct={punct} />
       <BurnItem burn={burn} />
       <span className="flex-1" />
-      <EngineItem engine={engine} />
+      <EngineItem engine={engine} modelCached={modelCached} />
     </footer>
   );
 }

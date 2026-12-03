@@ -5,6 +5,10 @@ import type { Word } from "../engine";
 import type { LogoLayer } from "../render/logoLayer";
 import type { DubMix } from "../tts/dub";
 import type { Encode, FromRender, ToRender } from "../worker/render.worker";
+import { useIdleWorker } from "./useIdleWorker";
+
+/** Terminate the idle render worker after 20s so WebGPU/encoder/WASM buffers are reclaimed. */
+const IDLE_MS = 20_000;
 
 export type BurnState =
   | { status: "idle" }
@@ -59,16 +63,15 @@ function useWakeLock(on: boolean) {
 
 /** Writes captions into the video in a dedicated WebGPU worker, straight to disk. */
 export function useBurner() {
-  const worker = useRef<Worker | null>(null);
-  const jobId = useRef(0);
+  const busy = useRef(false);
   const startedAt = useRef(0);
   const [state, setState] = useState<BurnState>({ status: "idle" });
 
-  const ensureWorker = useCallback(() => {
-    if (worker.current) return worker.current;
-    const w = new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" });
-    w.onmessage = (ev: MessageEvent<FromRender>) => {
-      const m = ev.data;
+  const { jobId, ensure, post, armIdle, clearIdle } = useIdleWorker<FromRender>({
+    create: () => new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" }),
+    idleMs: IDLE_MS,
+    isBusy: () => busy.current,
+    onMessage: (m) => {
       if (m.jobId !== jobId.current) return;
       switch (m.type) {
         case "progress": {
@@ -79,6 +82,7 @@ export function useBurner() {
           break;
         }
         case "done":
+          busy.current = false;
           setState({
             status: "done",
             url: m.file && URL.createObjectURL(m.file),
@@ -86,20 +90,34 @@ export function useBurner() {
             size: m.size,
             elapsed: m.elapsed,
           });
+          armIdle();
           break;
         case "cancelled":
+          busy.current = false;
           setState({ status: "idle" });
+          armIdle();
           break;
         case "error":
+          busy.current = false;
           setState({ status: "error", message: m.message });
+          armIdle();
           break;
       }
-    };
-    worker.current = w;
-    return w;
-  }, []);
+    },
+    onCrash: (message) => {
+      jobId.current++;
+      const running = busy.current;
+      busy.current = false;
+      if (running) setState({ status: "error", message });
+    },
+  });
 
-  useEffect(() => () => worker.current?.terminate(), []);
+  useEffect(
+    () => () => {
+      busy.current = false;
+    },
+    [],
+  );
   useWakeLock(state.status === "running");
 
   // Free the previous result when it is replaced.
@@ -121,45 +139,73 @@ export function useBurner() {
       logo: LogoLayer | null,
       /** The user's photo, when this project uses it in place of the aura. */
       photo: ImageBitmap | null,
+      /** The user's background video file when the background media is a video. */
+      photoVideo: Blob | null,
       name: string,
     ) => {
+      clearIdle();
       // The dialog must open straight from the click, before anything else waits.
       const handle = await pickFile(name);
-      if (handle === undefined) return;
+      if (handle === undefined) {
+        armIdle();
+        return;
+      }
       const id = ++jobId.current;
+      busy.current = true;
       startedAt.current = performance.now();
       setState({ status: "running", progress: 0, fps: 0, remaining: null });
       const userFont = userFontById(settings.font);
       // The worker gets its own copies of the logo and photo: the player keeps drawing the originals.
-      const ownLogo = logo && { ...logo, image: await createImageBitmap(logo.image) };
-      const ownPhoto = photo && (await createImageBitmap(photo));
-      const msg: ToRender = {
-        type: "burn",
-        jobId: id,
-        file,
-        words,
-        settings,
-        userFont,
-        bands,
-        loudness,
-        lang,
-        speakers,
-        dub,
-        logo: ownLogo,
-        photo: ownPhoto,
-        encode,
-        handle,
-      };
-      ensureWorker().postMessage(msg, [...(ownLogo ? [ownLogo.image] : []), ...(ownPhoto ? [ownPhoto] : [])]);
+      let ownLogo: LogoLayer | null = null;
+      let ownPhoto: ImageBitmap | null = null;
+      try {
+        ownLogo = logo && { ...logo, image: await createImageBitmap(logo.image) };
+        ownPhoto = photo && (await createImageBitmap(photo));
+        // If cancelled or superseded while cloning bitmaps, release them instead of posting.
+        if (id !== jobId.current) {
+          ownLogo?.image.close();
+          ownPhoto?.close();
+          return;
+        }
+        const msg: ToRender = {
+          type: "burn",
+          jobId: id,
+          file,
+          words,
+          settings,
+          userFont,
+          bands,
+          loudness,
+          lang,
+          speakers,
+          dub,
+          logo: ownLogo,
+          photo: ownPhoto,
+          photoVideo,
+          encode,
+          handle,
+        };
+        ensure().postMessage(msg, [...(ownLogo ? [ownLogo.image] : []), ...(ownPhoto ? [ownPhoto] : [])]);
+      } catch (e) {
+        ownLogo?.image.close();
+        ownPhoto?.close();
+        if (id === jobId.current) {
+          busy.current = false;
+          setState({ status: "error", message: e instanceof Error ? e.message : "Dışa aktarma başlatılamadı." });
+          armIdle();
+        }
+      }
     },
-    [ensureWorker],
+    [ensure, jobId, clearIdle, armIdle],
   );
 
   const cancel = useCallback(() => {
-    worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToRender);
+    post({ type: "cancel", jobId: jobId.current } satisfies ToRender);
     jobId.current++;
+    busy.current = false;
     setState({ status: "idle" });
-  }, []);
+    armIdle();
+  }, [post, jobId, armIdle]);
 
   const reset = useCallback(() => setState({ status: "idle" }), []);
 

@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Word } from "../engine";
 import type { FromMt, ToMt } from "../worker/mt.worker";
-import type { SpeechLang } from "../engine";
+import { isMtLang } from "../engine/languages";
+import { mtRoute } from "../models";
 import { placeTranslation, sourceKey, splitSentences, type Translation, type TranslationLang } from "./translation";
+import { useIdleWorker } from "./useIdleWorker";
+
+/** Unload and terminate the idle translation worker after 20s so its ONNX/WASM heap is reclaimed. */
+const IDLE_MS = 20_000;
 
 export type TranslateState =
   | { status: "idle" }
@@ -24,22 +29,22 @@ export function translateProgress(s: TranslateState): { label: string; value: nu
   return null;
 }
 
-/** The language a transcript in `from` is translated into: the other one. */
-export const translationLang = (from: SpeechLang): TranslationLang => (from === "en" ? "tr" : "en");
+/** The language a transcript in `from` is translated into unless another is chosen: English, or Turkish for English. */
+export const translationLang = (from: string): TranslationLang => (from === "en" ? "tr" : "en");
 
 /** Translates the transcript into its other language in its own worker, a sentence at a time. */
 export function useTranslator() {
-  const worker = useRef<Worker | null>(null);
-  const jobId = useRef(0);
   const pending = useRef<{ words: Word[]; lang: TranslationLang; onDone: (t: Translation) => void } | null>(null);
   const sentences = useRef<ReturnType<typeof splitSentences>>([]);
   const [state, setState] = useState<TranslateState>({ status: "idle" });
 
-  const ensureWorker = useCallback(() => {
-    if (worker.current) return worker.current;
-    const w = new Worker(new URL("../worker/mt.worker.ts", import.meta.url), { type: "module" });
-    w.onmessage = (ev: MessageEvent<FromMt>) => {
-      const m = ev.data;
+  const { jobId, ensure, post, armIdle } = useIdleWorker<FromMt>({
+    create: () => new Worker(new URL("../worker/mt.worker.ts", import.meta.url), { type: "module" }),
+    idleMs: IDLE_MS,
+    unload: true,
+    isBusy: () => !!pending.current,
+    onMessage: (m) => {
+      if (m.type === "unloaded") return;
       if (m.jobId !== jobId.current) return;
       switch (m.type) {
         case "download":
@@ -49,56 +54,80 @@ export function useTranslator() {
           setState({ status: "running", done: m.done, total: m.total });
           break;
         case "done": {
-          const { words, lang, onDone } = pending.current!;
+          const p = pending.current;
+          const s = sentences.current;
           pending.current = null;
+          sentences.current = [];
           setState({ status: "idle" });
-          onDone({
-            lang,
-            words: placeTranslation(words, sentences.current, m.texts),
-            source: sourceKey(words),
-          });
+          armIdle();
+          if (p) {
+            p.onDone({
+              lang: p.lang,
+              words: placeTranslation(p.words, s, m.texts),
+              source: sourceKey(p.words),
+            });
+          }
           break;
         }
         case "cancelled":
+          pending.current = null;
+          sentences.current = [];
           setState({ status: "idle" });
+          armIdle();
           break;
         case "error":
+          pending.current = null;
+          sentences.current = [];
           setState({ status: "error", message: m.message });
+          armIdle();
           break;
       }
-    };
-    worker.current = w;
-    return w;
-  }, []);
+    },
+    onCrash: (message) => {
+      jobId.current++;
+      const running = !!pending.current;
+      pending.current = null;
+      sentences.current = [];
+      if (running) setState({ status: "error", message });
+    },
+  });
 
-  useEffect(() => () => worker.current?.terminate(), []);
+  useEffect(
+    () => () => {
+      pending.current = null;
+      sentences.current = [];
+    },
+    [],
+  );
 
-  /** `words` are in `from`. `onDone` gets the translation, unless another call or cancel() came first. */
+  /** `words` are in `from`, translated into `lang`. `onDone` gets the translation, unless another call or cancel() came first. */
   const translate = useCallback(
-    (words: Word[], from: SpeechLang, onDone: (t: Translation) => void) => {
-      const w = ensureWorker();
+    (words: Word[], from: string, lang: TranslationLang, onDone: (t: Translation) => void) => {
+      if (!isMtLang(from) || from === lang) return;
+      const w = ensure();
       w.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToMt);
       const id = ++jobId.current;
-      const lang = translationLang(from);
       pending.current = { words, lang, onDone };
       sentences.current = splitSentences(words);
       setState({ status: "running", done: 0, total: sentences.current.length });
       w.postMessage({
         type: "translate",
         jobId: id,
-        pair: from === "en" ? "en-tr" : "tr-en",
+        pairs: mtRoute(from, lang),
         sentences: sentences.current.map((s) => s.text),
       } satisfies ToMt);
     },
-    [ensureWorker],
+    [ensure, jobId],
   );
 
   const cancel = useCallback(() => {
-    worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToMt);
+    post({ type: "cancel", jobId: jobId.current } satisfies ToMt);
     jobId.current++;
     pending.current = null;
+    sentences.current = [];
     setState({ status: "idle" });
-  }, []);
+    armIdle();
+  }, [post, jobId, armIdle]);
 
   return { state, translate, cancel };
 }

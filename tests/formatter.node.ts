@@ -8,7 +8,7 @@
 // turn every written word back into its input, so that punctuating again sees
 // the same text. Exits non-zero on mismatch.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as ort from "onnxruntime-node";
 import type { Ort } from "../src/engine/models";
@@ -20,6 +20,11 @@ const refPath = process.argv[2] ?? join(import.meta.dirname, "data", "formatter-
 const refs: { words: string[]; ids: number[][]; written: string[] }[] = JSON.parse(readFileSync(refPath, "utf8"));
 
 const dir = join(import.meta.dirname, "..", "public", "models", "seda-formatter");
+// The model is not in the repository: `npm run models` fetches it.
+if (!existsSync(join(dir, "formatter.int8.onnx"))) {
+  console.log(`SKIP  model yok: ${dir}\n      Önce \`npm run models\` çalıştır.`);
+  process.exit(0);
+}
 const vocab: WordPieceVocab = JSON.parse(readFileSync(join(dir, "vocab.json"), "utf8"));
 const cfg: FormatterConfig = JSON.parse(readFileSync(join(dir, "model.json"), "utf8"));
 const model = new Uint8Array(readFileSync(join(dir, "formatter.int8.onnx")));

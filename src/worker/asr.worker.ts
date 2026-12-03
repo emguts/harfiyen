@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
-import { ALL_FORMATS, AudioSampleSink, BlobSource, Input } from "mediabunny";
+import { AudioSampleSink } from "mediabunny";
+import { openInput } from "../lib/mediaFormats";
 import * as ort from "onnxruntime-web/webgpu";
 import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url";
 import ortMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url";
@@ -15,10 +16,10 @@ import type { SpeechEngine, SpeechStream } from "../engine/stream";
 import { modelFileUrl, modelInfo, packFileUrl, PUNCT_PACK, VOCALS_PACK, type ModelId, type ModelInfo } from "../models";
 import { Formatter, type FormatterConfig } from "../punct/formatter";
 import type { WordPieceVocab } from "../punct/wordpiece";
-import { fetchAll } from "./modelStore";
-import { readPcm, readVocals } from "./pcm";
+import { createBatchFetcher, fetchAll, fetchManifest, fetchOne } from "./modelStore";
+import { pcmFloat, readPcm, readVocals } from "./pcm";
 import { OnlineFbank } from "../engine/fbank";
-import { BandTracker } from "../render/aura";
+import { BandTracker } from "../render/bands";
 import { WhisperEngine, type WhisperConfig } from "../whisper";
 import { DuyuEngine, type DuyuConfig } from "../duyu";
 import { VocalModel, type VocalSeparator, type VocalsConfig } from "../separate/vocals";
@@ -46,6 +47,9 @@ let enginePromise: Promise<SpeechEngine> | null = null;
 let modelChoice: ModelId = "seda";
 let providerChoice: ProviderChoice = "auto";
 let cpuReason: string | null = null;
+let runtimeReady = false;
+let usedWebGpu = false;
+const activeJobs = new Set<number>();
 const cancelled = new Set<number>();
 
 interface ProviderPick {
@@ -82,17 +86,22 @@ function wasmThreads(provider: EncoderProvider, searchOnCpu: boolean) {
 }
 
 async function readConfig<T>(m: ModelInfo): Promise<T> {
-  const res = await fetch(modelFileUrl(m, "model.json"), { cache: "no-cache" });
-  if (!res.ok) throw new JobError("model", "model.json bulunamadı. Önce `npm run models` çalıştırılmalı.");
-  return res.json();
+  const { data } = await fetchManifest<T>(modelFileUrl(m, "model.json"));
+  if (!data) throw new JobError("model", "model.json bulunamadı. Önce `npm run models` çalıştırılmalı.");
+  return data;
 }
 
-/** Model files plus the wasm runtime, with progress posted to the page. */
-function download(m: ModelInfo, sizes: Record<string, number>) {
-  return fetchAll(
-    [...m.files.map((n) => ({ url: modelFileUrl(m, n), size: sizes[n] })), { url: ortWasmUrl, size: ORT_WASM_SIZE, approx: true }],
-    (loaded, total, fromCache) => post({ type: "download", loaded, total, fromCache }),
-  );
+/** Model files plus the wasm runtime, fetched one at a time with combined progress. */
+function makeBatch(m: ModelInfo, names: string[], sizes: Record<string, number>) {
+  const reqs = [
+    ...names.map((n) => ({ url: modelFileUrl(m, n), size: sizes[n] })),
+    { url: ortWasmUrl, size: ORT_WASM_SIZE, approx: true },
+  ];
+  return {
+    batch: createBatchFetcher(reqs, (loaded, total, fromCache) => post({ type: "download", loaded, total, fromCache })),
+    wasmIdx: names.length,
+    indexOf: (n: string) => names.indexOf(n),
+  };
 }
 
 /**
@@ -100,6 +109,8 @@ function download(m: ModelInfo, sizes: Record<string, number>) {
  * searchOnCpu: the model's search runs here even on the GPU (Seda).
  */
 function setupRuntime(wasm: Uint8Array, provider: EncoderProvider, searchOnCpu = false) {
+  if (runtimeReady) return;
+  runtimeReady = true;
   ort.env.wasm.wasmBinary = wasm.buffer as ArrayBuffer;
   // wasm threads load this script. Without it they load the bundle ORT is
   // built into, i.e. this worker in production, and never start. The dev
@@ -107,6 +118,17 @@ function setupRuntime(wasm: Uint8Array, provider: EncoderProvider, searchOnCpu =
   if (import.meta.env.PROD) ort.env.wasm.wasmPaths = { mjs: new URL(ortMjsUrl, self.location.href) };
   ort.env.wasm.numThreads = wasmThreads(provider, searchOnCpu);
   ort.env.logLevel = "error";
+}
+
+/** Initialise the CPU WASM runtime alone (e.g. for punctuation without loading a speech model). */
+async function ensureCpuRuntime() {
+  if (runtimeReady) return;
+  setupRuntime(await fetchOne({ url: ortWasmUrl, size: ORT_WASM_SIZE, approx: true }), "wasm", true);
+}
+
+/** Drop the 27 MB raw WASM ArrayBuffer reference once ORT has instantiated its runtime. */
+function dropWasmBinary() {
+  ort.env.wasm.wasmBinary = undefined;
 }
 
 /**
@@ -126,21 +148,42 @@ async function createOnProvider<T>(pick: ProviderPick, create: () => Promise<T>)
 
 async function loadSeda(m: ModelInfo, pick: ProviderPick): Promise<SpeechEngine> {
   const config = await readConfig<ModelConfig>(m);
-  const [encoder, decoder, joiner, lm, lodr, tokens, final, vad, wasm] = await download(m, config.files);
-  post({ type: "compiling" });
-  setupRuntime(wasm, pick.provider, true);
+  const hasFinal = m.files.includes("encoder.final.webgpu.onnx") && !!config.final;
+  // Defer streaming encoder when a final encoder exists: files never use the streaming one.
+  const eagerNames = hasFinal ? m.files.filter((n) => n !== "encoder.webgpu.onnx") : m.files;
+  const { batch, wasmIdx, indexOf } = makeBatch(m, eagerNames, config.files);
+  setupRuntime(await batch.get(wasmIdx), pick.provider, true);
+  const fetchNamed = (name: string) => {
+    const idx = indexOf(name);
+    return idx >= 0 ? () => batch.get(idx) : undefined;
+  };
+  const tokensBytes = await batch.get(indexOf("tokens.txt"));
+  const lodrIdx = indexOf("lodr.bin");
+  const lodrBytes = lodrIdx >= 0 ? await batch.get(lodrIdx) : undefined;
+  const lodr = lodrBytes
+    ? lodrBytes.byteOffset === 0 && lodrBytes.byteLength === lodrBytes.buffer.byteLength
+      ? (lodrBytes.buffer as ArrayBuffer)
+      : (lodrBytes.buffer.slice(lodrBytes.byteOffset, lodrBytes.byteOffset + lodrBytes.byteLength) as ArrayBuffer)
+    : undefined;
+  const lazyStreaming = () =>
+    fetchOne({ url: modelFileUrl(m, "encoder.webgpu.onnx"), size: config.files["encoder.webgpu.onnx"] });
   const files = {
     config,
-    encoder,
-    decoder,
-    joiner,
-    lm,
-    lodr: lodr.buffer.slice(lodr.byteOffset, lodr.byteOffset + lodr.byteLength) as ArrayBuffer,
-    tokens: new TextDecoder().decode(tokens),
-    final,
-    vad,
+    encoder: hasFinal ? lazyStreaming : fetchNamed("encoder.webgpu.onnx")!,
+    decoder: (fetchNamed("decoder.onnx") ?? fetchNamed("decoder.int8.onnx"))!,
+    joiner: fetchNamed("joiner.int8.onnx")!,
+    lm: fetchNamed("rnnlm.int8.onnx"),
+    lodr,
+    tokens: new TextDecoder().decode(tokensBytes),
+    final: fetchNamed("encoder.final.webgpu.onnx"),
+    vad: fetchNamed("silero_vad.onnx"),
   };
-  return createOnProvider(pick, () => Engine.create(ort, files, pick.provider));
+  post({ type: "compiling" });
+  if (pick.provider === "webgpu") usedWebGpu = true;
+  const engine = await createOnProvider(pick, () => Engine.create(ort, files, pick.provider));
+  batch.finish();
+  dropWasmBinary();
+  return engine;
 }
 
 async function loadWhisper(m: ModelInfo, pick: ProviderPick): Promise<SpeechEngine> {
@@ -153,20 +196,47 @@ async function loadWhisper(m: ModelInfo, pick: ProviderPick): Promise<SpeechEngi
   }
   if (m.needsF16 && !pick.f16) throw new JobError("model", `Bu ekran kartı ${m.name} için gereken 16 bit hesaplamayı (shader-f16) desteklemiyor.`);
   const config = await readConfig<WhisperConfig>(m);
-  const [encoder, decoder, vocab, vad, wasm] = await download(m, config.files);
-  post({ type: "compiling" });
-  setupRuntime(wasm, pick.provider);
-  const files = { config, encoder, decoder, vocab: JSON.parse(new TextDecoder().decode(vocab)), vad };
-  return createOnProvider(pick, () => WhisperEngine.create(ort, files, pick.provider));
+  const { batch, wasmIdx } = makeBatch(m, m.files, config.files);
+  // Load runtime + small vocab first, then stream each heavy ONNX file directly into session creation.
+  setupRuntime(await batch.get(wasmIdx), pick.provider);
+  const vocab = JSON.parse(new TextDecoder().decode(await batch.get(2)));
+  const files = {
+    config,
+    encoder: async () => {
+      const bytes = await batch.get(0);
+      post({ type: "compiling" });
+      return bytes;
+    },
+    decoder: () => batch.get(1),
+    vocab,
+    vad: () => batch.get(3),
+  };
+  usedWebGpu = true;
+  const engine = await createOnProvider(pick, () => WhisperEngine.create(ort, files, pick.provider));
+  batch.finish();
+  dropWasmBinary();
+  return engine;
 }
 
 async function loadDuyu(m: ModelInfo): Promise<SpeechEngine> {
   const config = await readConfig<DuyuConfig>(m);
-  const [pre, pass, postGraph, decoder, fbank, tokens, wasm] = await download(m, config.files);
+  const { batch, wasmIdx } = makeBatch(m, m.files, config.files);
+  setupRuntime(await batch.get(wasmIdx), "wasm");
+  const fbank = await batch.get(4);
+  const pieces: string[] = JSON.parse(new TextDecoder().decode(await batch.get(5)));
   post({ type: "compiling" });
-  setupRuntime(wasm, "wasm");
-  const pieces: string[] = JSON.parse(new TextDecoder().decode(tokens));
-  return DuyuEngine.create(ort, { config, pre, pass, post: postGraph, decoder, fbank, pieces });
+  const engine = await DuyuEngine.create(ort, {
+    config,
+    pre: () => batch.get(0),
+    pass: () => batch.get(1),
+    post: () => batch.get(2),
+    decoder: () => batch.get(3),
+    fbank,
+    pieces,
+  });
+  batch.finish();
+  dropWasmBinary();
+  return engine;
 }
 
 /** CPU-only models skip the GPU check: the CPU is not a fallback for them. */
@@ -199,22 +269,42 @@ function getEngine() {
   return enginePromise;
 }
 
+const AUX_IDLE_MS = 15_000;
 let punctPromise: Promise<Formatter> | null = null;
+let punctIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** The formatter is loaded on first use (≈30 MB, cached like the rest). */
+function touchPunct() {
+  if (punctIdleTimer !== null) clearTimeout(punctIdleTimer);
+  punctIdleTimer = setTimeout(() => {
+    punctIdleTimer = null;
+    queue = queue.then(async () => {
+      const p = punctPromise;
+      if (!p) return;
+      punctPromise = null;
+      await p.then((f) => f.release()).catch(() => {});
+    });
+  }, AUX_IDLE_MS);
+}
+
+/** The formatter is loaded on first use (≈30 MB, cached like the rest) and released after idle. */
 function getPunctuator(id: number): Promise<Formatter> {
+  if (punctIdleTimer !== null) {
+    clearTimeout(punctIdleTimer);
+    punctIdleTimer = null;
+  }
   punctPromise ??= (async () => {
-    const res = await fetch(packFileUrl(PUNCT_PACK, PUNCT_PACK.manifest), { cache: "no-cache" });
-    if (!res.ok) throw new Error("Noktalama modeli bulunamadı. `npm run models` çalıştırılmalı.");
-    const cfg: FormatterConfig = await res.json();
+    const { data: cfg } = await fetchManifest<FormatterConfig>(packFileUrl(PUNCT_PACK, PUNCT_PACK.manifest));
+    if (!cfg) throw new Error("Noktalama modeli bulunamadı. `npm run models` çalıştırılmalı.");
     const [model, vocab] = await fetchAll(
       PUNCT_PACK.files.map((f) => ({ url: packFileUrl(PUNCT_PACK, f), size: cfg.files[f] })),
       (done, total) => post({ type: "punct-progress", id, phase: "download", done, total }),
     );
-    // Shares the wasm runtime loaded for the recognizer.
-    await getEngine();
+    // Uses the shared wasm runtime without eagerly loading a speech model.
+    await ensureCpuRuntime();
     const pieces: WordPieceVocab = JSON.parse(new TextDecoder().decode(vocab));
-    return Formatter.create(ort, model, pieces, cfg);
+    const formatter = await Formatter.create(ort, model, pieces, cfg);
+    dropWasmBinary();
+    return formatter;
   })().catch((e) => {
     punctPromise = null;
     throw e;
@@ -229,27 +319,47 @@ async function punctuate(id: number, words: string[]) {
     post({ type: "punctuated", id, words: written });
   } catch (e) {
     post({ type: "punct-error", id, message: e instanceof Error ? e.message : String(e) });
+  } finally {
+    if (punctPromise) touchPunct();
   }
 }
 
 let vocalsPromise: Promise<VocalModel> | null = null;
+let vocalsIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** The vocal separation model (≈460 MB, cached like the rest), loaded on the first job that asks for it. */
+function touchVocals() {
+  if (vocalsIdleTimer !== null) clearTimeout(vocalsIdleTimer);
+  vocalsIdleTimer = setTimeout(() => {
+    vocalsIdleTimer = null;
+    queue = queue.then(async () => {
+      const p = vocalsPromise;
+      if (!p) return;
+      vocalsPromise = null;
+      await p.then((m) => m.release()).catch(() => {});
+    });
+  }, AUX_IDLE_MS);
+}
+
+/** The vocal separation model (≈443 MB, cached like the rest), loaded on demand and released after idle. */
 function getVocals(): Promise<VocalModel> {
+  if (vocalsIdleTimer !== null) {
+    clearTimeout(vocalsIdleTimer);
+    vocalsIdleTimer = null;
+  }
   vocalsPromise ??= (async () => {
     // Shares the runtime the recognizer set up; only Whisper on the GPU hears songs.
     const engine = await getEngine();
     if (!(engine instanceof WhisperEngine) || engine.provider !== "webgpu") {
       throw new JobError("model", "Vokal ayırma yalnızca Whisper ile, ekran kartında çalışır.");
     }
-    const res = await fetch(packFileUrl(VOCALS_PACK, VOCALS_PACK.manifest), { cache: "no-cache" });
-    if (!res.ok) throw new JobError("model", "Vokal ayırma modeli bulunamadı. `npm run models -- --vocals-only` çalıştırılmalı.");
-    const cfg: VocalsConfig = await res.json();
+    const { data: cfg } = await fetchManifest<VocalsConfig>(packFileUrl(VOCALS_PACK, VOCALS_PACK.manifest));
+    if (!cfg) throw new JobError("model", "Vokal ayırma modeli bulunamadı. `npm run models -- --vocals-only` çalıştırılmalı.");
     const [bytes] = await fetchAll(
       VOCALS_PACK.files.map((f) => ({ url: packFileUrl(VOCALS_PACK, f), size: cfg.files[f] })),
       (loaded, total, fromCache) => post({ type: "vocals-progress", loaded, total, fromCache }),
     );
     try {
+      usedWebGpu = true;
       const model = await VocalModel.create(ort, bytes, cfg, "webgpu");
       post({ type: "vocals-ready" });
       return model;
@@ -381,18 +491,29 @@ class Job {
 
   finish() {
     this.rec.flush();
+    // Flush any residual peaks gathered since the last throttled progress tick.
+    if (this.peaks.length) this.maybePost(true);
     const elapsed = (performance.now() - this.started) / 1000;
-    post({
-      type: "done",
-      jobId: this.id,
-      committed: this.committed(),
-      decoded: this.offset + this.rec.decodedSeconds,
-      elapsed,
-      bands: this.takeBands(),
-      loudness: this.takeLoudness(),
-      timing: this.rec.timing,
-      lang: this.rec.language ?? undefined,
-    });
+    const bands = this.takeBands();
+    const loudness = this.takeLoudness();
+    post(
+      {
+        type: "done",
+        jobId: this.id,
+        committed: this.committed(),
+        decoded: this.offset + this.rec.decodedSeconds,
+        elapsed,
+        bands,
+        loudness,
+        timing: this.rec.timing,
+        lang: this.rec.language ?? undefined,
+      },
+      [bands.buffer, loudness.buffer],
+    );
+  }
+
+  release() {
+    this.vocals?.release();
   }
 
   private takeBands() {
@@ -428,9 +549,9 @@ class Job {
     }
   }
 
-  private maybePost() {
+  private maybePost(force = false) {
     const now = performance.now();
-    if (now - this.lastPost < PROGRESS_INTERVAL_MS) return;
+    if (!force && now - this.lastPost < PROGRESS_INTERVAL_MS) return;
     this.lastPost = now;
     const peaks = Float32Array.from(this.peaks);
     this.peaks = [];
@@ -456,46 +577,49 @@ class Job {
 }
 
 async function transcribeFile(job: Job, file: File, endAt?: number) {
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
-  let track;
+  const input = openInput(file);
   try {
-    track = await input.getPrimaryAudioTrack();
-  } catch {
-    throw new JobError("decode-unsupported", "Dosya biçimi tanınmadı.");
-  }
-  if (!track) throw new JobError("no-audio", "Bu dosyada ses kanalı yok.");
-  if (!(await track.canDecode())) throw new JobError("decode-unsupported", `Sesin kodlaması (${track.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
+    let track;
+    try {
+      track = await input.getPrimaryAudioTrack();
+    } catch {
+      throw new JobError("decode-unsupported", "Dosya biçimi tanınmadı.");
+    }
+    if (!track) throw new JobError("no-audio", "Bu dosyada ses kanalı yok.");
+    if (!(await track.canDecode())) throw new JobError("decode-unsupported", `Sesin kodlaması (${track.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
 
-  post({ type: "meta", jobId: job.id, duration: await track.computeDuration() });
-  job.setSampleRate(track.sampleRate);
+    post({ type: "meta", jobId: job.id, duration: await track.computeDuration() });
+    job.setSampleRate(track.sampleRate);
 
-  const sink = new AudioSampleSink(track);
-  const from = job.offset;
-  for await (const sample of sink.samples(from || undefined, endAt)) {
-    if (job.isCancelled) {
+    const sink = new AudioSampleSink(track);
+    const from = job.offset;
+    for await (const sample of sink.samples(from || undefined, endAt)) {
+      if (job.isCancelled) {
+        sample.close();
+        break;
+      }
+      // A range starts and ends exactly where asked: the first sample may begin before it, the last end after it.
+      const frames = sample.numberOfFrames;
+      const skip = Math.max(0, Math.min(frames, Math.round((from - sample.timestamp) * sample.sampleRate)));
+      const stop =
+        endAt === undefined ? frames : Math.max(skip, Math.min(frames, Math.round((endAt - sample.timestamp) * sample.sampleRate)));
+      const channels: Float32Array[] = [];
+      for (let ch = 0; ch < sample.numberOfChannels; ch++) {
+        const buf = new Float32Array(frames);
+        sample.copyTo(buf, { planeIndex: ch, format: "f32-planar" });
+        channels.push(skip || stop < frames ? buf.subarray(skip, stop) : buf);
+      }
       sample.close();
-      break;
+      if (skip < stop) await job.pushChannels(channels);
     }
-    // A range starts and ends exactly where asked: the first sample may begin before it, the last end after it.
-    const frames = sample.numberOfFrames;
-    const skip = Math.max(0, Math.min(frames, Math.round((from - sample.timestamp) * sample.sampleRate)));
-    const stop =
-      endAt === undefined ? frames : Math.max(skip, Math.min(frames, Math.round((endAt - sample.timestamp) * sample.sampleRate)));
-    const channels: Float32Array[] = [];
-    for (let ch = 0; ch < sample.numberOfChannels; ch++) {
-      const buf = new Float32Array(frames);
-      sample.copyTo(buf, { planeIndex: ch, format: "f32-planar" });
-      channels.push(skip || stop < frames ? buf.subarray(skip, stop) : buf);
-    }
-    sample.close();
-    if (skip < stop) await job.pushChannels(channels);
+  } finally {
+    input.dispose();
   }
-  input.dispose();
 }
 
 /** A pasted text: Whisper times its known words span by span; `vocals`: in the separated vocals. */
 async function alignAudio(id: number, file: File, lang: string, spans: AlignSpan[], vocals = false) {
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  const input = openInput(file);
   try {
     const engine = await getEngine();
     if (!(engine instanceof WhisperEngine)) {
@@ -508,10 +632,15 @@ async function alignAudio(id: number, file: File, lang: string, spans: AlignSpan
     post({ type: "align-progress", id, done: 0, total: spans.length });
     for (const [n, s] of spans.entries()) {
       const sep = vocals ? (await getVocals()).separator() : null;
-      const pcm = sep
-        ? await readVocals(sink, track.sampleRate, s.start, s.end, sep)
-        : await readPcm(sink, track.sampleRate, s.start, s.end);
-      out.push(await engine.alignText(pcm, s.start, s.words, lang));
+      let pcm: Float32Array;
+      try {
+        pcm = sep
+          ? await readVocals(sink, track.sampleRate, s.start, s.end, sep)
+          : await readPcm(sink, track.sampleRate, s.start, s.end);
+      } finally {
+        sep?.release();
+      }
+      out.push(await engine.alignText(pcm, s.start, s.words, lang, s.lineStarts));
       post({ type: "align-progress", id, done: n + 1, total: spans.length });
     }
     post({ type: "aligned", id, spans: out });
@@ -519,16 +648,17 @@ async function alignAudio(id: number, file: File, lang: string, spans: AlignSpan
     post({ type: "align-error", id, message: String((e as Error)?.message ?? e) });
   } finally {
     input.dispose();
+    if (vocals && vocalsPromise) touchVocals();
   }
 }
 
-async function transcribePcm(job: Job, pcm: Float32Array, sampleRate: number, endAt?: number) {
+async function transcribePcm(job: Job, pcm: Float32Array | Int16Array, sampleRate: number, endAt?: number) {
   post({ type: "meta", jobId: job.id, duration: pcm.length / sampleRate });
   job.setSampleRate(sampleRate);
   const step = sampleRate * 2;
   const end = endAt === undefined ? pcm.length : Math.min(pcm.length, Math.round(endAt * sampleRate));
   for (let i = Math.round(job.offset * sampleRate); i < end && !job.isCancelled; i += step) {
-    await job.pushChannels([pcm.subarray(i, Math.min(end, i + step))]);
+    await job.pushChannels([pcmFloat(pcm, i, Math.min(end, i + step))]);
   }
 }
 
@@ -593,9 +723,10 @@ async function peek(source: LiveSource): Promise<Float32Array | null> {
 
 async function runJob(jobId: number, options: DecodeOptions, feed: (job: Job) => Promise<void>, startAt = 0, live = false) {
   let job: Job | null = null;
+  const usedVocals = !!(options.music && options.vocals && !live);
   try {
     const engine = await getEngine();
-    const vocals = options.music && options.vocals && !live ? (await getVocals()).separator() : null;
+    const vocals = usedVocals ? (await getVocals()).separator() : null;
     job = new Job(jobId, engine, options, startAt, live, vocals);
     await feed(job);
     if (!job.isCancelled) await job.endVocals();
@@ -609,8 +740,41 @@ async function runJob(jobId: number, options: DecodeOptions, feed: (job: Job) =>
     const code = e instanceof JobError ? e.code : "runtime";
     post({ type: "error", jobId, code, message: e instanceof Error ? e.message : String(e) });
   } finally {
+    job?.release();
+    activeJobs.delete(jobId);
     cancelled.delete(jobId);
+    if (usedVocals && vocalsPromise) touchVocals();
   }
+}
+
+async function unloadAll() {
+  if (punctIdleTimer !== null) {
+    clearTimeout(punctIdleTimer);
+    punctIdleTimer = null;
+  }
+  if (vocalsIdleTimer !== null) {
+    clearTimeout(vocalsIdleTimer);
+    vocalsIdleTimer = null;
+  }
+  const p = punctPromise;
+  punctPromise = null;
+  if (p) await p.then((f) => f.release()).catch(() => {});
+  const v = vocalsPromise;
+  vocalsPromise = null;
+  if (v) await v.then((m) => m.release()).catch(() => {});
+  const e = enginePromise;
+  enginePromise = null;
+  if (e) await e.then((eng) => eng.release?.()).catch(() => {});
+  if (usedWebGpu) {
+    usedWebGpu = false;
+    try {
+      const dev = await (ort.env.webgpu.device as unknown as Promise<GPUDevice> | GPUDevice | undefined);
+      dev?.destroy?.();
+    } catch {
+      // Device already lost or never created.
+    }
+  }
+  post({ type: "unloaded" });
 }
 
 // Jobs run one at a time: the GPU session is shared.
@@ -628,9 +792,11 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
       );
       break;
     case "transcribe":
+      activeJobs.add(m.jobId);
       queue = queue.then(() => runJob(m.jobId, m.options, (job) => transcribeFile(job, m.file, m.endAt), m.startAt));
       break;
     case "transcribe-pcm":
+      activeJobs.add(m.jobId);
       queue = queue.then(() =>
         runJob(m.jobId, m.options, (job) => transcribePcm(job, m.pcm, m.sampleRate, m.endAt), m.startAt),
       );
@@ -638,6 +804,7 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
     case "live-start": {
       const source = new LiveSource();
       live.set(m.jobId, source);
+      activeJobs.add(m.jobId);
       queue = queue.then(() =>
         runJob(m.jobId, m.options, (job) => transcribeLive(job, source, m.sampleRate), 0, true).finally(() =>
           live.delete(m.jobId),
@@ -652,7 +819,7 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
       live.get(m.jobId)?.stop();
       break;
     case "cancel":
-      cancelled.add(m.jobId);
+      if (activeJobs.has(m.jobId)) cancelled.add(m.jobId);
       live.get(m.jobId)?.stop();
       break;
     case "punctuate":
@@ -662,6 +829,11 @@ self.onmessage = (ev: MessageEvent<ToWorker>) => {
     case "align":
       // Queued after transcription jobs: the same model does both.
       queue = queue.then(() => alignAudio(m.id, m.file, m.lang, m.spans, m.vocals));
+      break;
+    case "unload":
+      for (const id of activeJobs) cancelled.add(id);
+      for (const src of live.values()) src.stop();
+      queue = queue.then(() => unloadAll());
       break;
   }
 };

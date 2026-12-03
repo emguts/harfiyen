@@ -15,6 +15,8 @@ export interface Encoder {
   reset(): void;
   /** x: chunkSize * featureDim features. Returns [frames, 512]. */
   run(x: Float32Array): Promise<{ data: Float32Array; frames: number }>;
+  /** Release the underlying ONNX session and state tensors. */
+  release(): Promise<void>;
 }
 
 /**
@@ -39,10 +41,13 @@ export async function createEncoder(
   // Note: WebGPU graph capture (enableGraphCapture) records fine but fails on
   // replay with onnxruntime-web 1.30 for this model, so it is not used.
   const options: OrtWeb.InferenceSession.SessionOptions = {
-    executionProviders: [provider],
+    executionProviders: [
+      provider === "webgpu" ? { name: "webgpu", storageBufferCacheMode: "simple" } : provider,
+    ],
     graphOptimizationLevel: "all",
     // ORT warns that it keeps a few shape ops on the CPU; that is intended.
     logSeverityLevel: 3,
+    ...(provider === "webgpu" && { enableCpuMemArena: false }),
   };
   if (provider === "webgpu") {
     // Keep the recurrent states on the GPU between chunks.
@@ -79,22 +84,37 @@ class TensorEncoder implements Encoder {
 
   async run(x: Float32Array) {
     const { chunkSize, featureDim } = this.cfg;
-    const out = await this.session.run({
-      x: new this.ort.Tensor("float32", x, [1, chunkSize, featureDim]),
-      pad_mask: new this.ort.Tensor("int32", padMask(this.cfg, this.processed), [1, this.cfg.padMaskLen]),
-      ...this.states,
-    });
-    this.processed += this.cfg.processedPerChunk;
-    const prev = this.states;
-    this.states = {};
-    for (const name of this.cfg.encoderStates) this.states[name] = out["new_" + name];
-    for (const t of Object.values(prev)) if (t.location === "gpu-buffer") t.dispose();
-    const enc = out["encoder_out"];
-    return { data: (await enc.getData()) as Float32Array, frames: enc.dims[1] };
+    const xTensor = new this.ort.Tensor("float32", x, [1, chunkSize, featureDim]);
+    const padTensor = new this.ort.Tensor("int32", padMask(this.cfg, this.processed), [1, this.cfg.padMaskLen]);
+    let enc: Tensor | undefined;
+    try {
+      const out = await this.session.run({
+        x: xTensor,
+        pad_mask: padTensor,
+        ...this.states,
+      });
+      this.processed += this.cfg.processedPerChunk;
+      const prev = this.states;
+      this.states = {};
+      for (const name of this.cfg.encoderStates) this.states[name] = out["new_" + name];
+      for (const t of Object.values(prev)) t.dispose?.();
+      enc = out["encoder_out"];
+      const data = ((await enc.getData()) as Float32Array).slice();
+      return { data, frames: enc.dims[1] };
+    } finally {
+      xTensor.dispose?.();
+      padTensor.dispose?.();
+      enc?.dispose?.();
+    }
+  }
+
+  async release() {
+    this.disposeStates();
+    await this.session.release?.();
   }
 
   private disposeStates() {
-    for (const t of Object.values(this.states)) if (t.location === "gpu-buffer") t.dispose();
+    for (const t of Object.values(this.states)) t.dispose?.();
     this.states = {};
   }
 }
@@ -113,8 +133,20 @@ export class Decoder {
     for (let i = 0; i < n; i++) {
       for (let j = 0; j < this.contextSize; j++) y[i * this.contextSize + j] = BigInt(contexts[i][j]);
     }
-    const out = await this.session.run({ y: new this.ort.Tensor("int64", y, [n, this.contextSize]) });
-    return out["decoder_out"].data as Float32Array;
+    const yTensor = new this.ort.Tensor("int64", y, [n, this.contextSize]);
+    let decOut: Tensor | undefined;
+    try {
+      const out = await this.session.run({ y: yTensor });
+      decOut = out["decoder_out"];
+      return (decOut.data as Float32Array).slice();
+    } finally {
+      yTensor.dispose?.();
+      decOut?.dispose?.();
+    }
+  }
+
+  async release() {
+    await this.session.release?.();
   }
 }
 
@@ -126,11 +158,25 @@ export class Joiner {
   ) {}
 
   async run(enc: Float32Array, dec: Float32Array, n: number): Promise<Float32Array> {
-    const out = await this.session.run({
-      encoder_out: new this.ort.Tensor("float32", enc, [n, this.dim]),
-      decoder_out: new this.ort.Tensor("float32", dec, [n, this.dim]),
-    });
-    return out["logit"].data as Float32Array;
+    const encTensor = new this.ort.Tensor("float32", enc, [n, this.dim]);
+    const decTensor = new this.ort.Tensor("float32", dec, [n, this.dim]);
+    let logit: Tensor | undefined;
+    try {
+      const out = await this.session.run({
+        encoder_out: encTensor,
+        decoder_out: decTensor,
+      });
+      logit = out["logit"];
+      return (logit.data as Float32Array).slice();
+    } finally {
+      encTensor.dispose?.();
+      decTensor.dispose?.();
+      logit?.dispose?.();
+    }
+  }
+
+  async release() {
+    await this.session.release?.();
   }
 }
 
@@ -144,7 +190,7 @@ export class RnnLm {
   constructor(
     private ort: Ort,
     private session: Session,
-    private cfg: ModelConfig["lm"],
+    private cfg: NonNullable<ModelConfig["lm"]>,
   ) {}
 
   zeroState(): Float32Array {
@@ -154,15 +200,30 @@ export class RnnLm {
   /** Feed one token (batch 1, as sherpa-onnx does for shallow fusion). */
   async step(token: number, h: Float32Array, c: Float32Array): Promise<LmOut> {
     const s = [this.cfg.numLayers, 1, this.cfg.hiddenSize];
-    const out = await this.session.run({
-      x: new this.ort.Tensor("int64", BigInt64Array.of(BigInt(token)), [1, 1]),
-      h0: new this.ort.Tensor("float32", h, s),
-      c0: new this.ort.Tensor("float32", c, s),
-    });
-    return {
-      scores: out["log_softmax"].data as Float32Array,
-      h: out["next_h0"].data as Float32Array,
-      c: out["next_c0"].data as Float32Array,
-    };
+    const xTensor = new this.ort.Tensor("int64", BigInt64Array.of(BigInt(token)), [1, 1]);
+    const hTensor = new this.ort.Tensor("float32", h, s);
+    const cTensor = new this.ort.Tensor("float32", c, s);
+    let out: OrtWeb.InferenceSession.OnnxValueMapType | undefined;
+    try {
+      out = await this.session.run({ x: xTensor, h0: hTensor, c0: cTensor });
+      return {
+        scores: (out["log_softmax"].data as Float32Array).slice(),
+        h: (out["next_h0"].data as Float32Array).slice(),
+        c: (out["next_c0"].data as Float32Array).slice(),
+      };
+    } finally {
+      xTensor.dispose?.();
+      hTensor.dispose?.();
+      cTensor.dispose?.();
+      if (out) {
+        out["log_softmax"]?.dispose?.();
+        out["next_h0"]?.dispose?.();
+        out["next_c0"]?.dispose?.();
+      }
+    }
+  }
+
+  async release() {
+    await this.session.release?.();
   }
 }

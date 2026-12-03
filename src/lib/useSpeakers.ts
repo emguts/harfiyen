@@ -2,8 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Word } from "../engine";
 import type { FromSpeakers, ToSpeakers } from "../worker/speakers.worker";
 import { decodeWithAudioContext } from "./decodeFallback";
+import { sharedPcm } from "./sharedPcm";
 import { fromLabels, type Speakers } from "./speakers";
+import { useIdleWorker } from "./useIdleWorker";
 import type { TimeRange } from "./useTranscriber";
+
+/** Unload and terminate the idle diarization worker after 20s so its ONNX/WASM heap is reclaimed. */
+const IDLE_MS = 20_000;
 
 export type SpeakersState =
   | { status: "idle" }
@@ -35,16 +40,16 @@ interface Pending {
 
 /** Tells the speakers of the open file apart in their own worker. */
 export function useSpeakers() {
-  const worker = useRef<Worker | null>(null);
-  const jobId = useRef(0);
   const pending = useRef<Pending | null>(null);
   const [state, setState] = useState<SpeakersState>({ status: "idle" });
 
-  const ensureWorker = useCallback(() => {
-    if (worker.current) return worker.current;
-    const w = new Worker(new URL("../worker/speakers.worker.ts", import.meta.url), { type: "module" });
-    w.onmessage = async (ev: MessageEvent<FromSpeakers>) => {
-      const m = ev.data;
+  const { worker, jobId, ensure, post, armIdle } = useIdleWorker<FromSpeakers>({
+    create: () => new Worker(new URL("../worker/speakers.worker.ts", import.meta.url), { type: "module" }),
+    idleMs: IDLE_MS,
+    unload: true,
+    isBusy: () => !!pending.current,
+    onMessage: async (m, w) => {
+      if (m.type === "unloaded") return;
       if (m.jobId !== jobId.current) return;
       switch (m.type) {
         case "download":
@@ -54,14 +59,17 @@ export function useSpeakers() {
           setState({ status: "running", phase: m.phase, done: m.done });
           break;
         case "done": {
-          const p = pending.current!;
+          const p = pending.current;
           pending.current = null;
           setState({ status: "idle" });
-          p.onDone(fromLabels(p.words, m.labels));
+          armIdle();
+          if (p) p.onDone(fromLabels(p.words, m.labels));
           break;
         }
         case "cancelled":
+          pending.current = null;
           setState({ status: "idle" });
+          armIdle();
           break;
         case "error": {
           const p = pending.current;
@@ -69,26 +77,41 @@ export function useSpeakers() {
             // Let the browser's media stack decode the whole file instead, as the transcriber does.
             try {
               const pcm = await decodeWithAudioContext(p.file);
-              if (m.jobId !== jobId.current) return;
+              if (m.jobId !== jobId.current || worker.current !== w) return;
               w.postMessage(
                 { type: "diarize", jobId: m.jobId, pcm, start: p.span.start, end: p.span.end, words: p.words, speakers: p.speakers } satisfies ToSpeakers,
                 [pcm.buffer],
               );
             } catch {
-              if (m.jobId === jobId.current) setState({ status: "error", message: "Bu dosyanın sesi çözülemedi." });
+              if (m.jobId === jobId.current) {
+                pending.current = null;
+                setState({ status: "error", message: "Bu dosyanın sesi çözülemedi." });
+                armIdle();
+              }
             }
             return;
           }
+          pending.current = null;
           setState({ status: "error", message: m.message });
+          armIdle();
           break;
         }
       }
-    };
-    worker.current = w;
-    return w;
-  }, []);
+    },
+    onCrash: (message) => {
+      jobId.current++;
+      const running = !!pending.current;
+      pending.current = null;
+      if (running) setState({ status: "error", message });
+    },
+  });
 
-  useEffect(() => () => worker.current?.terminate(), []);
+  useEffect(
+    () => () => {
+      pending.current = null;
+    },
+    [],
+  );
 
   /**
    * Who says each of `words` (file times) in `span` of `file`; `speakers`: how many, or undefined to guess.
@@ -96,24 +119,35 @@ export function useSpeakers() {
    */
   const diarize = useCallback(
     (file: File, span: TimeRange, words: Word[], speakers: number | undefined, onDone: (s: Speakers) => void) => {
-      const w = ensureWorker();
+      const w = ensure();
       w.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToSpeakers);
       const id = ++jobId.current;
       // Only what the worker needs: the times, and the text for sentence ends.
       const plain = words.map((x) => ({ text: x.text, start: x.start, end: x.end }));
       pending.current = { words: plain, file, span, speakers, onDone };
       setState({ status: "running", phase: "read", done: 0 });
-      w.postMessage({ type: "diarize", jobId: id, file, start: span.start, end: span.end, words: plain, speakers } satisfies ToSpeakers);
+      // The audio the waveform worker already decoded, if it has (shared, or copied when not isolated).
+      const pcm = sharedPcm(file);
+      w.postMessage({
+        type: "diarize",
+        jobId: id,
+        ...(pcm ? { pcm } : { file }),
+        start: span.start,
+        end: span.end,
+        words: plain,
+        speakers,
+      } satisfies ToSpeakers);
     },
-    [ensureWorker],
+    [ensure, jobId],
   );
 
   const cancel = useCallback(() => {
-    worker.current?.postMessage({ type: "cancel", jobId: jobId.current } satisfies ToSpeakers);
+    post({ type: "cancel", jobId: jobId.current } satisfies ToSpeakers);
     jobId.current++;
     pending.current = null;
     setState({ status: "idle" });
-  }, []);
+    armIdle();
+  }, [post, jobId, armIdle]);
 
   return { state, diarize, cancel };
 }

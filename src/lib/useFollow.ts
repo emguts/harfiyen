@@ -63,17 +63,18 @@ export function useFollow(player: Player, job: Job | null): boolean {
     };
   }, [active, el, preview, touches, jobId, startAt]);
 
-  // Finished while followed: back to the start. Stopped: a later run
+  // Finished while followed: back to the start. Stopped/errored: a later run
   // (continuing the job) decides afresh.
-  const done = job?.status === "done";
-  const stopped = job?.status === "cancelled";
-  if (stopped && followed.current === jobId) followed.current = null;
+  const status = job?.status;
   useEffect(() => {
-    if (done && jobId !== undefined && followed.current === jobId) {
+    if (jobId === undefined || followed.current !== jobId) return;
+    if (status === "cancelled" || status === "error") {
+      followed.current = null;
+    } else if (status === "done") {
       followed.current = null;
       preview(0);
     }
-  }, [done, jobId, preview]);
+  }, [status, jobId, preview]);
 
   return following;
 }

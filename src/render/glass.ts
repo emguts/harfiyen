@@ -122,10 +122,11 @@ export class GlassBlur {
   private panelBuffer: GPUBuffer;
   /** Its own uniforms: a frame can have a backdrop and a glass caption, written before either draws. */
   private backdropBuffer: GPUBuffer;
-  /** Per canvas size: the pyramid and the bind groups that read it. */
+  /** Per canvas size: the pyramid, its cached views, and the bind groups that read it. */
   private sized: {
     key: string;
     levels: GPUTexture[];
+    views: GPUTextureView[];
     down: GPUBindGroup[];
     up: GPUBindGroup[];
     panel: GPUBindGroup;
@@ -210,7 +211,7 @@ export class GlassBlur {
         { binding: 2, resource: { buffer: this.baseBuffer } },
       ],
     });
-    const views = s.levels.map((t) => t.createView());
+    const views = s.views;
     pass(views[0], this.basePipeline, baseBind, 3);
     for (let i = 1; i <= LEVELS; i++) pass(views[i], this.downPipeline, s.down[i - 1], 3);
     for (let i = LEVELS - 1; i >= 0; i--) pass(views[i], this.upPipeline, s.up[i], 3);
@@ -239,23 +240,24 @@ export class GlassBlur {
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       }),
     );
-    const read = (pipeline: GPURenderPipeline, t: GPUTexture) =>
+    const views = levels.map((t) => t.createView());
+    const read = (pipeline: GPURenderPipeline, view: GPUTextureView) =>
       d.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: this.sampler },
-          { binding: 1, resource: t.createView() },
+          { binding: 1, resource: view },
         ],
       });
     // down[i] reads level i (into i + 1); up[i] reads level i + 1 (into i).
-    const down = levels.slice(0, LEVELS).map((t) => read(this.downPipeline, t));
-    const up = levels.slice(1).map((t) => read(this.upPipeline, t));
+    const down = views.slice(0, LEVELS).map((v) => read(this.downPipeline, v));
+    const up = views.slice(1).map((v) => read(this.upPipeline, v));
     const panelWith = (buffer: GPUBuffer) =>
       d.createBindGroup({
         layout: this.panelPipeline.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: this.sampler },
-          { binding: 1, resource: levels[0].createView() },
+          { binding: 1, resource: views[0] },
           { binding: 3, resource: { buffer } },
         ],
       });
@@ -267,12 +269,13 @@ export class GlassBlur {
     const taps = Math.max(1, Math.ceil(W / bw / 2));
     d.queue.writeBuffer(this.baseBuffer, 0, new Float32Array([1 / bw, 1 / bh, taps, 0]));
 
-    this.sized = { key, levels, down, up, panel, backdrop };
+    this.sized = { key, levels, views, down, up, panel, backdrop };
     return this.sized;
   }
 
   destroy() {
     this.sized?.levels.forEach((t) => t.destroy());
+    this.sized = null;
     this.baseBuffer.destroy();
     this.panelBuffer.destroy();
     this.backdropBuffer.destroy();

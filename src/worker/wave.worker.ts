@@ -1,69 +1,90 @@
 /// <reference lib="webworker" />
 // The waveform of a file, read as soon as it opens: the timeline shows it
 // before anything is transcribed, so the part to use can be picked by eye.
-// The same measure as transcription's (the peak of the mono signal per
-// PEAK_STEP), so the picture does not change when transcription starts.
-// Only the audio is decoded; it reads many times faster than real time.
+// The audio is decoded once, to 16 kHz mono: the peaks are the same measure
+// as transcription's (the peak of that signal per PEAK_STEP), and the decoded
+// audio is handed back, so transcription and speaker diarization do not decode
+// the file again (src/lib/sharedPcm.ts).
 
-import { ALL_FORMATS, AudioSampleSink, BlobSource, Input } from "mediabunny";
+import { AudioSampleSink } from "mediabunny";
+import { openInput } from "../lib/mediaFormats";
 import { PEAK_STEP } from "./protocol";
+import { pcmChunks, writePcm16, type Pcm16 } from "./pcm";
 
 declare const self: DedicatedWorkerGlobalScope;
 
 export type ToWave = { type: "read"; id: number; file: File } | { type: "stop" };
 
-/** `peaks` is everything read so far (zeros past it); `done` once the file has been read to its end. */
-export type FromWave = { id: number; peaks: Float32Array; done: boolean } | { id: number; error: true };
+/**
+ * `peaks` is everything read so far (zeros past it); `done` once the file has been read to its end,
+ * with `pcm` the whole audio at 16 kHz (missing for a file too long to keep).
+ */
+export type FromWave =
+  | { id: number; peaks: Float32Array; done: false }
+  | { id: number; peaks: Float32Array; done: true; pcm?: Pcm16; elapsed: number }
+  | { id: number; error: true };
 
 /** How often the timeline gets what has been read so far, in milliseconds. */
 const POST_EVERY = 250;
+const RATE = 16000;
+const PER_PEAK = Math.round(PEAK_STEP * RATE);
+/** Longer files are not kept decoded (3 h ≈ 345 MB); transcription decodes them itself. */
+const MAX_KEEP_SECONDS = 3 * 3600;
 
 let current = 0;
+let queue: Promise<void> = Promise.resolve();
+
+function alloc(samples: number): Pcm16 {
+  const bytes = samples * 2;
+  return new Int16Array(self.crossOriginIsolated ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes));
+}
 
 async function read(id: number, file: File) {
-  const input = new Input({ source: new BlobSource(file), formats: ALL_FORMATS });
+  if (id !== current) return;
+  const started = performance.now();
+  const input = openInput(file);
   try {
     const track = await input.getPrimaryAudioTrack();
+    if (id !== current) return;
     if (!track || !(await track.canDecode())) throw new Error("no audio");
     const duration = await input.computeDuration();
     const peaks = new Float32Array(Math.ceil(duration / PEAK_STEP) + 1);
+    // A little room past the reported duration; grown if the file runs longer.
+    let pcm: Pcm16 | null = duration <= MAX_KEEP_SECONDS ? alloc(Math.ceil((duration + 1) * RATE)) : null;
+    let at = 0;
     let last = performance.now();
-    for await (const sample of new AudioSampleSink(track).samples()) {
-      if (id !== current) {
-        sample.close();
-        return;
+    for await (const chunk of pcmChunks(new AudioSampleSink(track), track.sampleRate, 0, Infinity)) {
+      if (id !== current) return;
+      if (pcm && at + chunk.length > pcm.length) {
+        const more: Pcm16 = alloc(Math.max(at + chunk.length, Math.ceil(pcm.length * 1.25)));
+        more.set(pcm.subarray(0, at));
+        pcm = more;
       }
-      const n = sample.numberOfFrames;
-      const rate = sample.sampleRate;
-      const channels = sample.numberOfChannels;
-      const mono = new Float32Array(n);
-      const buf = new Float32Array(n);
-      for (let ch = 0; ch < channels; ch++) {
-        sample.copyTo(buf, { planeIndex: ch, format: "f32-planar" });
-        for (let i = 0; i < n; i++) mono[i] += buf[i] / channels;
-      }
-      const t0 = sample.timestamp;
-      sample.close();
-      // One bucket at a time: the frames from here up to the next bucket's start.
-      let i = 0;
-      while (i < n) {
-        const k = Math.max(0, Math.floor((t0 + i / rate) / PEAK_STEP));
+      if (pcm) writePcm16(pcm, at, chunk);
+      for (let i = 0; i < chunk.length; i++) {
+        const k = Math.floor((at + i) / PER_PEAK);
         if (k >= peaks.length) break;
-        const stop = Math.min(n, Math.ceil(((k + 1) * PEAK_STEP - t0) * rate));
-        let pk = peaks[k];
-        for (let j = i; j < stop; j++) {
-          const v = Math.abs(mono[j]);
-          if (v > pk) pk = v;
-        }
-        peaks[k] = pk;
-        i = Math.max(stop, i + 1);
+        const v = Math.abs(chunk[i]);
+        if (v > peaks[k]) peaks[k] = v;
       }
+      at += chunk.length;
       if (performance.now() - last > POST_EVERY) {
         last = performance.now();
-        self.postMessage({ id, peaks: peaks.slice(), done: false } satisfies FromWave);
+        const copy = peaks.slice();
+        self.postMessage({ id, peaks: copy, done: false } satisfies FromWave, [copy.buffer]);
       }
     }
-    if (id === current) self.postMessage({ id, peaks, done: true } satisfies FromWave, [peaks.buffer]);
+    if (id !== current) return;
+    const elapsed = (performance.now() - started) / 1000;
+    if (!pcm) {
+      self.postMessage({ id, peaks, done: true, elapsed } satisfies FromWave, [peaks.buffer]);
+    } else if (pcm.buffer instanceof SharedArrayBuffer) {
+      self.postMessage({ id, peaks, done: true, pcm: pcm.subarray(0, at), elapsed } satisfies FromWave, [peaks.buffer]);
+    } else {
+      // Not shared: hand the buffer over, trimmed to what was read.
+      const out = at === pcm.length ? pcm : pcm.slice(0, at);
+      self.postMessage({ id, peaks, done: true, pcm: out, elapsed } satisfies FromWave, [peaks.buffer, out.buffer as ArrayBuffer]);
+    }
   } catch {
     // Not readable here (a codec only the browser's media stack plays): transcription draws it instead.
     if (id === current) self.postMessage({ id, error: true } satisfies FromWave);
@@ -79,5 +100,5 @@ self.onmessage = (ev: MessageEvent<ToWave>) => {
     return;
   }
   current = m.id;
-  void read(m.id, m.file);
+  queue = queue.then(() => read(m.id, m.file));
 };

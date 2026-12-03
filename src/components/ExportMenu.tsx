@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Word } from "../engine";
 import { buildCues, importedCues } from "../lib/cues";
-import { download, toJson, toSrt, toText, toVtt } from "../lib/exporters";
+import { download, toAss, toJson, toLrc, toSbv, toSrt, toText, toTtml, toVtt, type AssStyle } from "../lib/exporters";
+import { captionWeight, fontById } from "../captions/fonts";
+import type { CaptionSettings } from "../captions/style";
 import { duration as fmtDuration, megabytes, remaining } from "../lib/format";
 import type { BurnState } from "../lib/useBurner";
 import { hasGpu } from "../render/compositor";
@@ -58,6 +60,25 @@ const Field = ({ label, children }: { label: string; children: React.ReactNode }
   </div>
 );
 
+/** The caption look as an ASS style: 1080-high frame, black outline (the settings have no outline colour). */
+/** The caption settings as an ASS style on the video's own frame; captions scale with its shorter side. */
+function assStyle(c?: CaptionSettings, source?: SourceInfo | null): AssStyle | undefined {
+  if (!c) return undefined;
+  const f = fontById(c.font);
+  const width = source?.video ? source.width : 1920;
+  const height = source?.video ? source.height : 1080;
+  return {
+    width,
+    height,
+    font: f.label,
+    size: Math.round(c.size * Math.min(width, height)),
+    color: c.textColor,
+    outline: "#000000",
+    bold: captionWeight(f, c.weight) >= 600,
+    position: c.position,
+  };
+}
+
 export function ExportMenu({
   words,
   baseName,
@@ -67,6 +88,7 @@ export function ExportMenu({
   photo,
   meta,
   speakers,
+  captionSettings,
   complete,
   isVideo,
   canBurn,
@@ -86,11 +108,13 @@ export function ExportMenu({
   captions: boolean;
   /** The kinetic stage is drawn in place of the captions. */
   kinetic: boolean;
-  /** An audio project's ground is the user's photo, not the aura. */
-  photo: boolean;
+  /** An audio project's ground is the user's photo or video, not the aura. */
+  photo: "image" | "video" | null;
   meta: Record<string, unknown>;
   /** The speakers' names, when they were told apart. */
   speakers?: string[];
+  /** Caption look, for the ASS file's style (defaults when missing). */
+  captionSettings?: CaptionSettings;
   /** The transcript is final (subtitle files and video need it). */
   complete: boolean;
   isVideo: boolean;
@@ -109,10 +133,22 @@ export function ExportMenu({
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
   // Without WebGPU the video is still made, on the 2D canvas; null while it is asked.
   const [gpu, setGpu] = useState<boolean | null>(null);
   useEffect(() => {
-    void hasGpu().then(setGpu);
+    let live = true;
+    hasGpu()
+      .then((ok) => live && setGpu(ok))
+      .catch(() => live && setGpu(false));
+    return () => {
+      live = false;
+    };
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+    };
   }, []);
   // Open the menu by itself when a video render finishes.
   useEffect(() => {
@@ -304,8 +340,8 @@ export function ExportMenu({
                     : kinetic
                       ? "Ses ve kinetik tipografi"
                       : captions
-                        ? `Ses, ${photo ? "fotoğraf" : "hareketli aura"} ve altyazı`
-                        : `Ses ve ${photo ? "fotoğraf" : "hareketli aura"}, altyazısız; varsa logoyla`}
+                        ? `Ses, ${photo === "video" ? "arka plan videosu" : photo ? "fotoğraf" : "hareketli aura"} ve altyazı`
+                        : `Ses ve ${photo === "video" ? "arka plan videosu" : photo ? "fotoğraf" : "hareketli aura"}, altyazısız; varsa logoyla`}
                   , MP4
                   {source && `, yaklaşık ${size(out)}`}.
                 </MenuNote>
@@ -322,6 +358,10 @@ export function ExportMenu({
         <MenuTitle>Altyazı dosyası</MenuTitle>
         {item("SRT", "Çoğu oynatıcı ve kurgu programı", () => download(`${baseName}.srt`, toSrt(cues(), speakers), "application/x-subrip"))}
         {item("WebVTT", "Web ve YouTube", () => download(`${baseName}.vtt`, toVtt(cues(), speakers), "text/vtt"))}
+        {item("ASS", "Stilleriyle; Aegisub, VLC, mpv", () => download(`${baseName}.ass`, toAss(cues(), speakers, assStyle(captionSettings, source)), "text/x-ssa"))}
+        {item("SBV", "YouTube", () => download(`${baseName}.sbv`, toSbv(cues(), speakers), "text/plain"))}
+        {item("LRC", "Şarkı sözü", () => download(`${baseName}.lrc`, toLrc(cues(), speakers), "text/plain"))}
+        {item("TTML", "Yayın ve akış platformları", () => download(`${baseName}.ttml`, toTtml(cues(), speakers), "application/ttml+xml"))}
       </MenuGroup>
       <MenuGroup>
         <MenuTitle>Metin</MenuTitle>
@@ -331,9 +371,17 @@ export function ExportMenu({
           copied ? "Kopyalandı" : "Metni kopyala",
           "Panoya",
           async () => {
-            await navigator.clipboard.writeText(toText(words, speakers));
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1500);
+            try {
+              await navigator.clipboard.writeText(toText(words, speakers));
+              setCopied(true);
+              if (copyTimer.current !== null) clearTimeout(copyTimer.current);
+              copyTimer.current = window.setTimeout(() => {
+                copyTimer.current = null;
+                setCopied(false);
+              }, 1500);
+            } catch {
+              // Clipboard permission denied or unavailable.
+            }
           },
           has,
         )}

@@ -91,8 +91,16 @@ export class DuyuEngine implements SpeechEngine {
 
   static async create(ort: Ort, files: DuyuFiles, provider: "wasm" | "cpu" = "wasm"): Promise<DuyuEngine> {
     const model = await DuyuModel.create(ort, files.config, files, provider);
-    const tables = new Float32Array(files.fbank.buffer.slice(files.fbank.byteOffset, files.fbank.byteOffset + files.fbank.byteLength));
+    const fb = files.fbank;
+    const tables =
+      fb.byteOffset % 4 === 0
+        ? new Float32Array(fb.buffer, fb.byteOffset, fb.byteLength / 4)
+        : new Float32Array(fb.buffer.slice(fb.byteOffset, fb.byteOffset + fb.byteLength));
     return new DuyuEngine(model, new DuyuFbank(tables), new Pieces(files.pieces));
+  }
+
+  async release(): Promise<void> {
+    await this.model.release();
   }
 
   createRecognizer(): SpeechStream {
@@ -177,11 +185,16 @@ class DuyuRecognizer implements SpeechStream {
     const t1 = performance.now();
     const { config } = this.model;
     const V = config.vocabSize;
-    const ids = await beamSearch(config, (tokens, rows, len) => this.model.next(tokens, rows, len, enc.memory), enc.logp, enc.frames, {
-      beam: BEAM,
-      lang: LANG,
-      ctcWeight: CTC_WEIGHT,
-    });
+    let ids: number[];
+    try {
+      ids = await beamSearch(config, (tokens, rows, len) => this.model.next(tokens, rows, len, enc.memory), enc.logp, enc.frames, {
+        beam: BEAM,
+        lang: LANG,
+        ctcWeight: CTC_WEIGHT,
+      });
+    } finally {
+      enc.memory.dispose?.();
+    }
     const align = ctcAlign(enc.logp, enc.frames, V, ids, config.pad);
     this.commit(ids, align, n);
     this.timing.encoder += t1 - t0;

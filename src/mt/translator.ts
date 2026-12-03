@@ -44,17 +44,23 @@ export class Translator {
   /** On the CPU (wasm in the browser, "cpu" in Node): the merged decoder's If node is not for WebGPU. */
   static async create(
     ort: Ort,
-    encoder: Uint8Array,
-    decoder: Uint8Array,
+    encoder: Uint8Array | (() => Promise<Uint8Array>),
+    decoder: Uint8Array | (() => Promise<Uint8Array>),
     vocab: MtVocab,
     cfg: MtConfig,
     provider: "wasm" | "cpu" = "wasm",
   ): Promise<Translator> {
+    const resolve = (b: Uint8Array | (() => Promise<Uint8Array>)) => (typeof b === "function" ? b() : Promise.resolve(b));
     const opts = { executionProviders: [provider], graphOptimizationLevel: "all" as const, logSeverityLevel: 3 as const };
     // Sequential: the wasm runtime rejects concurrent initialisation.
-    const enc = await ort.InferenceSession.create(encoder, opts);
-    const dec = await ort.InferenceSession.create(decoder, opts);
+    const enc = await ort.InferenceSession.create(await resolve(encoder), opts);
+    const dec = await ort.InferenceSession.create(await resolve(decoder), opts);
     return new Translator(ort, enc, dec, new SpmTokenizer(vocab), vocab.vocab, cfg);
+  }
+
+  async release(): Promise<void> {
+    await this.encoder.release?.();
+    await this.decoder.release?.();
   }
 
   /** Text -> vocabulary ids ending in </s>, as MarianTokenizer gives them. */
@@ -86,37 +92,63 @@ export class Translator {
     const n = src.length;
     const ids = new Tensor("int64", BigInt64Array.from(src, BigInt), [1, n]);
     const mask = new Tensor("int64", new BigInt64Array(n).fill(1n), [1, n]);
-    const { last_hidden_state: hidden } = await this.encoder.run({ input_ids: ids, attention_mask: mask });
-
-    // The first step fills the cross-attention cache; later steps only add to the self-attention one.
-    const past: Record<string, Tensor> = {};
     const empty = new Tensor("float32", new Float32Array(0), [1, heads, 0, headDim]);
-    for (let l = 0; l < decoderLayers; l++)
-      for (const kind of ["decoder", "encoder"])
-        for (const kv of ["key", "value"]) past[`past_key_values.${l}.${kind}.${kv}`] = empty;
+    const past: Record<string, Tensor> = {};
+    let hidden: Tensor | undefined;
+    try {
+      const encOut = await this.encoder.run({ input_ids: ids, attention_mask: mask });
+      hidden = encOut.last_hidden_state;
 
-    const out: number[] = [];
-    let token = decoderStart;
-    const limit = Math.min(maxLength - 1, 2 * n + 10);
-    for (let step = 0; step < limit; step++) {
-      const r = await this.decoder.run({
-        encoder_attention_mask: mask,
-        input_ids: new Tensor("int64", BigInt64Array.of(BigInt(token)), [1, 1]),
-        encoder_hidden_states: hidden,
-        use_cache_branch: new Tensor("bool", [step > 0], [1]),
-        ...past,
-      });
-      const logits = r.logits.data as Float32Array;
-      let best = -1;
-      for (let i = 0; i < logits.length; i++) if (i !== pad && (best < 0 || logits[i] > logits[best])) best = i;
-      for (const name in r) {
-        if (!name.startsWith("present.")) continue;
-        if (step === 0 || name.includes(".decoder.")) past[name.replace("present.", "past_key_values.")] = r[name];
+      // The first step fills the cross-attention cache; later steps only add to the self-attention one.
+      for (let l = 0; l < decoderLayers; l++)
+        for (const kind of ["decoder", "encoder"])
+          for (const kv of ["key", "value"]) past[`past_key_values.${l}.${kind}.${kv}`] = empty;
+
+      const out: number[] = [];
+      let token = decoderStart;
+      const limit = Math.min(maxLength - 1, 2 * n + 10);
+      for (let step = 0; step < limit; step++) {
+        const stepIds = new Tensor("int64", BigInt64Array.of(BigInt(token)), [1, 1]);
+        const useCache = new Tensor("bool", [step > 0], [1]);
+        let r: Record<string, Tensor>;
+        try {
+          r = await this.decoder.run({
+            encoder_attention_mask: mask,
+            input_ids: stepIds,
+            encoder_hidden_states: hidden,
+            use_cache_branch: useCache,
+            ...past,
+          });
+        } finally {
+          stepIds.dispose?.();
+          useCache.dispose?.();
+        }
+        const logits = r.logits.data as Float32Array;
+        let best = -1;
+        for (let i = 0; i < logits.length; i++) if (i !== pad && (best < 0 || logits[i] > logits[best])) best = i;
+        r.logits.dispose?.();
+        for (const name in r) {
+          if (!name.startsWith("present.")) continue;
+          if (step === 0 || name.includes(".decoder.")) {
+            const key = name.replace("present.", "past_key_values.");
+            const prev = past[key];
+            past[key] = r[name];
+            if (prev && prev !== empty) prev.dispose?.();
+          } else {
+            r[name].dispose?.();
+          }
+        }
+        if (best === eos) break;
+        out.push(best);
+        token = best;
       }
-      if (best === eos) break;
-      out.push(best);
-      token = best;
+      return this.decode(out);
+    } finally {
+      ids.dispose?.();
+      mask.dispose?.();
+      hidden?.dispose?.();
+      for (const t of Object.values(past)) if (t !== empty) t.dispose?.();
+      empty.dispose?.();
     }
-    return this.decode(out);
   }
 }

@@ -100,6 +100,10 @@ const inOut = (x: number) => {
   const t = clamp01(x);
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 };
+const smoothBack = (x: number, k = 1.1) => {
+  const t = clamp01(x);
+  return Math.sin((t * Math.PI) / 2) * backOut(t, k);
+};
 
 /** Text measurer: width of the text at REF px, and the cap height at REF px. */
 export interface Measure {
@@ -136,9 +140,9 @@ function breakLines(items: CamItem[], maxChars: number): CamItem[][] {
 /** Sets the first n items of a line across the block, centred, no taller than MAX_LINE_H. */
 function setLine(items: CamItem[], n: number, cap: number): LineLayout {
   const shown = items.slice(0, n);
-  const natural = shown.reduce((a, it) => a + it.w, 0) + WORD_GAP * (n - 1);
+  const natural = Math.max(1, shown.reduce((a, it) => a + it.w, 0) + WORD_GAP * (n - 1));
   const fmax = Math.max(...shown.map((it) => (it.tag ? 0 : it.f)), 0.6);
-  const s = Math.min(BLOCK_W / natural, (BLOCK_W * MAX_LINE_H) / (cap * fmax));
+  const s = Math.min(BLOCK_W / natural, (BLOCK_W * MAX_LINE_H) / Math.max(1, cap * fmax));
   let x = (BLOCK_W - natural * s) / 2;
   const xs = shown.map((it) => {
     const at = x;
@@ -187,12 +191,14 @@ export function buildCameraWorld(
   screenW: number,
   screenH: number,
 ): CamWorld {
-  const cap = measure.cap;
+  const cap = Math.max(1, measure.cap);
+  if (!groups.length) return { blocks: [], moves: [], capRef: cap };
   const stops = STOP[lang.split("-")[0]] ?? new Set<string>();
   const maxChars = screenW < screenH ? 10 : 13;
   const blocks: CamBlock[] = [];
 
   groups.forEach((g, gi) => {
+    if (!g.words.length) return;
     const items: CamItem[] = g.words.map((word) => {
       const text = upper(word.text);
       const stop = stops.has(bare(word.text, lang));
@@ -203,7 +209,7 @@ export function buildCameraWorld(
       // A small word heading a line stands sideways, as tall as the line's capitals.
       if (its.length > 1 && its[0].stop) {
         const t = its[0];
-        const len = measure.width(t.text);
+        const len = Math.max(1, measure.width(t.text));
         t.tag = true;
         t.f = Math.min(0.85, (0.95 * cap) / len);
         t.w = cap * t.f * 1.15;
@@ -214,13 +220,13 @@ export function buildCameraWorld(
     const camLines: CamLine[] = lines.map((its) => {
       const layouts = its.map((_, i) => setLine(its, i + 1, cap));
       // A sideways word alone would be set as large as a line can be: it waits at the size the next word gives it.
-      if (its[0].tag) layouts[0] = { s: layouts[1].s, xs: [layouts[1].xs[0]], h: layouts[1].h };
+      if (its[0].tag && layouts.length > 1) layouts[0] = { s: layouts[1].s, xs: [layouts[1].xs[0]], h: layouts[1].h };
       const line = { items: its, layouts, top };
       top += layouts[layouts.length - 1].h + lineGap(layouts[layouts.length - 1].h);
       return line;
     });
     const last = camLines[camLines.length - 1];
-    const height = last.top + last.layouts[last.layouts.length - 1].h;
+    const height = Math.max(1, last.top + last.layouts[last.layouts.length - 1].h);
 
     // Two phrases one way, the next two turned 90°: the camera turns with them.
     const angle = Math.floor(gi / 2) % 2 === 0 ? 0 : -Math.PI / 2;
@@ -276,7 +282,7 @@ export function buildCameraWorld(
     });
     b.lines.forEach((l, k) => {
       if (k === 0) return;
-      raw.push({ start: l.items[0].word.start - 0.14, dur: 0.42, to: lineState(b, k), ease: (p) => backOut(p, 1.1), breath: 0 });
+      raw.push({ start: l.items[0].word.start - 0.14, dur: 0.42, to: lineState(b, k), ease: (p) => smoothBack(p, 1.1), breath: 0 });
     });
     // Back over the whole block, when there is time before the next phrase.
     const next = blocks[i + 1];
@@ -307,7 +313,7 @@ function lerpState(a: CamState, b: CamState, e: number): CamState {
 }
 
 function stateOf(m: CamMove, t: number): CamState {
-  const p = clamp01((t - m.start) / m.dur);
+  const p = m.dur > 0 ? clamp01((t - m.start) / m.dur) : 1;
   const s = lerpState(m.from, m.to, m.ease(p));
   return m.breath ? { ...s, zoom: s.zoom * (1 - m.breath * Math.sin(Math.PI * p)) } : s;
 }
@@ -315,6 +321,7 @@ function stateOf(m: CamMove, t: number): CamState {
 /** The camera at time t. */
 export function cameraAt(world: CamWorld, t: number): CamState {
   const { moves } = world;
+  if (!moves.length) return { x: 0, y: 0, angle: 0, zoom: 1 };
   let lo = 0;
   let hi = moves.length - 1;
   let i = -1;
@@ -352,26 +359,41 @@ export function lineAt(line: CamLine, t: number): { items: PlacedItem[]; h: numb
   let n = 0;
   while (n < line.items.length && line.items[n].word.start - WORD_LEAD <= t) n++;
   if (!n) return null;
-  const cur = line.layouts[n - 1];
-  const newest = line.items[n - 1];
-  const q = (t - (newest.word.start - WORD_LEAD)) / PUSH_DUR;
-  if (q >= 1 || n === 1) {
-    const e = n === 1 ? backOut(q, 1.2) : 1;
-    return {
-      items: line.items.slice(0, n).map((item, i) => ({ item, x: cur.xs[i], s: cur.s, enter: i === n - 1 ? clamp01(e) : 1 })),
-      h: cur.h,
-    };
+  if (n === 1) {
+    const cur = line.layouts[0];
+    const q = (t - (line.items[0].word.start - WORD_LEAD)) / PUSH_DUR;
+    const e = q >= 1 ? 1 : clamp01(backOut(q, 1.2));
+    return { items: [{ item: line.items[0], x: cur.xs[0], s: cur.s, enter: e }], h: cur.h };
   }
-  // A loud word shoves harder.
-  const e = backOut(q, newest.loud ? 2.4 : 1.5);
-  const prev = line.layouts[n - 2];
-  const s = prev.s + (cur.s - prev.s) * e;
+  // Accumulate each word's push in order so rapid words (< PUSH_DUR apart) never snap when the next word enters.
+  let s = line.layouts[0].s;
+  let h = line.layouts[0].h;
+  const xs = new Array<number>(n);
+  const enters = new Array<number>(n);
+  xs[0] = line.layouts[0].xs[0];
+  const q0 = (t - (line.items[0].word.start - WORD_LEAD)) / PUSH_DUR;
+  enters[0] = q0 >= 1 ? 1 : clamp01(backOut(q0, 1.2));
+  for (let k = 1; k < n; k++) {
+    const target = line.layouts[k];
+    const item = line.items[k];
+    const q = (t - (item.word.start - WORD_LEAD)) / PUSH_DUR;
+    if (q >= 1) {
+      s = target.s;
+      h = target.h;
+      for (let i = 0; i <= k; i++) xs[i] = target.xs[i];
+      enters[k] = 1;
+    } else {
+      // A loud word shoves harder.
+      const e = backOut(q, item.loud ? 2.4 : 1.5);
+      s += (target.s - s) * e;
+      h += (target.h - h) * e;
+      for (let i = 0; i < k; i++) xs[i] += (target.xs[i] - xs[i]) * e;
+      xs[k] = target.xs[k];
+      enters[k] = clamp01(q * 1.4);
+    }
+  }
   return {
-    items: line.items.slice(0, n).map((item, i) =>
-      i < n - 1
-        ? { item, x: prev.xs[i] + (cur.xs[i] - prev.xs[i]) * e, s, enter: 1 }
-        : { item, x: cur.xs[i], s: cur.s, enter: clamp01(q * 1.4) },
-    ),
-    h: prev.h + (cur.h - prev.h) * e,
+    items: line.items.slice(0, n).map((item, i) => ({ item, x: xs[i], s, enter: enters[i] })),
+    h,
   };
 }

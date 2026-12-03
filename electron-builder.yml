@@ -15,6 +15,15 @@ files:
   - electron/**
   - dist/**
   - "!dist/models/**"
+  - "!dist/site/**"
+  - "!dist/mcp/**"
+  - "!dist/support/**"
+  - "!dist/privacy/**"
+  - "!dist/terms/**"
+  - "!dist/404.html"
+  - "!dist/robots.txt"
+  - "!dist/sitemap.xml"
+  - "!dist/sw.js"
   - public/icon-512.png
 
 asar: true

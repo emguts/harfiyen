@@ -63,41 +63,52 @@ function StyleCard({
 
   useEffect(() => {
     let live = true;
-    loadCaptionFont(s.font, document.fonts).then(
-      () => live && setFontTick((n) => n + 1),
-    );
+    loadCaptionFont(s.font, document.fonts, s.italic)
+      .then(() => live && setFontTick((n) => n + 1))
+      .catch(() => {});
     return () => {
       live = false;
     };
-  }, [s.font]);
+  }, [s.font, s.italic]);
 
   useEffect(() => {
-    const c = canvas.current!;
+    const c = canvas.current;
+    if (!c) return;
     const dpr = window.devicePixelRatio || 1;
     c.width = Math.round(c.clientWidth * dpr);
     c.height = Math.round(c.clientHeight * dpr);
-    const g = c.getContext("2d")!;
+    const g = c.getContext("2d");
+    if (!g) return;
     g.clearRect(0, 0, c.width, c.height);
     // The card shows the style even while captions are hidden.
     const boosted = { ...s, size: Math.min(0.17, s.size * BOOST), hidden: false };
     const r = new CaptionRenderer(SAMPLE, boosted, FRAME.w, FRAME.h);
-    const img = r.frame(0.6);
-    if (!img) return;
-    const k = c.width / FRAME.w;
-    g.drawImage(img.source, img.x * k, img.y * k, img.w * k, img.h * k);
-    // The glass itself is the browser's backdrop blur over the card background.
-    const css = c.clientWidth / FRAME.w;
-    setPanel(
-      img.panel
-        ? {
-            left: (img.x + img.panel.insetX) * css,
-            top: (img.y + img.panel.insetTop) * css,
-            width: (img.w - img.panel.insetX * 2) * css,
-            height: (img.h - img.panel.insetTop - img.panel.insetBottom) * css,
-            radius: img.panel.radius * css,
-          }
-        : null,
-    );
+    try {
+      const img = r.frame(0.6);
+      if (img) {
+        const k = c.width / FRAME.w;
+        g.drawImage(img.source, img.x * k, img.y * k, img.w * k, img.h * k);
+        // The glass itself is the browser's backdrop blur over the card background.
+        const css = c.clientWidth / FRAME.w;
+        setPanel(
+          img.panel
+            ? {
+                left: (img.x + img.panel.insetX) * css,
+                top: (img.y + img.panel.insetTop) * css,
+                width: (img.w - img.panel.insetX * 2) * css,
+                height: (img.h - img.panel.insetTop - img.panel.insetBottom) * css,
+                radius: img.panel.radius * css,
+              }
+            : null,
+        );
+      }
+    } finally {
+      (r as { destroy?: () => void }).destroy?.();
+    }
+    return () => {
+      c.width = 0;
+      c.height = 0;
+    };
     // Only depends on the preset and font readiness.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, fontTick]);

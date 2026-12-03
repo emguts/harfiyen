@@ -9,3 +9,5 @@ public/models
 .cert
 *.tsbuildinfo
 .venv
+__pycache__/
+*.pyc

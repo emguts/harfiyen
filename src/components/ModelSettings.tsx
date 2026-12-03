@@ -49,17 +49,28 @@ export function ModelSettings({ active }: { active: boolean }) {
   const [confirming, setConfirming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const abort = useRef<AbortController | null>(null);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      abort.current?.abort();
+      abort.current = null;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     const [l, s] = await Promise.all([loadLibrary(), storageInfo()]);
+    if (!mounted.current) return;
     setLib(l);
     setStorage(s);
   }, []);
 
   useEffect(() => {
     if (!active) return;
-    void refresh();
-    if (!gpu) void gpuSupport().then(setGpu);
+    void refresh().catch(() => {});
+    if (!gpu) void gpuSupport().then((g) => mounted.current && setGpu(g)).catch(() => {});
   }, [active, refresh, gpu]);
 
   const start = async (states: PackState[], all = false) => {
@@ -68,9 +79,13 @@ export function ModelSettings({ active }: { active: boolean }) {
     setError(null);
     setDownload({ ids: states.map((s) => s.pack.id), all, loaded: 0, total: 0 });
     try {
-      await downloadPacks(states, (loaded, total) => setDownload((d) => d && { ...d, loaded, total }), ctrl.signal);
+      await downloadPacks(
+        states,
+        (loaded, total) => mounted.current && setDownload((d) => d && { ...d, loaded, total }),
+        ctrl.signal,
+      );
     } catch (e) {
-      if (!ctrl.signal.aborted)
+      if (!ctrl.signal.aborted && mounted.current)
         setError(
           // fetch's own failure: the connection dropped.
           e instanceof TypeError
@@ -80,9 +95,11 @@ export function ModelSettings({ active }: { active: boolean }) {
               : String(e),
         );
     } finally {
-      abort.current = null;
-      setDownload(null);
-      await refresh();
+      if (abort.current === ctrl) abort.current = null;
+      if (mounted.current) {
+        setDownload(null);
+        await refresh().catch(() => {});
+      }
     }
   };
 
@@ -93,10 +110,12 @@ export function ModelSettings({ active }: { active: boolean }) {
     try {
       await action();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setRemoving(null);
-      await refresh();
+      if (mounted.current) {
+        setRemoving(null);
+        await refresh().catch(() => {});
+      }
     }
   };
 
@@ -136,7 +155,12 @@ export function ModelSettings({ active }: { active: boolean }) {
           )}
         </div>
         {download?.all && <Progress download={download} onCancel={() => abort.current?.abort()} />}
-        {lib.offline && <Hint>Sunucuya ulaşılamadı; indirme şu an yapılamaz, boyutlar eksik görünebilir.</Hint>}
+        {lib.offline && (
+          <Hint>
+            Çevrimdışı görünüyorsun (sunucuya ulaşılamadı); şu an yeni model indirilemez ama &ldquo;İndirildi&rdquo; olanlar internet
+            olmadan çalışır.
+          </Hint>
+        )}
         {error && <p className="m-0 text-[12px] text-mercan">{error}</p>}
       </div>
 

@@ -1,6 +1,8 @@
+import type { Censor } from "../lib/bleep";
 import type { CueRules } from "../lib/cues";
 import type { AuraPaletteId, AuraStyleId } from "../render/aura";
 import { DEFAULT_KINETIC, type KineticSettings } from "../render/kinetic";
+import type { PhotoBackdrop, PhotoLayout } from "../render/photoLayout";
 import type { FontId } from "./fonts";
 
 export type VideoPicture = "video" | "blur" | "hidden";
@@ -15,6 +17,17 @@ export const shownPicture = (s: CaptionSettings, video: boolean): "video" | "blu
  */
 export const shownPhoto = (s: CaptionSettings, have: boolean): "video" | "blur" | null =>
   have && s.photo && !(s.kinetic?.on && s.kinetic.backdrop === "stage") ? (s.photoBlur ? "blur" : "video") : null;
+
+/** A still photo framed on a ground, the captions below it; null when the photo covers the frame. */
+export const photoLayoutOf = (s: CaptionSettings): PhotoLayout | null =>
+  s.photoFrame && !s.photoBlur
+    ? {
+        backdrop: s.photoFrame,
+        color: s.photoFrameColor ?? "#000000",
+        ...(s.bottomMargin !== undefined && { bottomMargin: s.bottomMargin }),
+        ...(s.photoFrameSize !== undefined && { size: s.photoFrameSize }),
+      }
+    : null;
 
 export type PresetId =
   | "klasik"
@@ -63,6 +76,14 @@ export interface CaptionSettings {
   font: FontId;
   /** Font size relative to the shorter side of the frame. */
   size: number;
+  /** Weight asked for; missing: the font's own. Only variable fonts take one (see weightBounds). */
+  weight?: number;
+  /** Italic: the font's own where it has one, else the text is slanted. Missing: upright. */
+  italic?: boolean;
+  /** Space between letters in em (negative: tighter). Missing: none. */
+  tracking?: number;
+  /** Bottom margin as a share of frame height (when position is "bottom"). Missing: 0.16 upright, 0.08 landscape. */
+  bottomMargin?: number;
   position: "bottom" | "middle" | "top";
   textColor: string;
   accentColor: string;
@@ -77,6 +98,8 @@ export interface CaptionSettings {
   voiceEmphasis: boolean;
   /** The speaker's name above the caption where they start talking (when the speakers were told apart). */
   speakerNames?: boolean;
+  /** What a bleeped (censored) word looks like in the captions. Missing: stars. */
+  censor?: Censor;
   /** Missing in settings saved before there was a logo. */
   logo?: LogoSettings;
   /** No captions in the player or the video (a dub-only video, say); kept with the project. */
@@ -93,6 +116,12 @@ export interface CaptionSettings {
   photo?: boolean;
   /** The photo blurred and darker, so any text reads on it. */
   photoBlur?: boolean;
+  /** A still photo framed on this ground, the captions below it, instead of covering the frame. Missing: it covers it. */
+  photoFrame?: PhotoBackdrop;
+  /** The ground for photoFrame "solid" (#rrggbb). Missing: black. */
+  photoFrameColor?: string;
+  /** Max framed-photo box size as a share of the shorter side. Missing: automatic padding. */
+  photoFrameSize?: number;
   /** Settings the user changed by hand: switching preset keeps them. Missing before there was this. */
   overrides?: StyleKey[];
 }
@@ -116,16 +145,24 @@ export interface Preset {
   defaults: Omit<
     CaptionSettings,
     | "preset"
+    | "weight"
+    | "italic"
+    | "tracking"
+    | "bottomMargin"
     | "aura"
     | "auraStyle"
     | "voiceEmphasis"
     | "speakerNames"
+    | "censor"
     | "logo"
     | "hidden"
     | "kinetic"
     | "picture"
     | "photo"
     | "photoBlur"
+    | "photoFrame"
+    | "photoFrameColor"
+    | "photoFrameSize"
     | "overrides"
   >;
 }
@@ -352,16 +389,24 @@ export const settingsFor = (id: PresetId, prev?: CaptionSettings): CaptionSettin
   const overrides = prev?.overrides ?? [];
   return {
     preset: id,
+    weight: prev?.weight,
+    italic: prev?.italic,
+    tracking: prev?.tracking,
+    bottomMargin: prev?.bottomMargin,
     aura: prev?.aura ?? "cini",
     auraStyle: prev?.auraStyle ?? "aura",
     voiceEmphasis: prev?.voiceEmphasis ?? false,
     speakerNames: prev?.speakerNames ?? false,
+    censor: prev?.censor ?? "stars",
     logo: prev?.logo ?? DEFAULT_LOGO,
     hidden: prev?.hidden ?? false,
     kinetic: prev?.kinetic ?? DEFAULT_KINETIC,
     picture: prev?.picture ?? "video",
     photo: prev?.photo ?? false,
     photoBlur: prev?.photoBlur ?? false,
+    photoFrame: prev?.photoFrame,
+    photoFrameColor: prev?.photoFrameColor,
+    photoFrameSize: prev?.photoFrameSize,
     ...presetById(id).defaults,
     ...Object.fromEntries(overrides.map((k) => [k, prev![k]])),
     overrides,
@@ -374,7 +419,7 @@ export const withOverrides = (s: CaptionSettings, patch: Partial<CaptionSettings
   return { ...s, ...patch, overrides: [...new Set([...(s.overrides ?? []), ...touched])] };
 };
 
-export const DEFAULT_SETTINGS = settingsFor("karaoke");
+export const DEFAULT_SETTINGS = settingsFor("sade");
 
 export const TEXT_COLORS = ["#ffffff", "#ffd60a", "#16222b"];
 export const ACCENT_COLORS = ["#ffd60a", "#5ce1e6", "#7ed957", "#ff5a5f", "#2347c5"];

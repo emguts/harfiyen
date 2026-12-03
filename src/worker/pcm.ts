@@ -78,3 +78,26 @@ function concat(parts: Float32Array[]): Float32Array {
   }
   return out;
 }
+
+/**
+ * A file's whole audio decoded once (16 kHz mono, 16-bit to halve the memory), passed to the
+ * workers that need it instead of each decoding the file again. Backed by a SharedArrayBuffer
+ * when the page is cross-origin isolated, so posting it copies nothing.
+ */
+export type Pcm16 = Int16Array;
+
+/** 16 kHz mono audio as floats: `pcm` itself, or a 16-bit slice converted. */
+export function pcmFloat(pcm: Float32Array | Pcm16, from = 0, to = pcm.length): Float32Array {
+  if (pcm instanceof Float32Array) return pcm.subarray(from, to);
+  const out = new Float32Array(Math.max(0, to - from));
+  for (let i = 0; i < out.length; i++) out[i] = pcm[from + i] / 32768;
+  return out;
+}
+
+/** Writes `src` as 16-bit samples into `dst` from `at`. */
+export function writePcm16(dst: Pcm16, at: number, src: Float32Array) {
+  for (let i = 0; i < src.length; i++) {
+    const v = Math.round(src[i] * 32768);
+    dst[at + i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
+  }
+}

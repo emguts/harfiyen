@@ -43,11 +43,18 @@ export class SileroVad {
   }
 
   reset() {
+    this.state?.dispose?.();
     this.state = new this.ort.Tensor("float32", new Float32Array(2 * 128), [2, 1, 128]);
     this.input.fill(0);
     this.pendingLength = 0;
     this.speaking = false;
     this.speech = [];
+  }
+
+  async release(): Promise<void> {
+    this.state?.dispose?.();
+    this.sr?.dispose?.();
+    await this.session.release?.();
   }
 
   /** Seconds of audio classified so far. */
@@ -77,11 +84,19 @@ export class SileroVad {
     this.input.copyWithin(0, FRAME);
     this.input.set(this.pending, CONTEXT);
     const x = new this.ort.Tensor("float32", this.input.slice(), [1, CONTEXT + FRAME]);
-    const out = await this.session.run({ input: x, state: this.state, sr: this.sr });
-    this.state = out.stateN;
-    const p = (out.output.data as Float32Array)[0];
-    this.speaking = this.speaking ? p >= EXIT : p >= ENTER;
-    this.speech.push(this.speaking ? 1 : 0);
+    const prev = this.state;
+    let out: OrtWeb.InferenceSession.OnnxValueMapType | undefined;
+    try {
+      out = await this.session.run({ input: x, state: prev, sr: this.sr });
+      this.state = out.stateN;
+      prev.dispose?.();
+      const p = (out.output.data as Float32Array)[0];
+      this.speaking = this.speaking ? p >= EXIT : p >= ENTER;
+      this.speech.push(this.speaking ? 1 : 0);
+    } finally {
+      x.dispose?.();
+      out?.output?.dispose?.();
+    }
   }
 
   /**
