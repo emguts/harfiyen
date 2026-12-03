@@ -3,6 +3,7 @@ import type { TimeRange } from "../lib/useTranscriber";
 import type { Cue } from "../lib/cues";
 import { clock } from "../lib/format";
 import type { LiveMeter } from "../render/aura";
+import { quietNear } from "../lib/timelineEdit";
 import { PEAK_STEP } from "../worker/protocol";
 import { useTheme } from "../lib/theme";
 import {
@@ -404,7 +405,8 @@ export function Timeline({
           : "ew-resize";
   };
 
-  const dragTo = (clientX: number) => {
+  // A dragged edge settles on the quietest point near it, unless Alt is held.
+  const dragTo = (clientX: number, free: boolean) => {
     const d = drag.current!;
     const r = canvas.current!.getBoundingClientRect();
     if (d.mode === "move" && !d.moved && Math.abs(clientX - d.x0) < MOVE_PX) return;
@@ -413,9 +415,15 @@ export function Timeline({
     const { start, end } = d.from;
     let s = start;
     let e = end;
-    if (d.mode === "start") s = Math.max(0, Math.min(start + dt, end - MIN_CUE));
-    else if (d.mode === "end") e = Math.max(end + dt, start + MIN_CUE);
-    else {
+    // Not before the pointer has really moved: a click on an edge leaves the caption as it is.
+    const snap = !free && Math.abs(clientX - d.x0) >= MOVE_PX;
+    if (d.mode === "start") {
+      const at = snap ? quietNear(start + dt, peaks) : start + dt;
+      s = Math.max(0, Math.min(at, end - MIN_CUE));
+    } else if (d.mode === "end") {
+      const at = snap ? quietNear(end + dt, peaks) : end + dt;
+      e = Math.max(at, start + MIN_CUE);
+    } else {
       const k = Math.max(dt, -start);
       s = start + k;
       e = end + k;
@@ -470,7 +478,7 @@ export function Timeline({
         seekAt(e.clientX);
       }}
       onPointerMove={(e) => {
-        if (drag.current) dragTo(e.clientX);
+        if (drag.current) dragTo(e.clientX, e.altKey);
         else if (e.buttons === 1) seekAt(e.clientX);
         else setCursor(e.currentTarget, hitCue(e));
       }}
@@ -485,7 +493,7 @@ export function Timeline({
           }
           return;
         }
-        dragTo(e.clientX);
+        dragTo(e.clientX, e.altKey);
         endDrag();
         if (Math.abs(d.to.start - d.from.start) >= 0.01 || Math.abs(d.to.end - d.from.end) >= 0.01) {
           onCueTime?.(d.from, d.to);

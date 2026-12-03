@@ -70,6 +70,7 @@ import { useWordEdits } from "./lib/useWordEdits";
 import {
   effectiveOutput,
   loadOutput,
+  outputFps,
   resolutionOf,
   saveOutput,
   undecodable,
@@ -627,6 +628,7 @@ export function App() {
       codec: out.codec,
       bitrate: sourceInfo ? videoBitrate(out, sourceInfo) : null,
       encoder: resolution?.encoders[out.codec] ?? null,
+      fps: sourceInfo ? outputFps(out, sourceInfo) : null,
       size: resolution && { width: resolution.width, height: resolution.height },
       crop: framed?.crop ?? null,
       fit: framed && !framed.crop ? framed.placement : null,

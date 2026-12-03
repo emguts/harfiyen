@@ -6,6 +6,7 @@
 
 import type { Word } from "../src/engine";
 import { formatTime, moveSpan, offFrame, parseTime, retime, shiftAll, shiftSpan, snapToFrames, spanAt } from "../src/lib/timing";
+import { quietNear } from "../src/lib/timelineEdit";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = "") {
@@ -143,6 +144,15 @@ check(
     { text: "b", start: 3, end: 4, cue: true },
   ];
   check("taşı: boşlukta komşuya dokunmaz", moveSpan(free, 1, 1, -1)[0].end === 1);
+}
+
+// A dragged caption edge settles on the quietest point within 0.15 s (peaks every 0.1 s).
+{
+  const peaks = new Float32Array([0.9, 0.8, 0.2, 0.7, 0.1, 0.6, 0.6, 0.9]);
+  check("sessiz: en düşük tepeye yapışır", quietNear(0.35, peaks) === 0.4, String(quietNear(0.35, peaks)));
+  check("sessiz: 0,15 sn dışına bakmaz", quietNear(0.12, peaks) === 0.2, String(quietNear(0.12, peaks)));
+  check("sessiz: eşitlikte yakını seçer", Math.abs(quietNear(0.58, peaks) - 0.6) < 1e-9, String(quietNear(0.58, peaks)));
+  check("sessiz: tepe yoksa yerinde kalır", quietNear(5, peaks) === 5);
 }
 
 if (failed) {

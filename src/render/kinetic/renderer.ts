@@ -12,6 +12,7 @@ import { acquireStage3D, drawKnotScene, loadStage3D, releaseStage3D } from "./sc
 import { drawMaskeScene } from "./scenes/maske";
 import type { PhysicsScene } from "./scenes/physics";
 import { drawPosterScene } from "./scenes/poster";
+import { SatirScene } from "./scenes/satir";
 import { drawTunelScene } from "./scenes/tunel";
 import { kineticPaletteById, type KineticSettings, VEIL } from "./types";
 
@@ -31,6 +32,7 @@ export class KineticRenderer {
   private board: BoardScene | null = null;
   private physics: PhysicsScene | null = null;
   private camera: CameraScene | null = null;
+  private satir: SatirScene | null = null;
 
   /**
    * Settles once the active style's code is here. "fizik" (matter-js), "kamera" and "dugum" (WebGL2 stage) are
@@ -93,6 +95,9 @@ export class KineticRenderer {
       case "maske":
         this.groups = buildCues(words, { gap: 0.55, maxDuration: 3.2, maxChars: 38, maxWords: 5 });
         break;
+      case "satir":
+        this.satir = new SatirScene(words, W, H, lang);
+        break;
       case "tunel":
         this.groups = buildCues(words, { gap: 0.4, maxDuration: 1.6, maxChars: 18, maxWords: 1, minDuration: 0.38 });
         break;
@@ -150,6 +155,9 @@ export class KineticRenderer {
       case "maske":
         drawMaskeScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, t, punch);
         break;
+      case "satir":
+        this.satir?.draw(ctx, pal, k.font, k.backdrop, t);
+        break;
       case "tunel":
         drawTunelScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, this.outline, t, energy);
         break;
@@ -186,9 +194,11 @@ export class KineticRenderer {
     this.board?.destroy();
     this.physics?.destroy();
     this.camera?.destroy();
+    this.satir?.destroy();
     this.board = null;
     this.physics = null;
     this.camera = null;
+    this.satir = null;
     this.groups = [];
     if (this.holdsStage3D) {
       this.holdsStage3D = false;

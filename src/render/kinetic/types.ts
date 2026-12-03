@@ -8,7 +8,8 @@ export type KineticStyleId =
   | "poster"
   | "darbe"
   | "maske"
-  | "tunel";
+  | "tunel"
+  | "satir";
 export type KineticPaletteId = "gece" | "neon" | "krem" | "mercan" | "firuze";
 
 /**
@@ -92,6 +93,11 @@ export const KINETIC_STYLES: KineticStyleInfo[] = [
     id: "tunel",
     label: "Tünel",
     note: "Kelimeler uzaktan gelir, söylenirken ekranda durur, sonraki kelimeyle birlikte kameranın içinden geçip gider.",
+  },
+  {
+    id: "satir",
+    label: "Satır akışı",
+    note: "Şarkı sözü ekranı gibi: bütün satırlar alt alta akar, söylenen satır parlak ve net, ötekiler sönük ve uzaklaştıkça hafif bulanık.",
   },
 ];
 
