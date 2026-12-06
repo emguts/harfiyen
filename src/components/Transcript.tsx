@@ -8,6 +8,7 @@ import { CueRow, speakerOf } from "./transcript/CueRow";
 import { TranscriptToolbar } from "./transcript/TranscriptToolbar";
 import { useTranscriptSelection } from "./transcript/useTranscriptSelection";
 import { EmptyNote } from "./ui";
+import { T } from "../i18n";
 
 interface Props {
   words: Word[];
@@ -260,10 +261,10 @@ export function Transcript({
     return (
       <EmptyNote aria-live="polite">
         {waiting
-          ? "Model hazırlanıyor, bitince yazıya dökme başlayacak."
+          ? T.transcript.waitingModel
           : running
-            ? "Konuşma bekleniyor…"
-            : "Bu dosyada konuşma bulunamadı."}
+            ? T.transcript.waitingSpeech
+            : T.transcript.noSpeech}
       </EmptyNote>
     );
   }

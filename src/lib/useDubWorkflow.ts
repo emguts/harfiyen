@@ -4,9 +4,12 @@ import type { DecodeOptions, DecodingMethod, LangChoice, SpeechLang, Word } from
 import type { ModelId } from "../models";
 import { DEFAULT_KINETIC } from "../render/kinetic";
 import { dubMetrics } from "../tts/dub";
-import type { JumpCut } from "./cuts";
 import { isSpeechLang, transcriptLang } from "./lang";
 import { getDub, saveDub } from "./projectStore";
+import { labelWords, type Speakers } from "./speakers";
+import type { Frame, Template } from "./templates";
+import { voiceReferences } from "./voiceRefs";
+import type { Faces } from "../faces";
 import { readStorage, writeStorage } from "./storage";
 import type { Translation } from "./translation";
 import {
@@ -14,13 +17,17 @@ import {
   dubBySentence,
   dubKey,
   fitVoice,
+  isOwnVoice,
   MAX_ORIGINAL,
   sameVoice,
+  sameVoices,
   storedDub,
   textFromWords,
   useDubber,
   useDubPlayback,
+  voiceFor,
   wordsFromText,
+  type DubSource,
   type DubState,
   type Voice,
 } from "./useDubber";
@@ -29,6 +36,8 @@ import type { Job, TimeRange } from "./useTranscriber";
 import type { UndoEntry } from "./useUndoHistory";
 
 export type DoneDub = Extract<DubState, { status: "done" }>;
+
+const NO_VOICES: Voice[] = [];
 
 function loadVoice(): Voice {
   try {
@@ -66,14 +75,15 @@ export function useDubWorkflow({
   method,
   model,
   optionsFor,
-  forNewProject,
-  offJumpCut,
+  speakers,
+  startProject,
+  placeFrame,
+  setFaces,
   setNotice,
   setPendingHandle,
   setSettings,
   setCrop,
   resetTrim,
-  setJumpCut,
   setVideoLang,
   resetViewState,
   setSpoken,
@@ -97,14 +107,16 @@ export function useDubWorkflow({
   method: DecodingMethod;
   model: ModelId;
   optionsFor: (method: DecodingMethod, lang?: LangChoice, music?: boolean, vocals?: boolean) => DecodeOptions;
-  forNewProject: (s: CaptionSettings) => CaptionSettings;
-  offJumpCut: () => JumpCut;
+  speakers: Speakers | undefined;
+  /** A new project from a file or recording; returns the template whose frame it takes. */
+  startProject: () => Template | null;
+  placeFrame: (frame: Frame | null, file: File) => void;
+  setFaces: (f: Faces | null) => void;
   setNotice: (n: string | null) => void;
   setPendingHandle: (h: FileSystemFileHandle | null) => void;
   setSettings: React.Dispatch<React.SetStateAction<CaptionSettings>>;
   setCrop: (c: null) => void;
   resetTrim: (r?: TimeRange | null) => void;
-  setJumpCut: (j: JumpCut) => void;
   setVideoLang: (l: LangChoice) => void;
   resetViewState: () => void;
   setSpoken: (p: Pick<Job, "file" | "options" | "duration" | "elapsed" | "words" | "peaks" | "bands" | "loudness">) => void;
@@ -114,9 +126,11 @@ export function useDubWorkflow({
   resetBurn: () => void;
 }) {
   const [voice, setVoice] = useState<Voice>(loadVoice);
-  useEffect(() => {
-    writeStorage("harfiyen.voice", JSON.stringify(voice));
-  }, [voice]);
+  /** The voice the user picks is remembered; one brought back with a project's dub is not. */
+  const changeVoice = useCallback((v: Voice) => {
+    setVoice(v);
+    writeStorage("harfiyen.voice", JSON.stringify(v));
+  }, []);
 
   const sourceLang: string = job ? transcriptLang(job.options.lang, job.detectedLang) : voice.lang;
   const lang = translated && translation ? translation.lang : sourceLang;
@@ -150,7 +164,34 @@ export function useDubWorkflow({
 
   /** Where the dub must be over by: the trim's end, or the file's. */
   const dubEnd = trim?.end ?? fileDuration;
-  const dubWordsKey = useMemo(() => dubKey(dubWords), [dubWords]);
+  /**
+   * Per speaker, the voice they are dubbed in; empty while everyone is read in the one voice (the dub then reads
+   * as it always did, a caption line or a sentence at a time, whoever says it).
+   */
+  const speakerVoices = useMemo(() => {
+    if (textMode || !speakers?.voices || speakers.names.length < 2) return NO_VOICES;
+    const all = speakers.names.map((_, i) => voiceFor(voice, speakers.voices?.[i]));
+    return all.some((v) => !sameVoice(v, voice)) ? all : NO_VOICES;
+  }, [textMode, speakers, voice]);
+  /**
+   * Someone is read in their own voice (OWN_VOICE): only in a dub into another language than the file's, which
+   * the voice section offers alone.
+   */
+  const ownVoice =
+    !textMode && voice.lang !== sourceLang && (isOwnVoice(voice) || speakerVoices.some(isOwnVoice));
+  /** The dub's words carry who says them: for the speakers' voices of their own, or their own voices. */
+  const bySpeaker = speakerVoices.length > 0 || (ownVoice && (speakers?.names.length ?? 0) > 1);
+  /** Where the own voices are taken from: each speaker's longest stretch of speech in the file. */
+  const dubSource = useMemo<DubSource | undefined>(
+    () => (ownVoice && job?.file ? { file: job.file, refs: voiceReferences(words, speakers) } : undefined),
+    [ownVoice, job?.file, words, speakers],
+  );
+  /** The words the dub reads, carrying their speaker when needed. */
+  const dubRead = useMemo(
+    () => (bySpeaker ? labelWords(dubWords, speakers) : dubWords),
+    [bySpeaker, dubWords, speakers],
+  );
+  const dubWordsKey = useMemo(() => dubKey(dubRead), [dubRead]);
   const textEdited =
     isTts && voice.lang === sourceLang && customText.trim() !== textFromWords(words).trim();
   const dubStale =
@@ -158,6 +199,7 @@ export function useDubWorkflow({
     (!!dub &&
       (dub.key !== dubWordsKey ||
         !sameVoice(dub.voice, voice) ||
+        !sameVoices(dub.voices, speakerVoices) ||
         (!textMode && dub.end !== dubEnd)));
 
   const dubTimed =
@@ -209,7 +251,8 @@ export function useDubWorkflow({
             : j.translation?.lang === d.voice.lang
               ? j.translation.words
               : [];
-        restoreDub(d, read, dubBySentence(d.voice.lang, spoken));
+        // Read in the speakers' own voices: its words carried their speaker.
+        restoreDub(d, d.voices?.length ? labelWords(read, j.speakers) : read, dubBySentence(d.voice.lang, spoken));
       })
       .catch(() => {});
     return () => {
@@ -223,14 +266,14 @@ export function useDubWorkflow({
     method,
     model,
     optionsFor,
-    forNewProject,
-    offJumpCut,
+    startProject,
+    placeFrame,
+    setFaces,
     setNotice,
     setPendingHandle,
     setSettings,
     setCrop,
     resetTrim,
-    setJumpCut,
     setVideoLang,
     resetViewState,
     setSpoken,
@@ -245,14 +288,14 @@ export function useDubWorkflow({
     method,
     model,
     optionsFor,
-    forNewProject,
-    offJumpCut,
+    startProject,
+    placeFrame,
+    setFaces,
     setNotice,
     setPendingHandle,
     setSettings,
     setCrop,
     resetTrim,
-    setJumpCut,
     setVideoLang,
     resetViewState,
     setSpoken,
@@ -302,16 +345,15 @@ export function useDubWorkflow({
             d.setNotice(null);
             d.setPendingHandle(null);
             d.resetViewState();
-            d.setSettings((s) => {
-              const clean = d.forNewProject(s);
-              return {
-                ...clean,
-                kinetic: { ...(clean.kinetic ?? DEFAULT_KINETIC), on: true },
-              };
-            });
+            const template = d.startProject();
+            d.setSettings((s) => ({
+              ...s,
+              kinetic: { ...(s.kinetic ?? DEFAULT_KINETIC), on: true },
+            }));
             d.setCrop(null);
+            if (template?.frame) d.placeFrame(template.frame, file);
+            d.setFaces(null);
             d.resetTrim(null);
-            d.setJumpCut(d.offJumpCut());
             d.setVideoLang(langChoice);
             const id = d.load({
               file,
@@ -332,25 +374,67 @@ export function useDubWorkflow({
         return;
       }
       dubProject.current = currentProjectId;
-      dubber.dub(read, fileDuration, dubEnd, voice, dubBySentence(voice.lang, sourceLang));
+      dubber.dub(
+        bySpeaker ? labelWords(read, speakers) : read,
+        fileDuration,
+        dubEnd,
+        voice,
+        dubBySentence(voice.lang, sourceLang),
+        undefined,
+        speakerVoices,
+        dubSource,
+      );
     },
-    [textMode, isTts, voice, sourceLang, customText, words, job?.id, currentProjectId, dubber, fileDuration, dubEnd],
+    [
+      textMode,
+      isTts,
+      voice,
+      sourceLang,
+      customText,
+      words,
+      job?.id,
+      currentProjectId,
+      dubber,
+      fileDuration,
+      dubEnd,
+      bySpeaker,
+      speakers,
+      speakerVoices,
+      dubSource,
+    ],
   );
 
-  const listenDub = useCallback(() => {
-    dubber.listen(
-      dubWords,
-      voice,
-      dubBySentence(voice.lang, sourceLang),
-      textMode && (!isTts || voice.lang === sourceLang) ? customText : undefined,
-    );
-  }, [dubber, dubWords, voice, sourceLang, textMode, isTts, customText]);
+  /** A sample of the dub; `speaker`: in that speaker's voice. */
+  const listenDub = useCallback(
+    (speaker?: number) => {
+      if (speaker === undefined) {
+        dubber.listen(
+          bySpeaker ? labelWords(dubWords, speakers) : dubWords,
+          voice,
+          dubBySentence(voice.lang, sourceLang),
+          textMode && (!isTts || voice.lang === sourceLang) ? customText : undefined,
+          undefined,
+          dubSource,
+        );
+      } else {
+        dubber.listen(
+          labelWords(dubWords, speakers),
+          voiceFor(voice, speakers?.voices?.[speaker]),
+          dubBySentence(voice.lang, sourceLang),
+          undefined,
+          speaker,
+          dubSource,
+        );
+      }
+    },
+    [dubber, bySpeaker, dubWords, speakers, voice, sourceLang, textMode, isTts, customText, dubSource],
+  );
 
   return {
     sourceLang,
     lang,
     voice,
-    setVoice,
+    setVoice: changeVoice,
     customText,
     setCustomText,
     textRef,

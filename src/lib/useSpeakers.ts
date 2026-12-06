@@ -6,6 +6,7 @@ import { sharedPcm } from "./sharedPcm";
 import { fromLabels, type Speakers } from "./speakers";
 import { useIdleWorker } from "./useIdleWorker";
 import type { TimeRange } from "./useTranscriber";
+import { formatNumber, T } from "../i18n";
 
 /** Unload and terminate the idle diarization worker after 20s so its ONNX/WASM heap is reclaimed. */
 const IDLE_MS = 20_000;
@@ -20,12 +21,12 @@ export type SpeakersState =
 export function speakersProgress(s: SpeakersState): { label: string; value: number } | null {
   if (s.status === "download") {
     const value = s.loaded / (s.total || 1);
-    return { label: `Konuşmacı modeli indiriliyor %${Math.floor(value * 100)}`, value };
+    return { label: T.errors.speakerModelDownloading(Math.floor(value * 100)), value };
   }
   if (s.status === "running") {
     // Reading the audio is the first fifth or so of the work.
     const value = s.phase === "read" ? s.done * 0.2 : 0.2 + s.done * 0.8;
-    return { label: `${s.phase === "read" ? "Ses okunuyor" : "Sesler karşılaştırılıyor"} %${Math.floor(value * 100)}`, value };
+    return { label: `${s.phase === "read" ? T.errors.readingAudio : T.errors.comparingVoices} ${formatNumber(Math.floor(value * 100) / 100, { style: "percent" })}`, value };
   }
   return null;
 }
@@ -45,6 +46,7 @@ export function useSpeakers() {
 
   const { worker, jobId, ensure, post, armIdle } = useIdleWorker<FromSpeakers>({
     create: () => new Worker(new URL("../worker/speakers.worker.ts", import.meta.url), { type: "module" }),
+    locale: true,
     idleMs: IDLE_MS,
     unload: true,
     isBusy: () => !!pending.current,
@@ -85,7 +87,7 @@ export function useSpeakers() {
             } catch {
               if (m.jobId === jobId.current) {
                 pending.current = null;
-                setState({ status: "error", message: "Bu dosyanın sesi çözülemedi." });
+                setState({ status: "error", message: T.errors.undecodable });
                 armIdle();
               }
             }

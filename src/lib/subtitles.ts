@@ -1,4 +1,5 @@
 import type { Word } from "../engine";
+import { T } from "../i18n";
 
 /** Subtitle files that can be opened in place of a transcription. */
 export const SUBTITLE_EXTS = [".srt", ".vtt", ".ass", ".ssa", ".sbv", ".lrc", ".ttml", ".dfxp"];
@@ -69,7 +70,7 @@ function cuesToWords(raw: RawCue[]): Word[] {
     }
     if (tokens.length && end > start) cues.push({ start, end, tokens, br, pos });
   }
-  if (!cues.length) throw new Error("Bu dosyada okunabilir altyazı bulunamadı.");
+  if (!cues.length) throw new Error(T.errors.noSubtitles);
 
   cues.sort((a, b) => a.start - b.start);
   const words: Word[] = [];

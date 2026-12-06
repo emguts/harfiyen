@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Button } from "./ui";
+import { T } from "../i18n";
 
 /**
  * Catches an error thrown while rendering, so one broken part does not blank the whole page.
@@ -31,17 +32,17 @@ export class ErrorBoundary extends Component<{ children: ReactNode; whole?: bool
         }
       >
         <p className="m-0 font-medium text-fg-strong">
-          {whole ? "Bir şeyler ters gitti." : "Bu bölüm bir hata yüzünden gösterilemedi."}
+          {whole ? T.errors.crashedWhole : T.errors.crashedPart}
         </p>
         <p className="m-0 max-w-[46ch] text-fg-2">
-          Projen kaydedildi. Sayfayı yeniden yükleyince Projeler'den kaldığın yerden açabilirsin.
+          {T.errors.crashedSaved}
         </p>
         <p className="m-0 max-w-[60ch] font-mono text-[11px] break-words text-fg-3">{error.message}</p>
         <div className="flex gap-2">
           <Button variant="primary" onClick={() => location.reload()}>
-            Yeniden yükle
+            {T.errors.reload}
           </Button>
-          {!whole && <Button onClick={() => this.setState({ error: null })}>Tekrar dene</Button>}
+          {!whole && <Button onClick={() => this.setState({ error: null })}>{T.errors.retry}</Button>}
         </div>
       </div>
     );

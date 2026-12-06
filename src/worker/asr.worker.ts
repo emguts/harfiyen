@@ -24,6 +24,7 @@ import { WhisperEngine, type WhisperConfig } from "../whisper";
 import { DuyuEngine, type DuyuConfig } from "../duyu";
 import { VocalModel, type VocalSeparator, type VocalsConfig } from "../separate/vocals";
 import { PEAK_STEP, type AlignSpan, type ErrorCode, type FromWorker, type ProviderChoice, type ToWorker } from "./protocol";
+import { W } from "../i18n/worker";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -63,10 +64,10 @@ interface ProviderPick {
 async function pickProvider(choice: ProviderChoice): Promise<ProviderPick> {
   if (choice === "wasm") return { provider: "wasm", gpu: null, reason: null, f16: false };
   if (!("gpu" in navigator) || !navigator.gpu) {
-    return { provider: "wasm", gpu: null, reason: "Bu tarayıcı WebGPU desteklemiyor.", f16: false };
+    return { provider: "wasm", gpu: null, reason: W.noWebGpu, f16: false };
   }
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-  if (!adapter) return { provider: "wasm", gpu: null, reason: "WebGPU açık ama uygun bir GPU bulunamadı.", f16: false };
+  if (!adapter) return { provider: "wasm", gpu: null, reason: W.noGpuAdapter, f16: false };
   const info = adapter.info;
   const gpu = [info?.vendor, info?.architecture || info?.description].filter(Boolean).join(" ") || "GPU";
   return { provider: "webgpu", gpu, reason: null, f16: adapter.features.has("shader-f16") };
@@ -87,7 +88,7 @@ function wasmThreads(provider: EncoderProvider, searchOnCpu: boolean) {
 
 async function readConfig<T>(m: ModelInfo): Promise<T> {
   const { data } = await fetchManifest<T>(modelFileUrl(m, "model.json"));
-  if (!data) throw new JobError("model", "model.json bulunamadı. Önce `npm run models` çalıştırılmalı.");
+  if (!data) throw new JobError("model", W.noModelJson);
   return data;
 }
 
@@ -142,7 +143,7 @@ async function createOnProvider<T>(pick: ProviderPick, create: () => Promise<T>)
   } catch (e) {
     if (pick.provider !== "webgpu") throw e;
     console.warn("WebGPU session failed", e);
-    throw new JobError("gpu", "WebGPU oturumu açılamadı.");
+    throw new JobError("gpu", W.gpuSession);
   }
 }
 
@@ -191,10 +192,10 @@ async function loadWhisper(m: ModelInfo, pick: ProviderPick): Promise<SpeechEngi
   if (pick.provider !== "webgpu") {
     throw new JobError(
       "model",
-      pick.reason ? `${m.name} ekran kartı gerektirir. ${pick.reason}` : `${m.name} işlemcide (WASM) çalışmaz, ekran kartı gerekir.`,
+      W.needsGpu(m.name, pick.reason),
     );
   }
-  if (m.needsF16 && !pick.f16) throw new JobError("model", `Bu ekran kartı ${m.name} için gereken 16 bit hesaplamayı (shader-f16) desteklemiyor.`);
+  if (m.needsF16 && !pick.f16) throw new JobError("model", W.noF16(m.name));
   const config = await readConfig<WhisperConfig>(m);
   const { batch, wasmIdx } = makeBatch(m, m.files, config.files);
   // Load runtime + small vocab first, then stream each heavy ONNX file directly into session creation.
@@ -294,7 +295,7 @@ function getPunctuator(id: number): Promise<Formatter> {
   }
   punctPromise ??= (async () => {
     const { data: cfg } = await fetchManifest<FormatterConfig>(packFileUrl(PUNCT_PACK, PUNCT_PACK.manifest));
-    if (!cfg) throw new Error("Noktalama modeli bulunamadı. `npm run models` çalıştırılmalı.");
+    if (!cfg) throw new Error(W.noPunctModel);
     const [model, vocab] = await fetchAll(
       PUNCT_PACK.files.map((f) => ({ url: packFileUrl(PUNCT_PACK, f), size: cfg.files[f] })),
       (done, total) => post({ type: "punct-progress", id, phase: "download", done, total }),
@@ -350,10 +351,10 @@ function getVocals(): Promise<VocalModel> {
     // Shares the runtime the recognizer set up; only Whisper on the GPU hears songs.
     const engine = await getEngine();
     if (!(engine instanceof WhisperEngine) || engine.provider !== "webgpu") {
-      throw new JobError("model", "Vokal ayırma yalnızca Whisper ile, ekran kartında çalışır.");
+      throw new JobError("model", W.vocalsNeedWhisper);
     }
     const { data: cfg } = await fetchManifest<VocalsConfig>(packFileUrl(VOCALS_PACK, VOCALS_PACK.manifest));
-    if (!cfg) throw new JobError("model", "Vokal ayırma modeli bulunamadı. `npm run models -- --vocals-only` çalıştırılmalı.");
+    if (!cfg) throw new JobError("model", W.noVocalsModel);
     const [bytes] = await fetchAll(
       VOCALS_PACK.files.map((f) => ({ url: packFileUrl(VOCALS_PACK, f), size: cfg.files[f] })),
       (loaded, total, fromCache) => post({ type: "vocals-progress", loaded, total, fromCache }),
@@ -365,7 +366,7 @@ function getVocals(): Promise<VocalModel> {
       return model;
     } catch (e) {
       console.warn("vocal separation session failed", e);
-      throw new JobError("model", "Vokal ayırma modeli ekran kartında açılamadı.");
+      throw new JobError("model", W.vocalsGpu);
     }
   })().catch((e) => {
     // The job or alignment that asked reports it.
@@ -471,7 +472,7 @@ class Job {
         // memory); the page can retry on the CPU.
         if (!this.onGpu) throw e;
         console.warn("WebGPU decode failed", e);
-        throw new JobError("gpu", "Ekran kartı (WebGPU) yazıya dökme sırasında hata verdi.");
+        throw new JobError("gpu", W.gpuFailedTranscribing);
       }
       this.maybePost();
     }
@@ -583,10 +584,10 @@ async function transcribeFile(job: Job, file: File, endAt?: number) {
     try {
       track = await input.getPrimaryAudioTrack();
     } catch {
-      throw new JobError("decode-unsupported", "Dosya biçimi tanınmadı.");
+      throw new JobError("decode-unsupported", W.unknownFormat);
     }
-    if (!track) throw new JobError("no-audio", "Bu dosyada ses kanalı yok.");
-    if (!(await track.canDecode())) throw new JobError("decode-unsupported", `Sesin kodlaması (${track.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
+    if (!track) throw new JobError("no-audio", W.noAudioTrack);
+    if (!(await track.canDecode())) throw new JobError("decode-unsupported", W.audioCodec(track.codec ?? W.unknownCodec));
 
     post({ type: "meta", jobId: job.id, duration: await track.computeDuration() });
     job.setSampleRate(track.sampleRate);
@@ -623,10 +624,10 @@ async function alignAudio(id: number, file: File, lang: string, spans: AlignSpan
   try {
     const engine = await getEngine();
     if (!(engine instanceof WhisperEngine)) {
-      throw new Error("Sesle ince ayar yalnızca Whisper ile çalışır; model olarak Whisper'ı seç.");
+      throw new Error(W.alignNeedsWhisper);
     }
     const track = await input.getPrimaryAudioTrack();
-    if (!track) throw new Error("Bu dosyada ses kanalı yok.");
+    if (!track) throw new Error(W.noAudioTrack);
     const sink = new AudioSampleSink(track);
     const out: ({ start: number; end: number }[] | null)[] = [];
     post({ type: "align-progress", id, done: 0, total: spans.length });

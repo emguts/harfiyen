@@ -15,6 +15,8 @@ import { ProjectName, ProjectsMenu } from "../ProjectsMenu";
 import { ProviderMenu, type ProviderProps } from "../ProviderMenu";
 import { lazyNamed } from "../LazyPanel";
 import { TbLabel, toolbarButton } from "../ui";
+import type { SettingsSection } from "../Settings";
+import { T } from "../../i18n";
 
 // Fetched when first needed: the menu once a file is open, the settings once they are opened.
 const ExportMenu = lazyNamed(() => import("../ExportMenu"), "ExportMenu");
@@ -39,7 +41,9 @@ export function AppHeader({
   providerProps,
   stars,
   settingsOpen,
+  settingsAt,
   onSettingsOpen,
+  busy,
 }: {
   picker: RefObject<HTMLInputElement | null>;
   pickFile: () => void;
@@ -76,7 +80,11 @@ export function AppHeader({
   providerProps: ProviderProps;
   stars: number | null;
   settingsOpen: boolean;
+  /** The section Settings opens at; undefined: where it was left. */
+  settingsAt?: SettingsSection;
   onSettingsOpen: (open: boolean) => void;
+  /** Work going on that a change of language would interrupt. */
+  busy: boolean;
 }) {
   // Kept once opened, so the dialog closes as it did and keeps its section.
   const [settingsUsed, setSettingsUsed] = useState(settingsOpen);
@@ -118,12 +126,12 @@ export function AppHeader({
           href="https://github.com/ozcancelik/harfiyen/blob/main/CHANGELOG.md"
           target="_blank"
           rel="noopener noreferrer"
-          title="Bu sürümde neler var"
+          title={T.shell.whatsNew}
         >
           v{__APP_VERSION__}
         </a>
-        <button className={toolbarButton({ compact: true })} onClick={pickFile} title="Dosya aç">
-          <IconOpen /> <TbLabel>Dosya aç</TbLabel>
+        <button className={toolbarButton({ compact: true })} onClick={pickFile} title={T.shell.openFile}>
+          <IconOpen /> <TbLabel>{T.shell.openFile}</TbLabel>
         </button>
         <ProjectsMenu
           projects={saved}
@@ -165,17 +173,17 @@ export function AppHeader({
         <button
           className={`${toolbarButton({ compact: true })} max-[480px]:hidden`}
           onClick={() => onSettingsOpen(true)}
-          title="Ayarlar"
+          title={T.common.settings}
         >
-          <IconSettings /> <TbLabel>Ayarlar</TbLabel>
+          <IconSettings /> <TbLabel>{T.common.settings}</TbLabel>
         </button>
         <a
           className={`${toolbarButton({ compact: true })} max-[480px]:hidden`}
           href="https://github.com/ozcancelik/harfiyen"
           target="_blank"
           rel="noopener noreferrer"
-          title="GitHub'da yıldızla"
-          aria-label="GitHub'da yıldızla"
+          title={T.shell.star}
+          aria-label={T.shell.star}
         >
           <IconGitHub />{" "}
           {stars !== null ? (
@@ -195,7 +203,7 @@ export function AppHeader({
       </header>
       {settingsUsed && (
         <Suspense fallback={null}>
-          <Settings open={settingsOpen} onClose={() => onSettingsOpen(false)} />
+          <Settings open={settingsOpen} at={settingsAt} onClose={() => onSettingsOpen(false)} busy={busy} />
         </Suspense>
       )}
     </>

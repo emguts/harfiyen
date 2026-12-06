@@ -1,8 +1,9 @@
-// Speaker diarization & management tools: tell_speakers, rename_speaker, assign_speaker, merge_speakers.
+// Speaker diarization & management tools: tell_speakers, rename_speaker, assign_speaker, merge_speakers, find_faces.
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { assign, merge, rename } from "../../../src/lib/speakers";
+import { describeFaces, findFaces, keepFaces } from "../faces";
 import { tellSpeakers } from "../pipeline";
 import * as store from "../transcript";
 import { Background, fail, heavy, preview, render, text, type Extra } from "./common";
@@ -22,6 +23,24 @@ export function registerSpeakerTools(server: McpServer) {
         t.speakers = await tellSpeakers(t, a.speakers, report);
         store.save(t);
         return `${t.speakers.names.length} konuşmacı bulundu.\n${preview(render(t, "lines", "transcript"))}`;
+      }),
+  );
+
+  server.registerTool(
+    "find_faces",
+    {
+      title: "Yüzleri bul",
+      description:
+        "Videodaki yüzleri bulur ve zaman içinde takip eder (uygulamadaki \"Yüzleri bul\" ile aynı model ve kod: YuNet, saniyede 5 bakış). Her yüzün ağzının ne kadar oynadığı da ölçülür; konuşmacılar ayrıldıysa (tell_speakers) hangi yüzün kimin olduğu buradan tahmin edilir. Sonuç transkriptte saklanır ve export_project ile projeye geçer. render_captions bunları kullanır: follow_speaker ile dar kadraj konuşanı takip eder, altyazı yüzlerden uzak durur. render_captions gerekirse yüzleri kendisi de bulur; bu araç önceden bakmak ya da yeniden bulmak içindir.",
+      inputSchema: { id: z.string(), background: Background },
+    },
+    (a, extra) =>
+      heavy("find_faces", extra as unknown as Extra, a.background, async (report) => {
+        const t = store.load(a.id);
+        const faces = await findFaces(t, report);
+        keepFaces(t, faces);
+        store.save(t);
+        return describeFaces(t, faces);
       }),
   );
 

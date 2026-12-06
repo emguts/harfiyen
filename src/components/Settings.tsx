@@ -3,24 +3,35 @@ import { About } from "./About";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { IconClose } from "./icons";
 import { ModelSettings } from "./ModelSettings";
+import { MyTemplatesSettings } from "./Templates";
+import { MyWordsSettings } from "./Vocabulary";
 import { IconButton } from "./ui";
+import { T } from "../i18n";
 
 // The settings window: sections on the left, the chosen one on the right.
 // Sections mount lazily on first visit and stay mounted once visited so an
 // in-flight model download keeps going when closed or switching sections.
 
-type SectionId = "models" | "appearance" | "about";
+export type SettingsSection = "models" | "appearance" | "templates" | "words" | "about";
+type SectionId = SettingsSection;
 
 const SECTIONS: { id: SectionId; label: string }[] = [
-  { id: "models", label: "Modeller" },
-  { id: "appearance", label: "Görünüm" },
-  { id: "about", label: "Hakkında" },
+  { id: "models", label: T.settings.models },
+  { id: "appearance", label: T.settings.appearance },
+  { id: "templates", label: T.settings.templates },
+  { id: "words", label: T.settings.words },
+  { id: "about", label: T.settings.about },
 ];
 
-export function Settings({ open, onClose }: { open: boolean; onClose: () => void }) {
+/** `at`: the section to show when it opens; the last one shown otherwise. */
+export function Settings({ open, at, onClose, busy }: { open: boolean; at?: SettingsSection; onClose: () => void; busy: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [section, setSection] = useState<SectionId>("models");
   const [visited, setVisited] = useState<Set<SectionId>>(() => (open ? new Set([section]) : new Set()));
+
+  useEffect(() => {
+    if (open && at) setSection(at);
+  }, [open, at]);
 
   useEffect(() => {
     const d = dialog.current;
@@ -37,26 +48,26 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
   return (
     <dialog
       ref={dialog}
-      aria-label="Ayarlar"
+      aria-label={T.common.settings}
       onClose={onClose}
       // A click on the backdrop lands on the dialog itself.
       onClick={(e) => e.target === e.currentTarget && onClose()}
       className="m-auto h-[min(640px,calc(100dvh-32px))] w-[min(780px,calc(100vw-32px))] overflow-hidden rounded-xl border border-line bg-pane p-0 text-fg shadow-[0_24px_64px_var(--shadow-pop)] backdrop:bg-black/55 backdrop:backdrop-blur-[2px] open:flex open:flex-col"
     >
       <div className="flex items-center justify-between border-b border-line-soft px-4 py-3">
-        <h2 className="m-0 text-[14px] font-semibold tracking-[-0.015em]">Ayarlar</h2>
-        <IconButton onClick={onClose} title="Kapat" aria-label="Kapat">
+        <h2 className="m-0 text-[14px] font-semibold tracking-[-0.015em]">{T.common.settings}</h2>
+        <IconButton onClick={onClose} title={T.common.close} aria-label={T.common.close}>
           <IconClose size={14} />
         </IconButton>
       </div>
       <div className="grid min-h-0 flex-1 grid-cols-[168px_minmax(0,1fr)] max-[600px]:grid-cols-1 max-[600px]:grid-rows-[auto_minmax(0,1fr)]">
-        <nav className="flex flex-col gap-0.5 border-r border-line-soft p-2 max-[600px]:flex-row max-[600px]:border-r-0 max-[600px]:border-b">
+        <nav className="flex flex-col gap-0.5 border-r border-line-soft p-2 max-[600px]:flex-row max-[600px]:overflow-x-auto max-[600px]:border-r-0 max-[600px]:border-b">
           {SECTIONS.map((s) => (
             <button
               key={s.id}
               aria-current={s.id === section ? "page" : undefined}
               onClick={() => setSection(s.id)}
-              className={`rounded-ui-sm border-0 px-2.5 py-1.5 text-left text-[12.5px] transition-colors duration-120 ${
+              className={`flex-none rounded-ui-sm border-0 px-2.5 py-1.5 text-left text-[12.5px] whitespace-nowrap transition-colors duration-120 ${
                 s.id === section ? "bg-cini-wash text-fg" : "bg-transparent text-fg-2 hover:bg-raised hover:text-fg"
               }`}
             >
@@ -72,7 +83,11 @@ export function Settings({ open, onClose }: { open: boolean; onClose: () => void
                 {s.id === "models" ? (
                   <ModelSettings active={open && section === "models"} />
                 ) : s.id === "appearance" ? (
-                  <AppearanceSettings />
+                  <AppearanceSettings busy={busy} />
+                ) : s.id === "templates" ? (
+                  <MyTemplatesSettings />
+                ) : s.id === "words" ? (
+                  <MyWordsSettings />
                 ) : (
                   <About />
                 )}

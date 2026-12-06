@@ -24,6 +24,8 @@ export default tseslint.config(
       "public/**",
       "build/**",
       ".cache/**",
+      // A local Python environment (scripts/requirements.txt), not part of the app.
+      ".venv/**",
       "src/tts/antalia-mini/**",
     ],
   },

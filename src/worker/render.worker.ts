@@ -55,6 +55,9 @@ import { backdropFor, DEFAULT_KINETIC, disposeStage3D, KineticRenderer } from ".
 import type { LogoLayer } from "../render/logoLayer";
 import { DUB_RATE, dubAt, type DubMix } from "../tts/dub";
 import { clearRenders, openSink, type Sink } from "./sink";
+import { W } from "../i18n/worker";
+import type { Faces } from "../faces";
+import { placementAt, type Follow } from "../faces/reframe";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -83,6 +86,8 @@ export type ToRender =
       lang: string;
       /** The speakers' names to show over the captions; null not to. */
       speakers: string[] | null;
+      /** The faces on the frame (faces/avoid.ts: facesOnFrame) to keep the captions off; missing or null not to. */
+      faces?: Faces | null;
       dub: DubMix | null;
       /** The user's logo, a copy of the player's (transferred). */
       logo: LogoLayer | null;
@@ -128,6 +133,8 @@ export interface Encode {
   crop: { left: number; top: number; width: number; height: number } | null;
   /** The whole picture fitted into a frame of another shape (`size` is the frame); null fills the frame. */
   fit: Placement | null;
+  /** The crop moving to whoever speaks (faces/reframe.ts): then `crop` gives only the frame's size. Missing: still. */
+  follow?: Follow | null;
   /** The part of the file to write, in seconds; null for all of it. */
   trim: { start: number; end: number } | null;
   /** Stretches taken out of it (jump cut), sorted, in file seconds; null for none. */
@@ -311,9 +318,10 @@ async function textLayer(
   lang: string,
   speakers: string[] | null,
   picture: "video" | "blur" | null,
+  faces: Faces | null = null,
 ) {
   const k = settings.kinetic?.on ? { ...settings.kinetic, backdrop: backdropFor(settings.kinetic, picture) } : null;
-  if (!k) return { captions: new CaptionRenderer(words, settings, width, height, loudness, lang, speakers), kinetic: null };
+  if (!k) return { captions: new CaptionRenderer(words, settings, width, height, loudness, lang, speakers, faces), kinetic: null };
   await loadCaptionFont(k.font, self.fonts);
   const kinetic = new KineticRenderer(words, k, width, height, loudness, lang, speakers);
   // Some styles fetch their scene's code first; the first frame written must already have it.
@@ -340,8 +348,9 @@ async function overlayLayer(
   speakers: string[] | null,
   picture: "video" | "blur" | null,
   extras?: BurnExtras,
+  faces: Faces | null = null,
 ): Promise<OverlayHandle> {
-  const { captions, kinetic } = await textLayer(words, settings, width, height, loudness, lang, speakers, picture);
+  const { captions, kinetic } = await textLayer(words, settings, width, height, loudness, lang, speakers, picture, faces);
   const secondary =
     !kinetic && !settings.hidden && extras?.secondary?.words.length
       ? new CaptionRenderer(
@@ -484,6 +493,7 @@ async function burn(
   loudness: Float32Array,
   lang: string,
   speakers: string[] | null,
+  faces: Faces | null,
   dub: DubMix | null,
   logo: LogoLayer | null,
   photo: ImageBitmap | null,
@@ -508,24 +518,26 @@ async function burn(
       delegated = true;
       return await burnAudio(jobId, input, words, settings, bands, loudness, lang, speakers, dub, logo, photo, photoVideo, encode, sink, handle, started, extras);
     }
-    if (!(await track.canDecode())) throw new Error(`Videonun kodlaması (${track.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
+    if (!(await track.canDecode())) throw new Error(W.videoCodec(track.codec ?? W.unknownCodec));
 
     // Rotation is baked into the frames (allowRotationMetadata: false below),
     // so the canvas uses the displayed size (or the crop's), or the chosen smaller one
     // (mediabunny rotates, crops and resizes the frames before process). Encoders want even dimensions.
     const { crop, fit } = encode;
+    // A crop that moves is drawn by the compositor from the whole picture, decoded at its own size.
+    const follow = encode.follow ?? null;
     const width = encode.size?.width ?? crop?.width ?? track.displayWidth & ~1;
     const height = encode.size?.height ?? crop?.height ?? track.displayHeight & ~1;
     // A fitted picture is decoded at the size it takes up in the frame.
     const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
-    const pictureW = fit ? even(fit.dst.w * width) : width;
-    const pictureH = fit ? even(fit.dst.h * height) : height;
+    const pictureW = fit ? even(fit.dst.w * width) : follow ? track.displayWidth & ~1 : width;
+    const pictureH = fit ? even(fit.dst.h * height) : follow ? track.displayHeight & ~1 : height;
     canvas = new OffscreenCanvas(width, height);
     compositor = await createCompositor(canvas);
     compositor.setPlacement(fit);
     compositor.setLogo(logo);
     const picture = shownPicture(settings, true);
-    overlay = await overlayLayer(words, settings, width, height, loudness, lang, speakers, picture, extras);
+    overlay = await overlayLayer(words, settings, width, height, loudness, lang, speakers, picture, extras, faces);
     const drawOverlay = overlay.draw;
     compositor.setBlur(picture === "blur");
 
@@ -541,11 +553,14 @@ async function burn(
         const at = kept ? toFile(outTime, kept) : t0 + outTime;
         const sampleSink = new VideoSampleSink(track);
         const sample = await sampleSink.getSample(at);
-        if (!sample) throw new Error("Ön izleme karesi çözülemedi.");
+        if (!sample) throw new Error(W.noPreviewFrame);
         try {
           const rawFrame = sample.toVideoFrame();
           try {
-            if (crop) {
+            if (follow) {
+              compositor.setPlacement(placementAt(follow, at));
+              compositor.render(rawFrame, drawOverlay(at, levelsAt(bands, at)));
+            } else if (crop) {
               const c = new OffscreenCanvas(pictureW, pictureH);
               try {
                 c.getContext("2d")!.drawImage(rawFrame, crop.left, crop.top, crop.width, crop.height, 0, 0, pictureW, pictureH);
@@ -595,7 +610,7 @@ async function burn(
         bitrate: quality(encode),
         forceTranscode: true,
         allowRotationMetadata: false,
-        ...(crop && { crop }),
+        ...(crop && !follow && { crop }),
         hardwareAcceleration: acceleration(encode),
         // Raised, every output frame comes through process with its own time, so the text is drawn for each.
         ...(encode.fps && { frameRate: encode.fps }),
@@ -609,6 +624,7 @@ async function burn(
           if (kept && !isKept(at, kept)) return null;
           const frame = sample.toVideoFrame();
           try {
+            if (follow) activeCompositor.setPlacement(placementAt(follow, at));
             activeCompositor.render(frame, drawOverlay(at, levelsAt(bands, at)));
           } finally {
             frame.close();
@@ -639,7 +655,7 @@ async function burn(
     });
     if (!conversion.isValid) {
       const why = conversion.discardedTracks.map((d) => d.reason).join(", ");
-      throw new Error(`Bu video dönüştürülemiyor (${why}).`);
+      throw new Error(W.cannotConvert(why));
     }
     conversion.onProgress = (progress) => {
       const sec = (performance.now() - started) / 1000;
@@ -755,13 +771,13 @@ async function burnAudio(
   let bgVideo: Awaited<ReturnType<typeof openBgVideo>> = null;
   try {
     const audio = await input.getPrimaryAudioTrack();
-    if (!audio) throw new Error("Bu dosyada ses yok.");
-    if (!(await audio.canDecode())) throw new Error(`Sesin kodlaması (${audio.codec ?? "bilinmiyor"}) bu tarayıcıda çözülemiyor.`);
+    if (!audio) throw new Error(W.noAudioTrack);
+    if (!(await audio.canDecode())) throw new Error(W.audioCodec(audio.codec ?? W.unknownCodec));
     const codec = await getFirstEncodableAudioCodec(["aac", "opus"], {
       numberOfChannels: audio.numberOfChannels,
       sampleRate: audio.sampleRate,
     });
-    if (!codec && !extras?.previewAt) throw new Error("Bu tarayıcı MP4 için ses kodlayamıyor (AAC veya Opus gerekli).");
+    if (!codec && !extras?.previewAt) throw new Error(W.noAudioEncoder);
 
     const { width, height } = encode.size ?? AUDIO_VIDEO;
     const fps = encode.fps ?? AUDIO_VIDEO.fps;
@@ -948,6 +964,7 @@ self.onmessage = (ev: MessageEvent<ToRender>) => {
         m.loudness,
         m.lang,
         m.speakers,
+        m.faces ?? null,
         m.dub,
         m.logo,
         m.photo,

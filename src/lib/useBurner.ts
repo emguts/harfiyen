@@ -6,6 +6,8 @@ import type { LogoLayer } from "../render/logoLayer";
 import type { DubMix } from "../tts/dub";
 import type { Encode, FromRender, ToRender } from "../worker/render.worker";
 import { useIdleWorker } from "./useIdleWorker";
+import { T } from "../i18n";
+import type { Faces } from "../faces";
 
 /** Terminate the idle render worker after 20s so WebGPU/encoder/WASM buffers are reclaimed. */
 const IDLE_MS = 20_000;
@@ -28,7 +30,7 @@ async function pickFile(name: string): Promise<FileSystemFileHandle | null | und
   const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker;
   if (!picker) return null;
   try {
-    return await picker({ suggestedName: name, types: [{ description: "MP4 video", accept: { "video/mp4": [".mp4"] } }] });
+    return await picker({ suggestedName: name, types: [{ description: T.errors.mp4Video, accept: { "video/mp4": [".mp4"] } }] });
   } catch (e) {
     // Cancelled; any other refusal (an embedding page, say) falls back to the private disk.
     return e instanceof DOMException && e.name === "AbortError" ? undefined : null;
@@ -69,6 +71,7 @@ export function useBurner() {
 
   const { jobId, ensure, post, armIdle, clearIdle } = useIdleWorker<FromRender>({
     create: () => new Worker(new URL("../worker/render.worker.ts", import.meta.url), { type: "module" }),
+    locale: true,
     idleMs: IDLE_MS,
     isBusy: () => busy.current,
     onMessage: (m) => {
@@ -142,6 +145,8 @@ export function useBurner() {
       /** The user's background video file when the background media is a video. */
       photoVideo: Blob | null,
       name: string,
+      /** The faces on the frame (faces/avoid.ts: facesOnFrame) to keep the captions off; null not to. */
+      faces: Faces | null = null,
     ) => {
       clearIdle();
       // The dialog must open straight from the click, before anything else waits.
@@ -178,6 +183,7 @@ export function useBurner() {
           loudness,
           lang,
           speakers,
+          faces,
           dub,
           logo: ownLogo,
           photo: ownPhoto,
@@ -191,7 +197,7 @@ export function useBurner() {
         ownPhoto?.close();
         if (id === jobId.current) {
           busy.current = false;
-          setState({ status: "error", message: e instanceof Error ? e.message : "Dışa aktarma başlatılamadı." });
+          setState({ status: "error", message: e instanceof Error ? e.message : T.errors.exportNotStarted });
           armIdle();
         }
       }

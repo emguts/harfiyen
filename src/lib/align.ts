@@ -10,6 +10,7 @@
 
 import type { Word } from "../engine";
 import { buildCues, importedCues, READING_RULES, type Cue } from "./cues";
+import { T } from "../i18n";
 
 /** Cost of a text word with no transcribed word, and of a transcribed word with no text word. */
 const GAP_TEXT = 0.5;
@@ -273,7 +274,7 @@ export function textUnits(text: string, lines: boolean): string[][] {
 function parse(text: string, lines: boolean): Parsed {
   const ls = textLines(text);
   const words = ls.flat();
-  if (!words.length) throw new Error("Yapıştırılan metinde kelime bulunamadı.");
+  if (!words.length) throw new Error(T.errors.noWordsPasted);
   const firsts = new Set<number>();
   if (lines) ls.reduce((at, l) => (firsts.add(at), at + l.length), 0);
   // Without lines, unheard words keep to their sentence instead.
@@ -433,7 +434,7 @@ function clampStretchedWords(p: Parsed, out: Word[], anchored: boolean[], warnin
       line: g + 1,
       start: origStart,
       end: origEnd,
-      message: `Satır ${g + 1} ("${out[i].text}") ${dur.toFixed(1)} sn uzadığı için ${CLAMP_STRETCHED_SEC.toFixed(1)} sn ile sınırlandı.`,
+      message: T.alignWarn.stretched(g + 1, out[i].text, dur.toFixed(1), CLAMP_STRETCHED_SEC.toFixed(1)),
     });
   }
 }
@@ -495,7 +496,7 @@ function breakIntraGroupJumps(p: Parsed, out: Word[], anchored: boolean[], warni
         line: g + 1,
         start: jumpStart,
         end: jumpEnd,
-        message: `Satır ${g + 1} içinde ${maxGap.toFixed(1)} sn'lik kopuk eşleşme düzeltildi.`,
+        message: T.alignWarn.brokenMatch(g + 1, maxGap.toFixed(1)),
       });
     }
   }
@@ -520,7 +521,7 @@ function repairCues(out: Word[], warnings: AlignWarning[], allowLastExtend = tru
           line: r + 1,
           start: origStart,
           end: origEnd,
-          message: `Satır ${r + 1} ("${out[i].text}") ${dur.toFixed(1)} sn uzadığı için ${CLAMP_STRETCHED_SEC.toFixed(1)} sn ile sınırlandı.`,
+          message: T.alignWarn.stretched(r + 1, out[i].text, dur.toFixed(1), CLAMP_STRETCHED_SEC.toFixed(1)),
         });
       }
     }
@@ -638,8 +639,8 @@ function repairCues(out: Word[], warnings: AlignWarning[], allowLastExtend = tru
         start: newStart,
         end: newEnd,
         message: hadZero
-          ? `Satır ${lo === hi ? lo + 1 : `${lo + 1}–${hi + 1}`} sıfır/çökmüş süreden boşluğa genişletildi.`
-          : `Kısa satır ${lo === hi ? lo + 1 : `${lo + 1}–${hi + 1}`} (${origDurs[0].toFixed(2)} sn) komşu boşluğa uzatıldı.`,
+          ? T.alignWarn.zeroRepaired(lo === hi ? `${lo + 1}` : `${lo + 1}–${hi + 1}`)
+          : T.alignWarn.shortRepaired(lo === hi ? `${lo + 1}` : `${lo + 1}–${hi + 1}`, origDurs[0].toFixed(2)),
       });
     } else if (origDurs.some((d) => d < ZERO_CUE_SEC)) {
       warnings.push({
@@ -647,7 +648,7 @@ function repairCues(out: Word[], warnings: AlignWarning[], allowLastExtend = tru
         line: lo + 1,
         start: curStart,
         end: curEnd,
-        message: `Satır ${lo === hi ? lo + 1 : `${lo + 1}–${hi + 1}`} 0.0 sn olarak kaldı (çevresinde boşluk yok); sesi kontrol edin.`,
+        message: T.alignWarn.zeroLeft(lo === hi ? `${lo + 1}` : `${lo + 1}–${hi + 1}`),
       });
     }
     r = hi + 1;
@@ -668,26 +669,26 @@ export function diagnoseCues(words: Word[], anchored?: boolean[]): AlignWarning[
         line: r + 1,
         start,
         end,
-        message: `Satır ${r + 1} sıfır süreli (${(end - start).toFixed(2)} sn); sesi kontrol edin.`,
+        message: T.alignWarn.zeroLength(r + 1, (end - start).toFixed(2)),
       });
     }
     if (r + 1 < ranges.length) {
       const nextStart = words[ranges[r + 1].first].start;
       const gap = nextStart - end;
       if (gap > LARGE_GAP_WARN_SEC) {
-        const hasMiss =
+        const hasMiss = !!(
           anchored &&
           (Array.from({ length: last - first + 1 }, (_, k) => first + k).some((i) => !anchored[i]) ||
             Array.from(
               { length: ranges[r + 1].last - ranges[r + 1].first + 1 },
               (_, k) => ranges[r + 1].first + k,
-            ).some((i) => !anchored[i]));
+            ).some((i) => !anchored[i])));
         warnings.push({
           kind: "large_gap",
           line: r + 1,
           start: end,
           end: nextStart,
-          message: `Satır ${r + 1}→${r + 2} arasında ${gap.toFixed(1)} sn büyük boşluk var${hasMiss ? " (eşleşmeyen kelimeler mevcut)" : ""}; ses/vokal atlanmış olabilir.`,
+          message: T.alignWarn.largeGap(r + 1, r + 2, gap.toFixed(1), hasMiss),
         });
       }
     }
@@ -707,7 +708,7 @@ export function alignText(heard: Word[], text: string, { lines }: { lines: boole
     out,
     anchored,
   );
-  if (!anchored.some(Boolean)) throw new Error("Metin dökümle eşleşmedi; doğru dosya ve dil mi?");
+  if (!anchored.some(Boolean)) throw new Error(T.errors.noMatch);
   clampStretchedWords(p, out, anchored, warnings);
   breakIntraGroupJumps(p, out, anchored, warnings);
   fill(out, p, heard[0]?.start ?? 0);
@@ -735,12 +736,10 @@ export function placeByLines(
 ): Word[] {
   const cues = existingCues(existing);
   const lineWords = textLines(text);
-  if (!lineWords.length) throw new Error("Yerleştirilecek metin boş.");
-  if (!cues.length) throw new Error("Mevcut dökümde yerleştirilecek satır yok.");
+  if (!lineWords.length) throw new Error(T.alignWarn.emptyText);
+  if (!cues.length) throw new Error(T.alignWarn.noLines);
   if (lineWords.length !== cues.length) {
-    throw new Error(
-      `Satır sayısı uyuşmuyor: mevcut ${cues.length} satır, yapıştırılan ${lineWords.length} satır.`,
-    );
+    throw new Error(T.alignWarn.lineCount(cues.length, lineWords.length));
   }
   const out: Word[] = [];
   for (let i = 0; i < cues.length; i++) {
@@ -781,7 +780,7 @@ export function placeByLines(
  */
 export function tapAlign(heard: Word[], text: string, taps: number[], { lines }: { lines: boolean }): TextTiming {
   const p = parse(text, lines);
-  if (!taps.length) throw new Error("Hiç işaret konmadı.");
+  if (!taps.length) throw new Error(T.errors.noTaps);
   const out = blank(p);
   const anchored = p.words.map(() => false);
   const members: number[][] = [];

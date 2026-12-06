@@ -5,6 +5,7 @@ import { isMtLang } from "../engine/languages";
 import { mtRoute } from "../models";
 import { placeTranslation, sourceKey, splitSentences, type Translation, type TranslationLang } from "./translation";
 import { useIdleWorker } from "./useIdleWorker";
+import { T } from "../i18n";
 
 /** Unload and terminate the idle translation worker after 20s so its ONNX/WASM heap is reclaimed. */
 const IDLE_MS = 20_000;
@@ -19,12 +20,12 @@ export type TranslateState =
 export function translateProgress(s: TranslateState): { label: string; value: number } | null {
   if (s.status === "download") {
     const value = s.loaded / (s.total || 1);
-    return { label: `Çeviri modeli indiriliyor %${Math.floor(value * 100)}`, value };
+    return { label: T.errors.mtDownloading(Math.floor(value * 100)), value };
   }
   if (s.status === "running") {
     return s.done
-      ? { label: `Çevriliyor ${s.done} / ${s.total}`, value: s.done / s.total }
-      : { label: "Çeviri modeli hazırlanıyor", value: 0 };
+      ? { label: T.errors.translating(s.done, s.total), value: s.done / s.total }
+      : { label: T.errors.mtPreparing, value: 0 };
   }
   return null;
 }
@@ -40,6 +41,7 @@ export function useTranslator() {
 
   const { jobId, ensure, post, armIdle } = useIdleWorker<FromMt>({
     create: () => new Worker(new URL("../worker/mt.worker.ts", import.meta.url), { type: "module" }),
+    locale: true,
     idleMs: IDLE_MS,
     unload: true,
     isBusy: () => !!pending.current,

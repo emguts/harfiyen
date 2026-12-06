@@ -3,6 +3,7 @@ import type { Word } from "../engine";
 import { clock } from "../lib/format";
 import { pairLines, type LinePair } from "../lib/translation";
 import { IconEdit } from "./icons";
+import { T } from "../i18n";
 
 interface Props {
   source: Word[];
@@ -60,7 +61,7 @@ function CellEditor({ initial, onDone }: { initial: string; onDone: (text: strin
       className="-my-[3px] block w-full resize-none overflow-hidden rounded-ui-sm border border-cini bg-bg px-1.5 py-0.5 text-[14.5px] leading-[1.6] font-[560] text-fg outline-none [font-family:inherit]"
       value={value}
       spellCheck
-      aria-label="Satırı düzenle"
+      aria-label={T.transcript.editLine}
       onChange={(e) => setValue(e.target.value.replace(/\n/g, " "))}
       onBlur={() => onDone(value)}
       onKeyDown={(e) => {
@@ -112,8 +113,8 @@ function Cell({
         <button
           className="absolute top-0.5 right-0 flex size-5 items-center justify-center rounded-ui-sm border-0 bg-transparent text-fg-3 opacity-0 transition-opacity group-hover/cell:opacity-100 hover:text-fg focus-visible:opacity-100"
           onClick={() => setEditing(true)}
-          title="Düzenle"
-          aria-label="Satırı düzenle"
+          title={T.transcript.editTip}
+          aria-label={T.transcript.editLine}
         >
           <IconEdit size={13} />
         </button>
@@ -164,7 +165,7 @@ const Row = memo(function Row({
       <Cell
         text={targetText}
         editable={!!onEditTarget}
-        placeholder="Çeviri yok"
+        placeholder={T.shell.noTranslation}
         onSave={(v) => onEditTarget?.(first, count, v, { start: line.start, end: line.end })}
       />
     </li>

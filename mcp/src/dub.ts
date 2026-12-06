@@ -9,10 +9,10 @@ import { dirname, join } from "node:path";
 import type { Word } from "../../src/engine";
 import { isMtLang, MT_LANGS } from "../../src/engine/languages";
 import { buildCues, cueText, importedCues, READING_RULES } from "../../src/lib/cues";
-import { langName } from "../../src/lib/lang";
+import { langName } from "./lang";
 import { splitSentences } from "../../src/lib/translation";
 import { dubSlice, type DubClip } from "../../src/tts/dub";
-import { RATE, speaker, VOICE_INFO, type Speaker, type Voice } from "./voices";
+import { keepsPitch, RATE, speaker, VOICE_INFO, type SpeakContext, type Speaker, type Voice } from "./voices";
 import { throwIfCancelled } from "./jobs";
 import type { Progress } from "./pipeline";
 
@@ -39,6 +39,9 @@ const MAX_SPEED = 1.35;
 const MAX_SPEED_SUPERTONIC = 1.15;
 /** How much earlier than its line a Supertonic line may start, into the silence before it. */
 const LEAD_SUPERTONIC = 0.4;
+/** Chatterbox is stretched, not asked to hurry: past about 1.3 the stretching starts to be heard. */
+const MAX_SPEED_CHATTERBOX = 1.3;
+const LEAD_CHATTERBOX = 0.3;
 /** How far back from the end lines may be read faster to fit the last one in. */
 const TAIL = 20;
 /** Silence kept between two lines when the first one runs late. */
@@ -99,15 +102,16 @@ export function assertDubLang(lang: string, model?: Voice["model"]): void {
 }
 
 /** At RATE; `speed` above 1 speaks faster. The pitch shift leaves the length as it would be without it. */
-export async function speak(sp: Speaker, text: string, voice: Voice, speed = 1) {
+export async function speak(sp: Speaker, text: string, voice: Voice, speed = 1, ctx?: SpeakContext) {
   assertDubLang(voice.lang, voice.model);
-  const ratio = voice.model === "supertonic" ? 1 : 2 ** (voice.pitch / 12);
-  return trimSilence(resample(await sp.speak(text, speed / ratio, voice), (ratio * sp.rate) / RATE));
+  const ratio = keepsPitch(voice.model) ? 1 : 2 ** (voice.pitch / 12);
+  return trimSilence(resample(await sp.speak(text, speed / ratio, voice, ctx), (ratio * sp.rate) / RATE));
 }
 
 /**
  * `end`: where the dub must be over by (the video's end, or the trim's); 0 for standalone text.
  * `voice`: one voice for every line, or the voice of each line by its number (one per speaker).
+ * `ctx`: who says each line and where their own voice comes from (Chatterbox).
  */
 export async function placeLines(
   lines: DubLine[],
@@ -116,6 +120,7 @@ export async function placeLines(
   voice: Voice | ((line: number) => Voice),
   progress: Progress,
   minStart = 0,
+  ctx?: (line: number) => SpeakContext,
 ): Promise<{ clips: DubClip[]; overflow: DubOverflow | null }> {
   const voiceOf = typeof voice === "function" ? voice : () => voice;
   if (typeof voice === "function") {
@@ -130,8 +135,13 @@ export async function placeLines(
   // What a line is read with: its model (each loaded once), and the speed limits that model allows.
   const reader = async (line: number) => {
     const v = voiceOf(line);
-    const st = v.model === "supertonic";
-    return { v, sp: await speaker(v.model), maxSpeed: st ? MAX_SPEED_SUPERTONIC : MAX_SPEED, lead: st ? LEAD_SUPERTONIC : 0 };
+    const limits =
+      v.model === "supertonic"
+        ? { maxSpeed: MAX_SPEED_SUPERTONIC, lead: LEAD_SUPERTONIC }
+        : v.model === "chatterbox"
+          ? { maxSpeed: MAX_SPEED_CHATTERBOX, lead: LEAD_CHATTERBOX }
+          : { maxSpeed: MAX_SPEED, lead: 0 };
+    return { v, sp: await speaker(v.model), c: ctx?.(line), ...limits };
   };
   const clips: DubClip[] = [];
   /** Per clip: its line, and its length at the model's own pace and how much faster it was read. */
@@ -143,8 +153,8 @@ export async function placeLines(
     throwIfCancelled();
     progress(i / lines.length, `seslendiriliyor ${i + 1}/${lines.length}`);
     const line = lines[i];
-    const { v: voice, sp, maxSpeed, lead } = await reader(i);
-    let audio = await speak(sp, line.text, voice);
+    const { v: voice, sp, c, maxSpeed, lead } = await reader(i);
+    let audio = await speak(sp, line.text, voice, 1, c);
     const seconds = audio.length / RATE;
     if (!timed) {
       if (!audio.length) continue;
@@ -162,7 +172,7 @@ export async function placeLines(
     if (seconds > room && room > 0) {
       throwIfCancelled();
       speed = Math.min(maxSpeed, seconds / room);
-      audio = await speak(sp, line.text, voice, speed);
+      audio = await speak(sp, line.text, voice, speed, c);
     }
     if (!audio.length) continue;
     clips.push({ line: i, start, audio });
@@ -193,9 +203,9 @@ export async function placeLines(
       throwIfCancelled();
       const m = made[k];
       if (lines[m.line].start < end - TAIL) break;
-      const { v: voice, sp, maxSpeed } = await reader(m.line);
+      const { v: voice, sp, c, maxSpeed } = await reader(m.line);
       if (m.speed >= maxSpeed) continue;
-      const audio = await speak(sp, lines[m.line].text, voice, maxSpeed);
+      const audio = await speak(sp, lines[m.line].text, voice, maxSpeed, c);
       if (!audio.length) continue;
       clips[k].audio = audio;
       m.speed = maxSpeed;

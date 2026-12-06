@@ -21,9 +21,12 @@ import {
 } from "./projectStore";
 import type { Crop } from "./crop";
 import type { JumpCut } from "./cuts";
+import type { Faces } from "../faces";
+import type { Term } from "./vocabulary";
 import type { Job, TimeRange } from "./useTranscriber";
+import { T } from "../i18n";
 
-const LIVE_NAME = "Canlı kayıt";
+const LIVE_NAME = T.app2.liveRecording;
 
 /** Something to save: a finished (or stopped) transcript, or a file waiting to be transcribed. */
 const saveable = (j: Job | null): j is Job =>
@@ -33,8 +36,8 @@ const saveable = (j: Job | null): j is Job =>
 export function saveErrorMessage(e: unknown): string {
   const name = e instanceof DOMException || e instanceof Error ? e.name : "";
   if (name === "QuotaExceededError")
-    return "Proje kaydedilemedi: tarayıcının depolama alanı dolu. Eski projeleri silip yer aç ya da projeyi dosya olarak dışa aktar.";
-  return "Proje kaydedilemedi: bu tarayıcı projeleri saklamıyor olabilir (gizli pencere?). Projeyi dosya olarak dışa aktararak koruyabilirsin.";
+    return T.errors.saveQuota;
+  return T.errors.saveBlocked;
 }
 
 /** Saves the current job as a project as it changes, and opens saved ones. */
@@ -44,6 +47,8 @@ export function useProjects(
   crop: Crop | null,
   trim: TimeRange | null,
   jumpCut: JumpCut | null,
+  faces: Faces | null,
+  terms: Term[],
 ) {
   const [projects, setProjects] = useState<Project[]>([]);
   /** Why the last save failed; null once one succeeds. */
@@ -186,6 +191,8 @@ export function useProjects(
       crop: crop ?? undefined,
       trim: trim ?? undefined,
       jumpCut: jumpCut ?? undefined,
+      faces: faces ?? undefined,
+      terms: terms.length ? terms : undefined,
     });
     const project = p;
     const file = job.file;
@@ -218,7 +225,7 @@ export function useProjects(
       pendingSave.current = null;
       pending?.run();
     }, 400);
-  }, [job, settings, crop, trim, jumpCut, writeMedia, remember, flushPendingSave, cancelPendingSave, evictExcept]);
+  }, [job, settings, crop, trim, jumpCut, faces, terms, writeMedia, remember, flushPendingSave, cancelPendingSave, evictExcept]);
 
   /** A picked or dropped file came with a handle: keep it instead of a copy. */
   const noteHandle = useCallback((file: File, handle: FileSystemFileHandle) => {

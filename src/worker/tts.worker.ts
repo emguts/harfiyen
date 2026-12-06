@@ -1,27 +1,36 @@
 /// <reference lib="webworker" />
-// Dubbing: reads every line aloud with EMA Lightning, Antalia Mini, Ahenk Cep or Supertonic 3 and places it at the line's start time. A line that
+// Dubbing: reads every line aloud with EMA Lightning, Antalia Mini, Ahenk Cep, Supertonic 3 or Chatterbox and places it at the line's start time. A line that
 // does not fit before the next one is spoken faster, up to MAX_SPEED; past that it runs over and the next line
 // starts late. The voice's pitch is moved by synthesising at a matching speed and resampling, so it does not change
 // how long a line takes. Supertonic speaks at 44.1 kHz; its lines are brought to 48 kHz in the same resampling.
 // Supertonic swallows the end of a line when pushed much past its own pace, so it is sped up less, may start a
-// little before its line instead, and keeps its pitch.
+// little before its line instead, and keeps its pitch. Chatterbox cannot be asked for a pace at all: its line is
+// made once at its own and then time-stretched (stretch.ts), and it keeps its pitch, the speaker's own or a
+// ready-made voice's. Its own-voice readings take each speaker's voice from a stretch of their speech in the file.
 //
 // Nothing is heard past `end` (the video's end, or the trim's): when the last line runs over it, it and the lines
 // before it move earlier into the pauses between them; with no pause left, the lines of the last seconds are read
 // faster, as far as the model allows, from the last back. What still runs over is reported, so a line can be
 // shortened.
 
-import type { MtLang } from "../engine/languages";
+import { CHATTERBOX_VOICES, isOwnVoice, keepsPitch, type DubLang, type Voice, type VoiceModel } from "../tts/voice";
+import { AudioSampleSink } from "mediabunny";
+import { openInput } from "../lib/mediaFormats";
 import * as ort from "onnxruntime-web/webgpu";
 import ortWasmUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.wasm?url";
 import ortMjsUrl from "onnxruntime-web/ort-wasm-simd-threaded.asyncify.mjs?url";
 import { packFileUrl, VOICE_PACKS } from "../models";
 import { Ahenk, type AhenkManifest } from "../tts/ahenk";
+import { Chatterbox, MAX_REFERENCE, type ChatterboxManifest, type ChatterboxVoice } from "../tts/chatterbox";
 import type { DubClip } from "../tts/dub";
 import { Ema, loadNormalizer, RATE, type EmaMeta } from "../tts/ema";
 import { Mini, type MiniManifest } from "../tts/mini";
+import { stretch } from "../tts/stretch";
 import { Supertonic, type SupertonicManifest } from "../tts/supertonic";
 import { createBatchFetcher, fetchManifest } from "./modelStore";
+import { readPcm } from "./pcm";
+import { referenceScore } from "../lib/voiceRefs";
+import { W } from "../i18n/worker";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -29,24 +38,23 @@ export interface DubLine {
   start: number;
   end: number;
   text: string;
+  /** Read in this voice instead of the dub's: another speaker's. */
+  voice?: Voice;
+  /** Who says it, when the speakers were told apart: whose own voice reads it (OWN_VOICE). */
+  speaker?: number;
 }
 
-/** The text-to-speech models; Supertonic is the only one that reads a language other than Turkish. */
-export type VoiceModel = "ema" | "mini" | "ahenk" | "supertonic";
-
-/** The language the dub is read in: the transcript's, or its translation. */
-export type DubLang = MtLang;
-
-export interface Voice {
-  lang: DubLang;
-  model: VoiceModel;
-  /** One of Supertonic's voices (M1–M5, F1–F5); the other models have one voice each. */
-  style: string;
-  /** Semitones; below 0 is deeper. */
-  pitch: number;
-  /** The same seed gives the same reading. */
-  seed: number;
+/** Where a speaker's own voice is taken from (OWN_VOICE): their speech in the file. */
+export interface DubSource {
+  file: File;
+  /**
+   * Per speaker (-1: lines nobody was told to say), stretches of the file where only they speak, the longest
+   * first; the cleanest of them is used.
+   */
+  refs: { speaker: number; start: number; end: number }[];
 }
+
+export type { DubLang, Voice, VoiceModel };
 
 /** The last line heard runs past the end by `seconds`, even moved and sped up; it starts at `start` in the media. */
 export interface DubOverflow {
@@ -56,8 +64,8 @@ export interface DubOverflow {
 
 export type ToTts =
   /** `end`: where the dub must be over by, at the latest. */
-  | { type: "dub"; jobId: number; lines: DubLine[]; duration: number; end: number; voice: Voice }
-  | { type: "preview"; jobId: number; text: string; voice: Voice }
+  | { type: "dub"; jobId: number; lines: DubLine[]; duration: number; end: number; voice: Voice; source?: DubSource }
+  | { type: "preview"; jobId: number; text: string; voice: Voice; speaker?: number; source?: DubSource }
   | { type: "cancel"; jobId: number }
   | { type: "unload" };
 
@@ -77,6 +85,9 @@ const MAX_SPEED = 1.35;
 const MAX_SPEED_SUPERTONIC = 1.15;
 /** How much earlier than its line a Supertonic line may start, into the silence before it. */
 const LEAD_SUPERTONIC = 0.4;
+/** Chatterbox is stretched, not asked to hurry: past about 1.3 the stretching starts to be heard. */
+const MAX_SPEED_CHATTERBOX = 1.3;
+const LEAD_CHATTERBOX = 0.3;
 /** How far back from the end lines may be read faster to fit the last one in. */
 const TAIL = 20;
 /** Silence kept between two lines when the first one runs late. */
@@ -92,7 +103,8 @@ let queue: Promise<void> = Promise.resolve();
 interface Speaker {
   /** Samples per second of what speak() returns. */
   rate: number;
-  speak(text: string, speed: number, voice: Voice): Promise<Float32Array>;
+  /** `who`: the speaker saying it, for a voice taken from them. */
+  speak(text: string, speed: number, voice: Voice, who?: number): Promise<Float32Array>;
   release(): Promise<void>;
 }
 
@@ -103,18 +115,114 @@ const turkish = (m: { speak(text: string, speed?: number, seed?: number): Promis
   release: () => m.release(),
 });
 
-/** Only the active voice model stays loaded; switching releases the previous one. */
-let activeModel: VoiceModel | null = null;
-let activeSpeaker: Promise<Speaker> | null = null;
+/**
+ * The loaded voice models. Only those the job at hand needs stay loaded (keepOnly): a dub with a voice per
+ * speaker may need more than one at once.
+ */
+const speakers = new Map<VoiceModel, Promise<Speaker>>();
 /** WebGPU adapter, or null for the CPU; set with the runtime, once, before the first session. */
 let adapter: GPUAdapter | null | undefined;
 let usedWebGpu = false;
+
+// ---- Chatterbox: its voices and its readings ----
+
+/** Where the speakers' own voices come from in the job at hand; null outside a translated dub of a file. */
+let source: DubSource | null = null;
+/** The voices made so far, by what they were made from (a ready-made voice, or a stretch of a file). */
+const chatterVoices = new Map<string, Promise<ChatterboxVoice>>();
+/**
+ * Lines read so far at their own pace, so one that needs to go faster is stretched rather than read again (which
+ * would take as long and come out differently). The latest few: a line is re-read right after, or at the end.
+ */
+const readings = new Map<string, Float32Array>();
+const READINGS_KEPT = 48;
+
+/** The stretches of the file `who`'s own voice may be taken from: theirs, else those for anyone. */
+function referencesOf(who: number | undefined) {
+  const refs = source?.refs ?? [];
+  const own = refs.filter((r) => r.speaker === who);
+  if (own.length) return own;
+  const any = refs.filter((r) => r.speaker === -1);
+  return any.length ? any : refs.slice(0, 1);
+}
+
+/** `start`..`end` of `file`, mono at `rate`; null when the browser cannot decode it here. */
+async function readReference(file: File, start: number, end: number, rate: number): Promise<Float32Array | null> {
+  const input = openInput(file);
+  try {
+    const track = await input.getPrimaryAudioTrack();
+    if (!track || !(await track.canDecode())) return null;
+    return await readPcm(new AudioSampleSink(track), track.sampleRate, start, Math.min(end, start + MAX_REFERENCE), rate);
+  } catch (e) {
+    console.warn("Could not read the speaker's voice from the file", e);
+    return null;
+  } finally {
+    input.dispose();
+  }
+}
+
+/**
+ * The voice to read `who`'s line in: their own from the file (OWN_VOICE), else a ready-made one; and a key that
+ * names what it was made from.
+ */
+function chatterVoice(cb: Chatterbox, voice: Voice, who: number | undefined): { key: string; voice: Promise<ChatterboxVoice> } {
+  const refs = isOwnVoice(voice) && source ? referencesOf(who) : [];
+  const preset = (CHATTERBOX_VOICES as readonly string[]).includes(voice.style) ? voice.style : CHATTERBOX_VOICES[0];
+  const file = source?.file;
+  const key =
+    refs.length && file
+      ? `own:${file.name}:${file.size}:${file.lastModified}:${refs.map((r) => `${r.start}-${r.end}`).join(",")}`
+      : `preset:${preset}`;
+  let v = chatterVoices.get(key);
+  if (!v) {
+    v = (async () => {
+      let own: Float32Array | null = null;
+      let best = -Infinity;
+      for (const r of file ? refs : []) {
+        const x = await readReference(file!, r.start, r.end, cb.rate);
+        const score = x ? referenceScore(x, cb.rate) : -Infinity;
+        if (x && score > best) {
+          best = score;
+          own = x;
+        }
+      }
+      // A file the worker cannot decode reads in a ready-made voice rather than not at all.
+      return cb.encode(own?.length ? own : cb.preset(preset));
+    })();
+    chatterVoices.set(key, v);
+    v.catch(() => chatterVoices.delete(key));
+  }
+  return { key, voice: v };
+}
+
+function chatterbox(cb: Chatterbox): Speaker {
+  return {
+    rate: cb.rate,
+    async speak(text, speed, voice, who) {
+      const v = chatterVoice(cb, voice, who);
+      const key = `${v.key}|${voice.lang}|${voice.seed}|${text}`;
+      let natural = readings.get(key);
+      if (!natural) {
+        natural = await cb.speak(text, voice.lang, await v.voice, voice.seed);
+        readings.set(key, natural);
+        if (readings.size > READINGS_KEPT) readings.delete(readings.keys().next().value!);
+      }
+      return stretch(natural, speed, cb.rate);
+    },
+    async release() {
+      // The voices and readings belong to these sessions.
+      chatterVoices.clear();
+      readings.clear();
+      await cb.release();
+    },
+  };
+}
 
 async function load(jobId: number, model: VoiceModel): Promise<Speaker> {
   const pack = VOICE_PACKS[model];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- each engine casts it to its own manifest type
   const { data: meta } = await fetchManifest<Record<string, any>>(packFileUrl(pack, pack.manifest));
-  if (!meta) throw new Error("Seslendirme modeli bulunamadı. Önce `npm run models` çalıştırılmalı.");
+  if (!meta) throw new Error(W.noTtsModel);
   const names = pack.files;
   const needRuntime = adapter === undefined;
   const reqs = [
@@ -132,6 +240,21 @@ async function load(jobId: number, model: VoiceModel): Promise<Speaker> {
     ort.env.wasm.numThreads =
       adapter || !self.crossOriginIsolated ? 1 : Math.max(1, Math.min(4, Math.ceil((navigator.hardwareConcurrency || 2) / 2)));
     ort.env.logLevel = "error";
+  }
+
+  if (model === "chatterbox") {
+    // Its language model keeps its cache on the GPU between steps, in 16-bit floats; on the CPU it would take
+    // many times as long as the dub itself.
+    if (!adapter) throw new Error(W.needsGpu(pack.name ?? model, null));
+    if (!adapter.features.has("shader-f16")) throw new Error(W.noF16(pack.name ?? model));
+    const files: Uint8Array[] = [];
+    for (let i = 0; i < names.length; i++) files.push(await batch.get(i));
+    const byName = new Map(names.map((n, i) => [n, files[i]] as const));
+    usedWebGpu = true;
+    const speaker = chatterbox(await Chatterbox.load(ort, meta as ChatterboxManifest, byName));
+    batch.finish();
+    ort.env.wasm.wasmBinary = undefined;
+    return speaker;
   }
 
   // Note: for WebGPU fallback to CPU, if WebGPU fails mid-create we re-read from cache/disk rather than holding all raw buffers in RAM.
@@ -182,25 +305,25 @@ async function load(jobId: number, model: VoiceModel): Promise<Speaker> {
   return speaker;
 }
 
-/** Keeps only the active voice loaded; switching releases the previous voice's ONNX sessions. */
-async function getSpeaker(jobId: number, model: VoiceModel): Promise<Speaker> {
-  if (activeModel === model && activeSpeaker) return activeSpeaker;
-  if (activeSpeaker) {
-    const prev = activeSpeaker;
-    activeSpeaker = null;
-    activeModel = null;
-    await prev.then((s) => s.release()).catch(() => {});
-  }
-  activeModel = model;
+/** The model, loaded once and kept until keepOnly or unloadAll lets it go. */
+function getSpeaker(jobId: number, model: VoiceModel): Promise<Speaker> {
+  const had = speakers.get(model);
+  if (had) return had;
   const p = load(jobId, model);
-  activeSpeaker = p;
+  speakers.set(model, p);
   p.catch(() => {
-    if (activeSpeaker === p) {
-      activeSpeaker = null;
-      activeModel = null;
-    }
+    if (speakers.get(model) === p) speakers.delete(model);
   });
   return p;
+}
+
+/** Releases every loaded model but `models`, so a switch frees the previous voice's ONNX sessions. */
+async function keepOnly(models: VoiceModel[]) {
+  for (const [model, p] of [...speakers]) {
+    if (models.includes(model)) continue;
+    speakers.delete(model);
+    await p.then((s) => s.release()).catch(() => {});
+  }
 }
 
 /** Plays `x` `ratio` times faster by linear interpolation: higher and shorter above 1. */
@@ -247,18 +370,34 @@ function trimSilence(x: Float32Array): Float32Array {
   return y;
 }
 
-/** At RATE; `speed` above 1 speaks faster. The pitch shift leaves the length as it would be without it. */
-async function speak(speaker: Speaker, text: string, voice: Voice, speed = 1) {
-  const ratio = voice.model === "supertonic" ? 1 : 2 ** (voice.pitch / 12);
-  return trimSilence(resample(await speaker.speak(text, speed / ratio, voice), (ratio * speaker.rate) / RATE));
+/**
+ * At RATE; `speed` above 1 speaks faster; `who` says it. The pitch shift leaves the length as it would be without
+ * it.
+ */
+async function speak(speaker: Speaker, text: string, voice: Voice, speed = 1, who?: number) {
+  const ratio = keepsPitch(voice.model) ? 1 : 2 ** (voice.pitch / 12);
+  return trimSilence(resample(await speaker.speak(text, speed / ratio, voice, who), (ratio * speaker.rate) / RATE));
+}
+
+/** How far a model's line may be sped up, and how much earlier than its line it may start. */
+function leeway(model: VoiceModel) {
+  if (model === "supertonic") return { maxSpeed: MAX_SPEED_SUPERTONIC, lead: LEAD_SUPERTONIC };
+  if (model === "chatterbox") return { maxSpeed: MAX_SPEED_CHATTERBOX, lead: LEAD_CHATTERBOX };
+  return { maxSpeed: MAX_SPEED, lead: 0 };
 }
 
 async function dub(jobId: number, lines: DubLine[], duration: number, end: number, voice: Voice) {
   const started = performance.now();
-  const speaker = await getSpeaker(jobId, voice.model);
-  const st = voice.model === "supertonic";
-  const maxSpeed = st ? MAX_SPEED_SUPERTONIC : MAX_SPEED;
-  const lead = st ? LEAD_SUPERTONIC : 0;
+  // Every model the dub needs is ready before the first line, so a second speaker's download does not stall it
+  // halfway.
+  const models = [...new Set([voice.model, ...lines.map((l) => l.voice?.model ?? voice.model)])];
+  await keepOnly(models);
+  for (const m of models) await getSpeaker(jobId, m);
+  /** The voice a line is read in, its model, and how far that model may be sped up or start early. */
+  const readerOf = async (line: DubLine) => {
+    const v = line.voice ?? voice;
+    return { voice: v, speaker: await getSpeaker(jobId, v.model), ...leeway(v.model) };
+  };
   const clips: DubClip[] = [];
   /** Per clip: its line, and its length at the model's own pace and how much faster it was read. */
   const made: { line: number; natural: number; speed: number }[] = [];
@@ -269,7 +408,8 @@ async function dub(jobId: number, lines: DubLine[], duration: number, end: numbe
     if (cancelled.has(jobId)) return post({ type: "cancelled", jobId });
     post({ type: "progress", jobId, done: i, total: lines.length });
     const line = lines[i];
-    let audio = await speak(speaker, line.text, voice);
+    const { voice: v, speaker, maxSpeed, lead } = await readerOf(line);
+    let audio = await speak(speaker, line.text, v, 1, line.speaker);
     const seconds = audio.length / RATE;
     if (!timed) {
       if (!audio.length) continue;
@@ -286,7 +426,7 @@ async function dub(jobId: number, lines: DubLine[], duration: number, end: numbe
     let speed = 1;
     if (seconds > room && room > 0) {
       speed = Math.min(maxSpeed, seconds / room);
-      audio = await speak(speaker, line.text, voice, speed);
+      audio = await speak(speaker, line.text, v, speed, line.speaker);
     }
     if (!audio.length) continue;
     clips.push({ line: i, start, audio });
@@ -316,9 +456,10 @@ async function dub(jobId: number, lines: DubLine[], duration: number, end: numbe
     for (let k = last; k >= 0 && over > 0.05; k--) {
       const m = made[k];
       if (lines[m.line].start < end - TAIL) break;
+      const { voice: v, speaker, maxSpeed } = await readerOf(lines[m.line]);
       if (m.speed >= maxSpeed) continue;
       if (cancelled.has(jobId)) return post({ type: "cancelled", jobId });
-      const audio = await speak(speaker, lines[m.line].text, voice, maxSpeed);
+      const audio = await speak(speaker, lines[m.line].text, v, maxSpeed, lines[m.line].speaker);
       if (!audio.length) continue;
       clips[k].audio = audio;
       m.speed = maxSpeed;
@@ -335,10 +476,7 @@ async function dub(jobId: number, lines: DubLine[], duration: number, end: numbe
 }
 
 async function unloadAll() {
-  const prev = activeSpeaker;
-  activeSpeaker = null;
-  activeModel = null;
-  if (prev) await prev.then((s) => s.release()).catch(() => {});
+  await keepOnly([]);
   if (usedWebGpu) {
     usedWebGpu = false;
     try {
@@ -371,11 +509,13 @@ self.onmessage = (ev: MessageEvent<ToTts>) => {
       cancelled.delete(m.jobId);
       return;
     }
+    source = m.source ?? null;
     const job =
       m.type === "dub"
         ? dub(m.jobId, m.lines, m.duration, m.end, m.voice)
-        : getSpeaker(m.jobId, m.voice.model)
-            .then((speaker) => speak(speaker, m.text, m.voice))
+        : keepOnly([m.voice.model])
+            .then(() => getSpeaker(m.jobId, m.voice.model))
+            .then((speaker) => speak(speaker, m.text, m.voice, 1, m.speaker))
             .then((audio) => post({ type: "preview", jobId: m.jobId, audio }, [audio.buffer as ArrayBuffer]));
     return job
       .catch((e) => post({ type: "error", jobId: m.jobId, message: e instanceof Error ? e.message : String(e) }))

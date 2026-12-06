@@ -1,4 +1,5 @@
 import type { CaptionImage } from "../../captions/renderer";
+import { W } from "../../i18n/worker";
 import type { Placement, Rect } from "../../lib/crop";
 import { AURA_SHADER, AURA_UNIFORM_BYTES, auraUniforms } from "../aura";
 import { GlassBlur } from "../glass";
@@ -64,9 +65,9 @@ const lostDevices = new WeakSet<GPUDevice>();
 /** One device per JS context, shared by all compositors in it. */
 export function getDevice(): Promise<GPUDevice> {
   devicePromise ??= (async () => {
-    if (!navigator.gpu) throw new Error("Bu tarayıcı WebGPU desteklemiyor.");
+    if (!navigator.gpu) throw new Error(W.noWebGpu);
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
-    if (!adapter) throw new Error("WebGPU için uygun bir GPU bulunamadı.");
+    if (!adapter) throw new Error(W.noGpuForWebGpu);
     const device = await adapter.requestDevice();
     device.lost.then(() => {
       lostDevices.add(device);

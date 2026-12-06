@@ -31,6 +31,8 @@ export interface ViewerLoopParams {
   auraId: CaptionSettings["aura"];
   auraStyle: NonNullable<CaptionSettings["auraStyle"]>;
   placement: Placement | null;
+  /** A crop following the faces: where it is at a moment; null keeps `placement`. */
+  placeAt?: ((t: number) => Placement) | null;
   shownLogo: LogoLayer | null;
   blurred: boolean;
   ground: "video" | "blur" | null;
@@ -63,6 +65,7 @@ export function useViewerLoop({
   auraId,
   auraStyle,
   placement,
+  placeAt = null,
   shownLogo,
   blurred,
   ground,
@@ -227,9 +230,11 @@ export function useViewerLoop({
         ? kineticRef.current.frame(t, aura?.levels ?? levelsAt(bandsRef.current, t))
         : (captionsRef.current?.frame(t) ?? null);
       const bgKey = bgVideo && photoFrame ? `${bgVideo.currentTime}|${bgVideo.readyState}` : "";
+      // A following crop is where it is at this moment.
+      const place = placeAt && !aura && !photoFrame ? placeAt(t) : placement;
       const key = aura
         ? `${w}x${h}|${aura.time}|${aura.palette}|${aura.style}|${bandsRef.current.length}|${cap ? `${cap.key}|${cap.scale}` : ""}`
-        : `${w}x${h}|${t}|${el?.readyState}|${bgKey}|${cropKey}|${cap ? `${cap.key}|${cap.scale}` : ""}`;
+        : `${w}x${h}|${t}|${el?.readyState}|${bgKey}|${cropKey}|${place === placement ? "" : `${place!.src.x},${place!.src.y}`}|${cap ? `${cap.key}|${cap.scale}` : ""}`;
       const video = !aura && !photoFrame && isVideo && el ? (el as HTMLVideoElement) : null;
       const activeVideo = video ?? (photoFrame ? bgVideo : null);
       // While scrubbing, the element has no frame (readyState < 2) until the
@@ -238,6 +243,8 @@ export function useViewerLoop({
       if (key !== last && !waiting) {
         last = key;
         compositor.resize(w, h);
+        // Always: once the crop stops following, the frame goes back to where the crop is.
+        compositor.setPlacement(place);
         compositor.render(aura ?? photoFrame ?? video, cap);
         if (activeVideo && activeVideo.readyState >= 2) drawn = true;
       }
@@ -298,6 +305,7 @@ export function useViewerLoop({
     live,
     liveLevels,
     placement,
+    placeAt,
     shownLogo,
     blurred,
     ground,

@@ -1,5 +1,6 @@
 import type { ShotsState } from "../lib/useShots";
 import { Button, Hint, Section } from "./ui";
+import { formatNumber, T } from "../i18n";
 
 /** Whole-transcript moves, seconds; [ and ] (with Shift: the bigger one) are read in App. */
 export const SHIFT = 0.1;
@@ -43,7 +44,7 @@ export function TimingSection({
 }) {
   const note = "text-[11.5px] text-fg-3";
   return (
-    <Section title="Zamanlama">
+    <Section title={T.timing.title}>
       <div className="flex flex-wrap gap-1.5">
         {STEPS.map((d) => (
           <Button
@@ -53,55 +54,53 @@ export function TimingSection({
             title={`${Math.abs(d) === SHIFT ? "" : "Shift + "}${d < 0 ? "[" : "]"}`}
           >
             {d > 0 ? "+" : "−"}
-            {String(Math.abs(d)).replace(".", ",")} sn
+            {formatNumber(Math.abs(d))} {T.common.seconds}
           </Button>
         ))}
       </div>
       {fps ? (
         <div className="flex flex-wrap items-center gap-2">
           <Button disabled={!offFrame || !onSnapFrames} onClick={() => onSnapFrames?.()}>
-            Kareye oturt
+            {T.timing.snapFrames}
           </Button>
           <span className={note}>
-            {String(Math.round(fps * 1000) / 1000).replace(".", ",")} fps · {offFrame ? `${offFrame} zaman kare dışında` : "Bütün zamanlar karede"}
+            {formatNumber(Math.round(fps * 1000) / 1000)} fps · {offFrame ? T.timing.offFrame(offFrame) : T.timing.allOnFrame}
           </span>
         </div>
       ) : null}
       {shots && (
         <div className="flex flex-wrap items-center gap-2">
           {shots.status === "running" ? (
-            <Button onClick={() => onCancelShots?.()}>Durdur</Button>
+            <Button onClick={() => onCancelShots?.()}>{T.timing.stop}</Button>
           ) : shots.status === "done" ? (
             <Button disabled={!shotMoves || !onSnapShots} onClick={() => onSnapShots?.()}>
-              Kesmelere oturt
+              {T.timing.snapShots}
             </Button>
           ) : (
             <Button disabled={!onFindShots} onClick={() => onFindShots?.()}>
-              Sahne kesmelerini bul
+              {T.timing.findShots}
             </Button>
           )}
           <span className={note}>
             {shots.status === "running"
-              ? `Kareler okunuyor · %${Math.round(shots.progress * 100)} · ${shots.cuts.length} kesme`
+              ? T.timing.readingFrames(Math.round(shots.progress * 100), shots.cuts.length)
               : shots.status === "done"
-                ? `${shots.cuts.length} kesme · ${shotMoves ? `${shotMoves} zaman kesmeye yakın` : "Oturtulacak zaman yok"}`
+                ? `${T.timing.cuts(shots.cuts.length)} · ${shotMoves ? T.timing.nearCut(shotMoves) : T.timing.nothingToSnap}`
                 : shots.status === "error"
-                  ? "Bu videonun kareleri burada okunamadı"
-                  : "Altyazıyı görüntünün değiştiği anlara oturtmak için"}
+                  ? T.timing.framesUnreadable
+                  : T.timing.shotsWhy}
           </span>
           {onAutoShots && (
             <label className="flex basis-full items-center gap-1.5 text-[12px] text-fg-2">
               <input type="checkbox" checked={!!autoShots} onChange={(e) => onAutoShots(e.target.checked)} />
-              Video açılınca kendiliğinden bul
+              {T.timing.autoShots}
             </label>
           )}
         </div>
       )}
       <Hint>
-        Bütün altyazıyı, çevirisiyle birlikte öne ya da geriye alır; <b>[</b> ve <b>]</b>, Shift ile 0,5 sn. Tek bir
-        satırın ya da kelimenin zamanı için transkriptte satırın üstüne gelip saat simgesine tıkla. Kareye oturt, başlangıç ve
-        bitişleri videonun karelerine yuvarlar; kesmelere oturt, sahne değişimine 0,3 sn'den yakın olanları tam o ana
-        taşır. Her değişiklik ⌘Z / Ctrl+Z ile geri alınır.
+        {T.timing.hintBefore} <b>[</b> {T.timing.hintAnd} <b>]</b>
+        {T.timing.hintAfter}
       </Hint>
     </Section>
   );

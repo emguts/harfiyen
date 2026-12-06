@@ -13,6 +13,11 @@ import { CropOverlay } from "./CropOverlay";
 import { useViewerKeys } from "./viewer/useViewerKeys";
 import { useViewerLoop } from "./viewer/useViewerLoop";
 import { ViewerHud } from "./viewer/ViewerHud";
+import { FaceOverlay } from "./FaceOverlay";
+import type { Faces } from "../faces";
+import { facesOnFrame } from "../faces/avoid";
+import { placementAt, type Follow } from "../faces/reframe";
+import { T } from "../i18n";
 
 /** The media element only decodes; the picture is drawn on the canvas. */
 const MEDIA = "pointer-events-none absolute size-px opacity-0";
@@ -50,6 +55,10 @@ export function Viewer({
   size = null,
   subscribeTime,
   getTime,
+  faces = null,
+  captionFaces = null,
+  follow = null,
+  status = null,
 }: {
   /** Raw microphone levels while recording (updated in place). */
   liveLevels?: React.RefObject<AuraLevels | null>;
@@ -90,6 +99,14 @@ export function Viewer({
   subscribeTime?: (cb: () => void) => () => void;
   /** Optional external playback-time reader (falls back to player.time when omitted). */
   getTime?: () => number;
+  /** Faces to mark with boxes over the picture (only on the screen); null for none. */
+  faces?: Faces | null;
+  /** Faces to keep the captions off, once found; null for none. */
+  captionFaces?: Faces | null;
+  /** The crop moving to whoever speaks (faces/reframe.ts); null keeps it where it is. */
+  follow?: Follow | null;
+  /** Work going on for the picture (finding the faces), shown over it; null for none. */
+  status?: string | null;
 }) {
   const stage = useRef<HTMLDivElement>(null);
   const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
@@ -176,6 +193,12 @@ export function Viewer({
   );
   const view = framed && !framed.none ? framed : null;
   const placement = hasPicture ? (view?.placement ?? null) : null;
+  // A crop that follows the faces moves over time; not while it is being edited.
+  const moving = placement && follow && !draft ? follow : null;
+  const placeAt = useMemo(() => (moving ? (t: number) => placementAt(moving, t) : null), [moving]);
+  // Captions and audio stages are laid out on the frame, as in the export: at the size it is written at,
+  // so a small video made at 1080p shows its captions as sharp as they come out. Not while cropping
+  // (the size follows the crop once it is kept), nor while that size is still of the last frame's shape.
   const ownW = view ? view.size.width : picture.w;
   const ownH = view ? view.size.height : picture.h;
   const sized = ownPicture && !draft && size && Math.abs(size.w / size.h - ownW / ownH) < 0.01 ? size : null;
@@ -235,14 +258,16 @@ export function Viewer({
     !!kineticSettings?.on &&
     (!stageSettings?.on || stageSettings.style !== kineticSettings.style);
   const useKinetic = !!stageSettings?.on;
-
+  // The faces where they fall on the frame, for the captions to keep off; only over the video's own picture.
+  const avoid = hasPicture ? captionFaces : null;
+  const frameFaces = useMemo(() => (avoid ? facesOnFrame(avoid, placeAt ?? placement) : null), [avoid, placeAt, placement]);
   const captions = useMemo(
     () =>
       words.length && !draft && !useKinetic
-        ? new CaptionRenderer(words, settings, frame.w, frame.h, settings.voiceEmphasis ? loudness : null, lang, speakers)
+        ? new CaptionRenderer(words, settings, frame.w, frame.h, settings.voiceEmphasis ? loudness : null, lang, speakers, frameFaces)
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [words, settings, frame, fontTick, settings.voiceEmphasis ? loudness : null, lang, speakers, !draft, useKinetic],
+    [words, settings, frame, fontTick, settings.voiceEmphasis ? loudness : null, lang, speakers, !draft, useKinetic, frameFaces],
   );
   const kinetic = useMemo(
     () =>
@@ -298,6 +323,7 @@ export function Viewer({
     auraId: settings.aura,
     auraStyle: settings.auraStyle ?? "aura",
     placement,
+    placeAt,
     shownLogo,
     blurred,
     ground,
@@ -390,10 +416,18 @@ export function Viewer({
           className={canvasClass}
           onClick={live ? undefined : player.toggle}
           onDoubleClick={live ? undefined : toggleFullscreen}
-          aria-label={live ? "Canlı altyazı" : player.playing ? "Duraklat" : "Oynat"}
+          aria-label={live ? T.viewer.liveCaptions : player.playing ? T.viewer.pause : T.viewer.play}
         />
       ) : (
         children
+      )}
+      {!live && url && faces && hasPicture && (
+        <FaceOverlay faces={faces} media={el} placement={placeAt ?? placement} rect={shownRect} />
+      )}
+      {!live && url && status && !draft && (
+        <span className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 rounded-full bg-black/70 px-3 py-1 text-[12px] text-white tabular-nums backdrop-blur-md">
+          {status}
+        </span>
       )}
       {!live && url && draft && (
         <CropOverlay

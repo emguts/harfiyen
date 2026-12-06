@@ -6,6 +6,7 @@ import { sourceKey, type Translation, type TranslationLang } from "./translation
 import type { Player } from "./usePlayer";
 import type { Job, TimeRange } from "./useTranscriber";
 import type { UndoEntry } from "./useUndoHistory";
+import { T } from "../i18n";
 
 /**
  * Handles pasted-text alignment (lyrics/script matching, 1-to-1 line placement, tap timing,
@@ -68,9 +69,9 @@ export function useTextAlign({
 
   /** Why Whisper cannot look for the words in the audio ("Sesle ince ayar"), or null. */
   const refineIssue = !job?.file
-    ? "Bu projede ses dosyası yok."
+    ? T.app.noAudioFile
     : modelInfo(model).engine !== "whisper"
-      ? "Whisper gerekir: model menüsünden Whisper'ı seç (döküm yeniden yapılmaz)."
+      ? T.app.needsWhisper
       : null;
 
   // Refs prevent stale closures after awaiting Whisper audio refinement.
@@ -102,7 +103,7 @@ export function useTextAlign({
             !!job.options.vocals,
           );
           if (latestRef.current.job?.id !== jobId || latestRef.current.words !== snapshotWords) {
-            return "Transkript bu sırada değişti; yeniden hizala.";
+            return T.app.transcriptChanged;
           }
           next = applySpans(timing, spans, found);
         }

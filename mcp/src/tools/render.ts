@@ -7,6 +7,7 @@ import { detectCrop, probe, type MediaInfo } from "../audio";
 import { DEFAULT_CAPTIONS, renderCaptions, type RenderOptions } from "../captions";
 import { findChrome, missingChrome } from "../chrome";
 import { renderChrome, type ChromeStyle } from "../chromeCaptions";
+import { findFaces, keepFaces, savedFaces } from "../faces";
 import { BUNDLED } from "../fonts";
 import * as store from "../transcript";
 import { abs, Background, effectiveLang, heavy, type Extra } from "./common";
@@ -97,6 +98,8 @@ export function registerRenderTools(server: McpServer) {
         auto_crop: z.boolean().default(false).describe("Siyah kenarları otomatik kırp"),
         crop_position: z.enum(["orta", "sol", "sag", "ust", "alt"]).optional(),
         fit: z.enum(["fill", "fit"]).optional().describe("fill: kapla ve kes; fit: tamamı görünsün"),
+        follow_speaker: z.boolean().optional().describe("Kadraj konuşanı takip etsin (uygulamadaki \"Kadraj konuşanı takip etsin\"): aspect ile dar bir kadraj (ör. 9:16) ve fill gerekir. Konuşmacılar ayrıldıysa (tell_speakers) konuşmacının yüzüne, değilse ağzı en çok oynayan yüze gider. Yüzler bulunmadıysa önce bulunur. Yalnızca Chrome yolunda. Verilmezse projenin ayarı"),
+        avoid_faces: z.boolean().optional().describe("Altyazı yüzlerin üstüne düşmesin (uygulamadaki \"Yüzlerden uzak tut\"): yüzler bulunduysa varsayılan açık; true verilirse ve yüzler yoksa önce bulunur; false kapatır. Yalnızca Chrome yolunda"),
         backdrop: z.enum(["black", "blur"]).optional().describe("fit'te boşluğun zemini"),
         preview_at: z.number().min(0).optional().describe("Video yerine bu saniyedeki tek kareyi yaz (hızlı ön izleme)"),
         jump_cut: z.boolean().optional().describe("Sessizlik ve dolgu seslerini kes (varsayılan: projenin)"),
@@ -124,6 +127,7 @@ export function registerRenderTools(server: McpServer) {
         // A ratio or position asked for here replaces the project's crop; a fit asked for drops the crop box (a box is a fill).
         const ownCrop = a.aspect === undefined && a.crop_position === undefined;
         const fit = a.fit ?? (ownCrop ? look.fit : undefined) ?? "fill";
+        const follow = fit === "fill" ? (a.follow_speaker ?? (ownCrop ? look.follow : undefined)) : undefined;
         const jumpCut =
           a.jump_cut === false
             ? undefined
@@ -158,6 +162,8 @@ export function registerRenderTools(server: McpServer) {
           fit,
           backdrop: a.backdrop ?? (ownCrop ? look.backdrop : undefined),
           cropBox: ownCrop && fit === "fill" ? look.cropBox : undefined,
+          faces: look.faces ?? savedFaces(t),
+          follow,
           jumpCut,
           language: a.language,
           lang: a.language === "translation" || a.language === "both" ? t.translation?.lang : effectiveLang(t),
@@ -213,6 +219,19 @@ export function registerRenderTools(server: McpServer) {
         const standIn = !chrome && a.engine === "auto" ? "Chrome bulunamadı; altyazı ffmpeg ile yazıldı, uygulamadakinden farklı çizilebilir (konuşmacı adı gibi). Chrome kurulursa uygulamanın kendi çizimi kullanılır." : "";
 
         if (standIn) early.unshift(standIn);
+        // The faces, found here when a following crop or captions kept off them are asked for and there are none yet.
+        if (!chrome && (a.follow_speaker || a.avoid_faces)) {
+          early.push("Konuşanı takip eden kadraj ve yüzlerden uzak altyazı yalnızca Chrome yolunda var; ffmpeg yolunda kadraj sabit kaldı.");
+        } else if (chrome && !opts.faces && (follow || a.avoid_faces) && t.source) {
+          if (follow && !opts.aspect) early.push("follow_speaker için dar bir kadraj gerekir (aspect, ör. 9:16).");
+          else {
+            const faces = await findFaces(t, (p, m) => report(p * 0.3, m));
+            keepFaces(t, faces);
+            store.save(t);
+            opts.faces = faces;
+            early.push(faces.tracks.length ? `Yüzler bulundu: ${faces.tracks.length} yüz.` : "Görüntüde yüz bulunamadı; kadraj sabit kaldı.");
+          }
+        }
         if (!a.cover_file && a.cover_size !== undefined) {
           early.push("cover_size için cover_file da verilmeli.");
         }
@@ -256,6 +275,7 @@ export function registerRenderTools(server: McpServer) {
           ...(a.text_background && { background: a.text_background }),
           ...(a.speaker_names !== undefined && { speakerNames: a.speaker_names }),
           ...(a.censor !== undefined && { censor: a.censor }),
+          ...(a.avoid_faces !== undefined && { avoidFaces: a.avoid_faces }),
           ...(a.aura && { aura: a.aura }),
           ...(a.aura_style && { auraStyle: a.aura_style }),
         };
@@ -326,6 +346,7 @@ export function registerRenderTools(server: McpServer) {
             fit: a.fit,
             backdrop: a.backdrop,
             cropPosition: a.crop_position,
+            follow: a.follow_speaker,
             mediaSize: mediaInfo && mediaInfo.hasVideo ? { width: mediaInfo.width, height: mediaInfo.height } : undefined,
             jumpCut: a.jump_cut,
             jumpCutOpts: jumpCut,

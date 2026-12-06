@@ -47,63 +47,25 @@ export const DEFAULT_KINETIC: KineticSettings = {
   backdrop: "stage",
 };
 
+/** The styles, in the picker's order; their names and notes are the interface's (T.kineticStyles). */
 export interface KineticStyleInfo {
   id: KineticStyleId;
-  label: string;
-  note: string;
 }
 
 export const KINETIC_STYLES: KineticStyleInfo[] = [
-  {
-    id: "dugum",
-    label: "3D Düğüm",
-    note: "Söylenen satır, kendi etrafında dönen üç yüzlü bir 3D düğümün üzerinde akar; odak düğüm boyunca gezinir. Satırın kendisi önde, net ve okunur durur.",
-  },
-  {
-    id: "pano",
-    label: "Pano",
-    note: "Havalimanı kalkış panosu: her satır konuşmadan hemen önce tık tık dönerek yerine oturur ve okunurken durur; söylenen kelime yanar, üstte saat akar.",
-  },
-  {
-    id: "fizik",
-    label: "Fizik (Matter.js)",
-    note: "Gerçek 2D fizik motoru: söylenen her kelime sahneye düşer, alttaki kelimelere çarpar, devrilir ve üst üste yığılır.",
-  },
-  {
-    id: "kamera",
-    label: "2D Kamera",
-    note: "Her cümle iki yana yaslı bir blok olur; yeni kelime öncekileri iter, küçük kelimeler yan durur. Cümle bitince kamera geri çekilir, dönerek sıradakine geçer.",
-  },
-  {
-    id: "poster",
-    label: "Poster",
-    note: "Tam ekran editoryal sahne: arkada dev hayalet tipografi, ortada farklı ölçeklerde üst üste dizilen poster bloğu.",
-  },
-  {
-    id: "darbe",
-    label: "Darbe",
-    note: "Sesin enerjisiyle büyüyen tam ekran kelimeler; dolu, kontur ve ters renkli vurgu şeritleri arasında geçiş yapar.",
-  },
-  {
-    id: "maske",
-    label: "Maske",
-    note: "Editoryal giriş: her kelimenin harfleri görünmez bir çizginin arkasından sırayla yükselir, söylenen kelimenin altını bir çizgi doldurur.",
-  },
-  {
-    id: "tunel",
-    label: "Tünel",
-    note: "Kelimeler uzaktan gelir, söylenirken ekranda durur, sonraki kelimeyle birlikte kameranın içinden geçip gider.",
-  },
-  {
-    id: "satir",
-    label: "Satır akışı",
-    note: "Şarkı sözü ekranı gibi: bütün satırlar alt alta akar, söylenen satır parlak ve net, ötekiler sönük ve uzaklaştıkça hafif bulanık.",
-  },
+  { id: "dugum" },
+  { id: "pano" },
+  { id: "fizik" },
+  { id: "kamera" },
+  { id: "poster" },
+  { id: "darbe" },
+  { id: "maske" },
+  { id: "tunel" },
+  { id: "satir" },
 ];
 
 export interface KineticPalette {
   id: KineticPaletteId;
-  label: string;
   bg: string;
   bgGlow: string;
   text: string;
@@ -114,7 +76,6 @@ export interface KineticPalette {
 export const KINETIC_PALETTES: KineticPalette[] = [
   {
     id: "gece",
-    label: "Gece & Altın",
     bg: "#090b10",
     bgGlow: "#1c2541",
     text: "#f8fafc",
@@ -123,7 +84,6 @@ export const KINETIC_PALETTES: KineticPalette[] = [
   },
   {
     id: "neon",
-    label: "Siyah & Neon",
     bg: "#070908",
     bgGlow: "#132a1a",
     text: "#ffffff",
@@ -132,7 +92,6 @@ export const KINETIC_PALETTES: KineticPalette[] = [
   },
   {
     id: "krem",
-    label: "Krem & Mürekkep",
     bg: "#f4efe6",
     bgGlow: "#e5dccb",
     text: "#141413",
@@ -141,7 +100,6 @@ export const KINETIC_PALETTES: KineticPalette[] = [
   },
   {
     id: "mercan",
-    label: "Mercan & Beyaz",
     bg: "#12090c",
     bgGlow: "#38141c",
     text: "#fff5f5",
@@ -150,7 +108,6 @@ export const KINETIC_PALETTES: KineticPalette[] = [
   },
   {
     id: "firuze",
-    label: "Çini & Firuze",
     bg: "#071018",
     bgGlow: "#12324a",
     text: "#f0f9ff",

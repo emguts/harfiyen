@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef } from "react";
 import { unloadAndTerminate } from "./terminateWorker";
+import { T, tellWorkerLocale } from "../i18n";
 
 /** What the user sees when a worker could not start or died mid-job. */
-export const WORKER_CRASHED =
-  "Arka plan işlemi başlatılamadı ya da çöktü. Sayfayı yenileyip yeniden dene (uygulama yeni bir sürüme geçmiş olabilir).";
+export const WORKER_CRASHED = T.errors.workerCrashed;
 
 /** The worker's own words, if it gave any, after the general message. */
 export function crashMessage(ev: Event): string {
@@ -30,6 +30,8 @@ export function watchWorker(w: Worker, onCrash: (message: string) => void): void
 export interface IdleWorkerOptions<From> {
   /** Starts a new worker, e.g. `new Worker(new URL("../worker/x.worker.ts", import.meta.url), { type: "module" })`. */
   create: () => Worker;
+  /** The worker reads its messages from i18n/worker: it is sent the interface language first. */
+  locale?: boolean;
   /** How long the worker may sit idle before it is shut down. */
   idleMs: number;
   /** Free ONNX/WebGPU in the worker before terminating it (it answers "unload"), instead of a plain terminate. */
@@ -93,6 +95,8 @@ export function useIdleWorker<From>(opts: IdleWorkerOptions<From>) {
     clearIdle();
     if (worker.current) return worker.current;
     const w = o.current.create();
+    // The worker's messages follow the interface language.
+    if (o.current.locale) tellWorkerLocale(w);
     w.onmessage = (ev: MessageEvent<From>) => {
       if (worker.current === w) o.current.onMessage(ev.data, w);
     };

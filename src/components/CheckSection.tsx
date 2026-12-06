@@ -11,6 +11,7 @@ import {
 } from "../lib/subtitleCheck";
 import { OPT, OPT_TEXT, OPT_TITLE, Select, type Option } from "./Select";
 import { Button, Hint, Row, RowLabel, Section } from "./ui";
+import { T } from "../i18n";
 
 const PROFILE_KEY = "harfiyen.checkProfile";
 /** Most rows drawn; the rest are counted. */
@@ -112,11 +113,11 @@ export function CheckSection({
   };
 
   return (
-    <Section title="Altyazı denetimi">
+    <Section title={T.check.title}>
       <Row>
         <RowLabel>Kurallar</RowLabel>
         <Select<CheckProfileId>
-          label="Denetim kuralları"
+          label={T.check.rules}
           value={profileId}
           options={OPTIONS}
           onChange={pick}
@@ -130,13 +131,13 @@ export function CheckSection({
         />
       </Row>
       {!cues || !cues.length ? (
-        <Hint>Yazıya dökülünce altyazılar burada okuma hızına ve zamanlamaya göre denetlenir.</Hint>
+        <Hint>{T.check.pending}</Hint>
       ) : !issues.length ? (
-        <p className="m-0 text-[12.5px] text-fg-2">Bütün altyazılar kurallara uyuyor.</p>
+        <p className="m-0 text-[12.5px] text-fg-2">{T.check.allGood}</p>
       ) : (
         <>
           <p className="m-0 text-[12.5px] text-fg-2">
-            {cues.length} altyazının {issues.length} tanesinde sorun var
+            {T.check.issues(cues.length, issues.length)}
           </p>
           <div className="flex max-h-72 flex-col overflow-y-auto rounded-ui-sm border border-line bg-bg-1">
             {issues.slice(0, MAX_ROWS).map((issue) => (
@@ -167,7 +168,7 @@ export function CheckSection({
       )}
       {onFix && previewFix && cues && cues.length > 0 && (
         <div className="flex flex-col gap-1.5 border-t border-line pt-2">
-          <span className="text-[12.5px] font-medium text-fg">Sık hataları düzelt</span>
+          <span className="text-[12.5px] font-medium text-fg">{T.check.fixCommon}</span>
           {FIXES.map((f) => (
             <label key={f.id} className="flex items-center gap-1.5 text-[12.5px] text-fg-2">
               <input type="checkbox" checked={fixIds.includes(f.id)} onChange={(e) => toggleFix(f.id, e.target.checked)} />

@@ -4,7 +4,9 @@ import { isMtLang, MT_LANGS } from "../engine/languages";
 import type { Cue } from "../lib/cues";
 import type { JumpCut } from "../lib/cuts";
 import type { FixId } from "../lib/fixes";
-import { choiceName, hasTranslation, LANG_NAMES, langName } from "../lib/lang";
+import { hasTranslation } from "../lib/lang";
+import { choiceName, LANG_NAMES, langName } from "../i18n/langNames";
+import { T } from "../i18n";
 import { writeNumbers, type NumberMode } from "../lib/numbers";
 import type { CheckProfileId } from "../lib/subtitleCheck";
 import type { TranslationLang } from "../lib/translation";
@@ -20,23 +22,24 @@ import { SpeakersSection } from "./SpeakersSection";
 import { TimingSection } from "./TimingSection";
 import { Button, Hint, Row, RowGroup, RowLabel, Section, SectionActions, STUDIO, Switch } from "./ui";
 import { VideoLang } from "./VideoLang";
+import { WordsSection } from "./Vocabulary";
 
 // Each option shows its result rather than its rule.
 const NUMBER_MODES: { value: NumberMode; label: string; sample: string }[] = [
   {
     value: "rule",
-    label: "Kurala göre",
-    sample: "Saat 15.30'da 15 kişi geldi, üç kişi kaldı.",
+    label: T.inspector.numbersRule,
+    sample: T.inspector.numbersRuleSample,
   },
   {
     value: "all",
-    label: "Hepsi rakamla",
-    sample: "Saat 15.30'da 15 kişi geldi, 3 kişi kaldı.",
+    label: T.inspector.numbersAll,
+    sample: T.inspector.numbersAllSample,
   },
   {
     value: "keep",
-    label: "Dokunma",
-    sample: "Sayılara dokunulmaz. Önceki düzenleme ⌘Z ile geri alınır.",
+    label: T.inspector.numbersKeep,
+    sample: T.inspector.numbersKeepSample,
   },
 ];
 
@@ -94,6 +97,8 @@ export interface TranscribeTabProps {
   hasManualCuts?: boolean;
   onRestoreManualCuts?: () => void;
   speakers: ComponentProps<typeof SpeakersSection>;
+  /** The project's words the models do not know. */
+  words: ComponentProps<typeof WordsSection>;
 }
 
 /**
@@ -149,6 +154,7 @@ export function TranscribeTab({
   hasManualCuts,
   onRestoreManualCuts,
   speakers,
+  words,
 }: TranscribeTabProps) {
   const running = job?.status === "running";
   const translating = translateProgress(translate);
@@ -173,16 +179,16 @@ export function TranscribeTab({
       (model === "seda" && method !== job.options.method));
   const restartLabel =
     job?.status === "idle"
-      ? "Yazıya dök"
+      ? T.inspector.transcribe
       : !differs
-        ? "Yeniden yazıya dök"
+        ? T.inspector.retranscribe
         : otherLang
           ? videoLang === "auto"
-            ? "Dili kendisi bularak yeniden dök"
-            : `${choiceName(videoLang)} olarak yeniden dök`
+            ? T.inspector.retranscribeAuto
+            : T.inspector.retranscribeAs(choiceName(videoLang))
           : model !== job.model
-            ? `${info.name} ile yeniden dök`
-            : `${methodTitle(method)} ile yeniden dök`;
+            ? T.inspector.retranscribeWith(info.name)
+            : T.inspector.retranscribeWith(methodTitle(method));
 
   const route = isMtLang(sourceLang) ? mtRoute(sourceLang, targetLang) : [];
   const targetOptions = useMemo<Option<TranslationLang>[]>(
@@ -196,7 +202,7 @@ export function TranscribeTab({
 
   return (
     <div className={STUDIO}>
-      <Section title="Dil">
+      <Section title={T.inspector.language}>
         <VideoLang
           value={videoLang}
           onChange={onVideoLang}
@@ -209,12 +215,10 @@ export function TranscribeTab({
         {langIssue ? (
           <Hint>{langIssue}</Hint>
         ) : (
-          <Hint>
-            Videoda konuşulan dil. Otomatik ve Türkçe dışındaki dilleri yalnızca Whisper anlar; seçince model Whisper'a
-            geçer. Ana diller dışındakilerde sonuç daha çok hata içerebilir.
-          </Hint>
+          <Hint>{T.inspector.languageHint}</Hint>
         )}
       </Section>
+      <WordsSection {...words} />
       <TimingSection onShiftAll={onShiftAll} fps={frameRate} offFrame={offFrame} onSnapFrames={onSnapFrames} {...shots} />
       <CheckSection
         cues={checkCues}
@@ -232,28 +236,22 @@ export function TranscribeTab({
         onRestoreManual={onRestoreManualCuts}
       />
       <SpeakersSection {...speakers} />
-      <Section title="Doğruluk">
+      <Section title={T.inspector.accuracy}>
         {info.id === "seda" ? (
           <MethodPicker value={method} onChange={onMethod} disabled={running} />
         ) : info.id === "mihu" ? (
-          <Hint>
-            {info.name} sesi 0,32 saniyelik parçalarla çok yollu aramayla işler; kelimeler konuşurken gelir. Model
-            seçimi üst çubukta.
-          </Hint>
+          <Hint>{T.inspector.mihuHint(info.name)}</Hint>
         ) : (
-          <Hint>
-            {info.name} sesi {info.engine === "duyu" ? "12–15" : "30"} saniyelik parçalar hâlinde işler; kelimeler her
-            parça bitince gelir. Model seçimi üst çubukta.
-          </Hint>
+          <Hint>{T.inspector.chunkHint(info.name, info.engine === "duyu" ? "12–15" : "30")}</Hint>
         )}
         {job && (
           <SectionActions>
             {running ? (
-              <Button onClick={onCancel}>Durdur</Button>
+              <Button onClick={onCancel}>{T.inspector.stop}</Button>
             ) : onResume ? (
               <>
                 <Button variant="primary" onClick={onResume}>
-                  Devam et
+                  {T.inspector.resume}
                 </Button>
                 <Button disabled={!!langIssue} onClick={onRestart}>
                   {restartLabel}
@@ -268,20 +266,17 @@ export function TranscribeTab({
         )}
       </Section>
       {showPunct && (
-        <Section title="Noktalama ve büyük harf">
+        <Section title={T.inspector.punct}>
           <Row>
-            <RowLabel wide>Otomatik ekle</RowLabel>
+            <RowLabel wide>{T.inspector.autoPunct}</RowLabel>
             <Switch checked={autoPunct} onChange={(e) => onAutoPunct(e.target.checked)} />
           </Row>
-          <Hint>
-            Döküm bitince nokta, virgül ve soru işareti eklenir; cümle başları ve özel adlar büyük harfle yazılır
-            ("İstanbul'da"). ⌘Z ile geri alınır. İlk kullanımda yaklaşık 30 MB model indirilir.
-          </Hint>
+          <Hint>{T.inspector.punctHint}</Hint>
           {/* Not on a Whisper transcript: it would replace Whisper's own punctuation with a weaker one. */}
           {sedaJob && (
             <SectionActions>
               <Button disabled={running || punctBusy || !job.words.length} onClick={onPunctuate}>
-                {punctBusy ? "Ekleniyor…" : "Şimdi uygula"}
+                {punctBusy ? T.inspector.adding : T.inspector.applyNow}
               </Button>
             </SectionActions>
           )}
@@ -289,9 +284,9 @@ export function TranscribeTab({
       )}
       {/* The number rules are Turkish. */}
       {numbersApply && (
-        <Section title="Sayı yazımı">
+        <Section title={T.inspector.numbers}>
           <Select<NumberMode>
-            label="Sayı yazımı"
+            label={T.inspector.numbers}
             value={numberMode}
             options={NUMBER_MODES}
             onChange={onNumberMode}
@@ -309,40 +304,32 @@ export function TranscribeTab({
           <Hint>
             {NUMBER_MODES.find((m) => m.value === numberMode)!.sample}
             {numberMode !== "keep" &&
-              ' Döküm bitince her modelde uygulanır; tarih ve saat hep rakamla yazılır ("23 Nisan", "saat 15.30"). ⌘Z ile geri alınır.'}
+              T.inspector.numbersHint}
           </Hint>
           {job && numberMode !== "keep" && (
             <SectionActions>
               <Button disabled={running || !numberChanges} onClick={onNumbers}>
                 {running
-                  ? "Şimdi uygula"
+                  ? T.inspector.applyNow
                   : numberChanges
-                    ? `${numberChanges} sayıyı düzenle`
-                    : "Değişecek sayı yok"}
+                    ? T.inspector.fixNumbers(numberChanges)
+                    : T.inspector.noNumbers}
               </Button>
             </SectionActions>
           )}
         </Section>
       )}
       {!hasTranslation(sourceLang) ? (
-        <Section title="Çeviri">
-          <Hint>
-            Çeviri Türkçe, İngilizce, Almanca, Fransızca, İspanyolca ve Rusça arasında yapılır; bu transkript{" "}
-            {langName(sourceLang)}. Altyazı, dışa aktarma ve video transkriptin kendi dilinde olur.
-          </Hint>
+        <Section title={T.inspector.translation}>
+          <Hint>{T.inspector.noTranslation(langName(sourceLang))}</Hint>
         </Section>
       ) : (
-        <Section title="Çeviri">
-          <Hint>
-            Transkript cümle cümle çevrilir; her cümle aslının zamanında görünür. Transkriptin üstündeki{" "}
-            {sourceLang.toUpperCase()} / {targetLang.toUpperCase()} ile altyazı, dışa aktarma ve video için dil
-            seçilir; çeviri de düzenlenebilir. İlk kullanımda dil çiftinin modeli indirilir (Türkçe çiftleri yaklaşık
-            360 MB, diğerleri yaklaşık 135 MB).
-          </Hint>
+        <Section title={T.inspector.translation}>
+          <Hint>{T.inspector.translationHint(sourceLang.toUpperCase(), targetLang.toUpperCase())}</Hint>
           <RowGroup>
-            <RowLabel>Hedef dil</RowLabel>
+            <RowLabel>{T.inspector.targetLang}</RowLabel>
             <Select<TranslationLang>
-              label="Çeviri dili"
+              label={T.inspector.targetLangLabel}
               value={targetLang}
               options={targetOptions}
               onChange={onTargetLang}
@@ -351,29 +338,23 @@ export function TranscribeTab({
             />
           </RowGroup>
           {route.length > 1 && (
-            <Hint>
-              {langName(sourceLang)} ile {LANG_NAMES[targetLang]} arasında doğrudan model yok: çeviri İngilizce
-              üzerinden iki adımda yapılır, biraz daha çok hata içerebilir.
-            </Hint>
+            <Hint>{T.inspector.viaEnglish(langName(sourceLang), LANG_NAMES[targetLang])}</Hint>
           )}
           {translating && <Progress {...translating} />}
-          {translate.status === "error" && <Hint>Çevrilemedi: {translate.message}</Hint>}
+          {translate.status === "error" && <Hint>{T.inspector.translateFailed} {translate.message}</Hint>}
           {translation && translationStale && translate.status === "idle" && (
-            <Hint>
-              Transkript çeviriden sonra değişti. Yeniden çevirirsen çeviride yaptığın düzeltmeler gider (⌘Z ile geri
-              gelir).
-            </Hint>
+            <Hint>{T.inspector.translationStale}</Hint>
           )}
           <SectionActions>
             {translating ? (
-              <Button onClick={onCancelTranslate}>Durdur</Button>
+              <Button onClick={onCancelTranslate}>{T.inspector.stop}</Button>
             ) : (
               <Button
                 variant={translation && !translationStale ? "default" : "primary"}
                 disabled={!canTranslate || running}
                 onClick={onTranslate}
               >
-                {translation && translationLang === targetLang ? "Yeniden çevir" : `Çevir: ${LANG_NAMES[targetLang]}`}
+                {translation && translationLang === targetLang ? T.inspector.retranslate : T.inspector.translateTo(LANG_NAMES[targetLang])}
               </Button>
             )}
           </SectionActions>
@@ -384,37 +365,36 @@ export function TranscribeTab({
                 <a href={`https://huggingface.co/Helsinki-NLP/${MT_PACKS[pair].dir}`}>{MT_PACKS[pair].dir}</a>
               </span>
             ))}{" "}
-            (Helsinki-NLP, CC-BY 4.0), bu bilgisayarda çalışır. Yemek adları, özel adlar ve argo yanlış çevrilebilir;
-            paylaşmadan önce göz at.
+            {T.inspector.mtCredit}
           </Hint>
         </Section>
       )}
-      <Section title="Model">
+      <Section title={T.inspector.model}>
         <dl className="m-0 grid grid-cols-[88px_1fr] gap-x-2.5 gap-y-1.5 text-[12.5px] [&_dd]:m-0 [&_dt]:text-fg-3">
-          <dt>Model</dt>
+          <dt>{T.inspector.model}</dt>
           <dd>
             <a href={info.link}>{info.spec}</a>
             {info.engine === "seda"
-              ? ", Türkçe"
+              ? T.inspector.turkish
               : info.engine === "duyu"
-                ? ", Türkçe ve İngilizce (Türkçe seçili)"
-                : `, çok dilli (${videoLang === "auto" ? "dili kendisi buluyor" : `${choiceName(videoLang)} seçili`})`}
+                ? T.inspector.turkishEnglish
+                : T.inspector.multilingual(videoLang === "auto" ? T.inspector.detectsItself : T.inspector.chosen(choiceName(videoLang)))}
           </dd>
-          <dt>Çalıştığı yer</dt>
+          <dt>{T.inspector.runsOn}</dt>
           <dd>
             {engine.phase === "ready"
               ? engine.provider === "webgpu"
                 ? `WebGPU${engine.gpu ? `, ${engine.gpu}` : ""}`
-                : "İşlemci (WASM)"
-              : "Henüz yüklenmedi"}
+                : T.inspector.cpu
+              : T.inspector.notLoaded}
           </dd>
-          <dt>Gizlilik</dt>
-          <dd>Ses ve video bu bilgisayardan çıkmaz.</dd>
+          <dt>{T.inspector.privacy}</dt>
+          <dd>{T.inspector.privacyNote}</dd>
         </dl>
         <Hint>
-          {info.engine === "seda" && 'Sayılar yazıyla gelir ("bin dokuz yüz yirmi üç"). '}
+          {info.engine === "seda" && T.inspector.spelledNumbers}
           {info.id === "mihu" && "Powered by mihu. "}
-          Bir kelimeye tıklayınca kayıt o ana atlar.
+          {T.inspector.clickToSeek}
         </Hint>
       </Section>
     </div>

@@ -7,6 +7,7 @@ import { IconMuted, IconPause, IconPlay, IconScissors, IconSound } from "../icon
 import { RecordButton } from "../RecordButton";
 import { Timeline, TIMELINE } from "../Timeline";
 import { Button } from "../ui";
+import { T } from "../../i18n";
 
 /** Play and mute in the transport bar. */
 const TP_BTN =
@@ -98,7 +99,7 @@ export function TransportBar({
             } else player.setMuted(true);
           }}
           disabled={!job || job.recording}
-          aria-label={player.muted || player.volume === 0 ? "Sesi aç" : "Sesi kapat"}
+          aria-label={player.muted || player.volume === 0 ? T.player.unmute : T.player.mute}
         >
           {player.muted || player.volume === 0 ? <IconMuted /> : <IconSound />}
         </button>
@@ -112,7 +113,7 @@ export function TransportBar({
                 max={1}
                 step={0.01}
                 value={player.muted ? 0 : player.volume}
-                aria-label="Ses düzeyi"
+                aria-label={T.player.volume}
                 title={`Ses: %${Math.round((player.muted ? 0 : player.volume) * 100)}`}
                 onChange={(e) => player.setVolume(Number(e.target.value))}
               />
@@ -151,15 +152,15 @@ export function TransportBar({
             <span className="col-start-1 row-start-1">
               {trimDraft && !draftWhole
                 ? `${clock(trimDraft.start)} – ${clock(trimDraft.end)}, ${fmtDuration(trimDraft.end - trimDraft.start)}`
-                : "Tamamı"}
+                : T.player.whole}
             </span>
           </span>
           <Button onClick={() => onTrimDraft(null)} disabled={draftWhole}>
-            Sıfırla
+            {T.player.reset}
           </Button>
-          <Button onClick={onCancelTrimming}>Vazgeç</Button>
+          <Button onClick={onCancelTrimming}>{T.common.cancel}</Button>
           <Button variant="primary" onClick={onFinishTrimming}>
-            Tamam
+            {T.player.done}
           </Button>
         </div>
       ) : (
@@ -169,11 +170,11 @@ export function TransportBar({
             className={`${TP_BTN} relative ml-1`}
             onClick={onStartTrimming}
             disabled={trimLocked}
-            aria-label="Kes"
+            aria-label={T.player.trim}
             title={
               trim
-                ? `Kesilen bölüm ${clock(trim.start)} – ${clock(trim.end)}; değiştirmek için tıkla`
-                : "Kes: videonun kullanılacak bölümünü seç (I ve O tuşları da olur)"
+                ? T.player.trimmed(clock(trim.start), clock(trim.end))
+                : T.player.trimTip
             }
           >
             <IconScissors />

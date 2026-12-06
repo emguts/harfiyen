@@ -5,6 +5,7 @@
 
 import { useSyncExternalStore } from "react";
 import { deleteAsset, getAsset, saveAsset, stripExt } from "./projectStore";
+import { T } from "../i18n";
 
 export interface UserPhoto {
   kind: "image" | "video";
@@ -171,8 +172,8 @@ export const usePhoto = () => useSyncExternalStore(subscribe, () => state);
 
 export async function setPhotoFile(file: File): Promise<void> {
   const video = isVideoBlob(file, file.name);
-  if (video && file.size > MAX_VIDEO_BYTES) throw new Error("Video çok büyük (250 MB üstü).");
-  if (!video && file.size > MAX_IMAGE_BYTES) throw new Error("Fotoğraf çok büyük (25 MB üstü).");
+  if (video && file.size > MAX_VIDEO_BYTES) throw new Error(T.errors.videoTooBig);
+  if (!video && file.size > MAX_IMAGE_BYTES) throw new Error(T.errors.photoTooBig);
   const myGen = ++gen;
   let media: UserPhoto;
   try {
@@ -180,8 +181,8 @@ export async function setPhotoFile(file: File): Promise<void> {
   } catch {
     throw new Error(
       video
-        ? "Bu dosya video olarak açılamadı (MP4, WebM ya da MOV olmalı ve görüntü içermeli)."
-        : "Bu dosya resim olarak açılamadı (JPEG, PNG, WebP ya da SVG olmalı).",
+        ? T.errors.notVideo
+        : T.errors.notImage,
     );
   }
   if (myGen !== gen) {

@@ -8,6 +8,7 @@ import type { MtLang } from "../../../src/engine/languages";
 import { clock } from "../../../src/lib/format";
 import { parseSubtitles } from "../../../src/lib/subtitles";
 import { sourceKey } from "../../../src/lib/translation";
+import { readTerms } from "../../../src/lib/vocabulary";
 import { probe } from "../audio";
 import { removeDub } from "../dub";
 import { isMtLang, LANG_CHOICES, SPEECH_CODES } from "../lang";
@@ -35,6 +36,18 @@ export function registerTranscriptTools(server: McpServer) {
         end: z.number().min(0).optional().describe("Bitiş, saniye"),
         punctuate: z.boolean().default(true).describe("Noktalama ve büyük harf (Seda için)"),
         numbers: z.enum(["rule", "all", "keep"]).default("rule").describe("rule: 1–9 yazıyla, 10 ve üstü rakamla; all: hepsi rakam; keep: dokunma"),
+        terms: z
+          .array(
+            z.object({
+              text: z.string().describe('Yazılışı: "Losomatirid", "iPhone", "Özcan Çelik"'),
+              heard: z.array(z.string()).optional().describe('Modelin yanlış yazdığı biçimler ("lo so ma tirit"); yazıya dökümden sonra text ile değiştirilir'),
+            }),
+          )
+          .max(300)
+          .optional()
+          .describe(
+            "Özel kelimeler: modelin bilmediği isim ve terimler. Model bunları beklenen kelime olarak alır; döküm bitince yanlış yazılışlar düzeltilir, Türkçede addan sonraki ek kesmeyle yazılır (Harfiyen'in). Projeye kaydedilir, export_project ile uygulamaya geçer",
+          ),
         name: z.string().optional(),
         background: Background,
       },
@@ -44,7 +57,8 @@ export function registerTranscriptTools(server: McpServer) {
         const file = abs(a.file);
         const music = a.music || a.vocals;
         const vocals = a.vocals;
-        const { words, duration, detectedLang } = await transcribe({ ...a, file, music, vocals }, report);
+        const terms = readTerms(a.terms);
+        const { words, duration, detectedLang, fixes } = await transcribe({ ...a, file, music, vocals, terms }, report);
         const t = store.create({
           name: a.name ?? basename(file, extname(file)),
           source: file,
@@ -58,9 +72,11 @@ export function registerTranscriptTools(server: McpServer) {
           ...(music && { music: true }),
           ...(music && vocals && { vocals: true }),
           words,
+          ...(terms && { app: { terms } }),
         });
         const lines = render(t, "lines", "transcript");
-        return `${summary(t)}\n\n${preview(lines)}`;
+        const note = terms ? `\nÖzel kelimeler: ${terms.length} kelime, ${fixes} yerde düzeltildi.` : "";
+        return `${summary(t)}${note}\n\n${preview(lines)}`;
       }),
   );
 

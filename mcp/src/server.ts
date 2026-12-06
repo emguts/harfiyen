@@ -18,6 +18,10 @@ import { registerTranscriptTools } from "./tools/transcripts";
 // stdout carries the protocol: anything printed there would corrupt it.
 console.log = console.error;
 
+// onnxruntime turns float16 data into a Float16Array where the runtime has one (Node 26), and onnxruntime-node's
+// binding cannot read that yet. Without it float16 stays a Uint16Array, as on older Node. Before any tensor is made.
+delete (globalThis as { Float16Array?: unknown }).Float16Array;
+
 // The package's own version: package.json sits one level up from both src/server.ts and dist/server.js.
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
 

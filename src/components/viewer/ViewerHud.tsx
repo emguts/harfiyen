@@ -3,6 +3,7 @@ import { ASPECTS, type Aspect, type Crop } from "../../lib/crop";
 import { clock } from "../../lib/format";
 import { IconCollapse, IconCrop, IconExpand, IconPause, IconPlay } from "../icons";
 import { RecDot } from "../Indicators";
+import { T } from "../../i18n";
 
 const HUD_BTN =
   "grid size-[30px] place-items-center rounded-full border-0 bg-white/14 text-white hover:bg-white/26";
@@ -59,7 +60,7 @@ function FullscreenScrubber({
       step={0.01}
       value={t}
       onChange={(e) => onSeek(Number(e.target.value))}
-      aria-label="Konum"
+      aria-label={T.viewer.position}
     />
   );
 }
@@ -119,7 +120,7 @@ export function ViewerHud({
     <>
       {live && !hasWords && (
         <p className="absolute m-0 inline-flex items-center gap-2 text-fg-2">
-          <RecDot /> Dinleniyor, konuşmaya başlayabilirsin
+          <RecDot /> {T.viewer.listening}
         </p>
       )}
       {live && canCrop && (
@@ -130,8 +131,8 @@ export function ViewerHud({
             className={`${HUD_BTN} relative disabled:opacity-40`}
             onClick={onStartCrop}
             disabled={cropLocked}
-            aria-label="Sahne oranı"
-            title="Sahne oranı: 9:16, 4:5, 1:1, 16:9 (C)"
+            aria-label={T.viewer.aspect}
+            title={T.viewer.aspectTip}
           >
             <IconCrop />
             {crop && <span className="absolute top-1 right-1 size-1.5 rounded-full bg-cini" aria-hidden />}
@@ -142,7 +143,7 @@ export function ViewerHud({
         <div
           className={`absolute inset-x-0 bottom-0 flex items-center gap-2.5 bg-linear-to-b from-transparent to-black/60 transition-opacity duration-200 ease-[ease] motion-reduce:transition-none ${hud}`}
         >
-          <button className={HUD_BTN} onClick={onToggle} aria-label={playing ? "Duraklat" : "Oynat"}>
+          <button className={HUD_BTN} onClick={onToggle} aria-label={playing ? T.viewer.pause : T.viewer.play}>
             {playing ? <IconPause /> : <IconPlay />}
           </button>
           <ViewerHudClock
@@ -165,13 +166,13 @@ export function ViewerHud({
               className={`${HUD_BTN} relative ml-auto disabled:opacity-40`}
               onClick={onStartCrop}
               disabled={cropLocked}
-              aria-label={hasPicture ? "Kırp" : "Sahne oranı"}
+              aria-label={hasPicture ? T.viewer.crop : T.viewer.aspect}
               title={
                 cropLocked
-                  ? "Dışa aktarma sürerken değiştirilemez"
+                  ? T.viewer.cropLocked
                   : hasPicture
-                    ? "Kırp ve kadrajla (C)"
-                    : "Sahne oranı: 9:16, 4:5, 1:1, 16:9 (C)"
+                    ? T.viewer.cropTip
+                    : T.viewer.aspectTip
               }
             >
               <IconCrop />
@@ -182,8 +183,8 @@ export function ViewerHud({
           <button
             className={`${HUD_BTN} ${canCrop ? "" : "ml-auto"}`}
             onClick={onToggleFullscreen}
-            aria-label={fullscreen ? "Tam ekrandan çık" : "Tam ekran"}
-            title="Tam ekran (F)"
+            aria-label={fullscreen ? T.viewer.exitFullscreen : T.viewer.fullscreen}
+            title={T.viewer.fullscreenTip}
           >
             {fullscreen ? <IconCollapse /> : <IconExpand />}
           </button>
@@ -197,7 +198,7 @@ export function ViewerHud({
           <div
             className="pointer-events-auto inline-flex items-center gap-0.5 rounded-full bg-black/75 p-0.5 shadow-[0_2px_10px_rgba(0,0,0,0.4)] backdrop-blur-md"
             role="radiogroup"
-            aria-label="Sahne oranı"
+            aria-label={T.viewer.aspect}
           >
             {ASPECTS.filter((a) => a.value !== "free").map((a) => {
               const activeAspect = crop?.aspect ?? "16:9";
@@ -209,11 +210,11 @@ export function ViewerHud({
                   role="radio"
                   aria-checked={pressed}
                   aria-pressed={pressed}
-                  title={`${a.title} (${a.value === "16:9" ? "1920×1080" : a.value === "9:16" ? "1080×1920" : a.value === "4:5" ? "1080×1350" : "1080×1080"})`}
+                  title={`${T.crop.aspects[a.value]} (${a.value === "16:9" ? "1920×1080" : a.value === "9:16" ? "1080×1920" : a.value === "4:5" ? "1080×1350" : "1080×1080"})`}
                   className="h-7 rounded-full border-0 bg-transparent px-3 text-[12px] font-medium text-white/75 transition-colors duration-150 not-aria-pressed:hover:text-white aria-pressed:bg-white aria-pressed:text-black"
                   onClick={() => onPickAspect(a.value)}
                 >
-                  {a.label}
+                  {a.value}
                 </button>
               );
             })}
@@ -226,7 +227,7 @@ export function ViewerHud({
           role="status"
         >
           <span className="size-1.5 animate-pulse rounded-full bg-cini motion-reduce:animate-none" aria-hidden />
-          Hazırlanıyor…
+          {T.viewer.preparing}
         </p>
       )}
       {url && following && !notice && !pickingAspect && (
@@ -235,7 +236,7 @@ export function ViewerHud({
           role="status"
         >
           <span className="size-1.5 animate-pulse rounded-full bg-cini motion-reduce:animate-none" aria-hidden />
-          Yazılanı takip ediyor · oynatınca durur
+          {T.viewer.following}
         </p>
       )}
       {url && notice && (

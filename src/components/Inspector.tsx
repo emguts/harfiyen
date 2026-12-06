@@ -1,16 +1,22 @@
-import { Suspense, useState, type RefObject } from "react";
+import { Suspense, useState, type ComponentProps, type RefObject } from "react";
 import type { CaptionSettings } from "../captions/style";
 import type { GroundPreview } from "../lib/groundPreview";
 import type { DubState, PreviewState, Voice } from "../lib/useDubber";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { lazyNamed, PanelFallback } from "./LazyPanel";
 import { TranscribeTab, type TranscribeTabProps } from "./TranscribeTab";
+import type { DubPanel as DubPanelType } from "./DubPanel";
+import type { FacesSection as FacesSectionType } from "./FacesSection";
+import type { TemplateSection as TemplateSectionType } from "./Templates";
 import { Pane, PaneBody } from "./ui";
+import { T } from "../i18n";
 
 // Each tab's studio is fetched when the tab is first shown.
 const CaptionStudio = lazyNamed(() => import("./CaptionStudio"), "CaptionStudio");
 const SceneStudio = lazyNamed(() => import("./SceneStudio"), "SceneStudio");
 const DubPanel = lazyNamed(() => import("./DubPanel"), "DubPanel");
+const TemplateSection = lazyNamed(() => import("./Templates"), "TemplateSection");
+const FacesSection = lazyNamed(() => import("./FacesSection"), "FacesSection");
 
 const TAB =
   "h-[26px] flex-1 rounded-[5px] border-0 bg-transparent text-[12px] font-medium tracking-[-0.01em] text-fg-2 transition-all duration-150 ease-[ease] hover:not-aria-selected:text-fg aria-selected:bg-raised aria-selected:font-[550] aria-selected:text-fg-strong aria-selected:shadow-[0_1px_3px_var(--shadow-pop),inset_0_1px_0_var(--tint)]";
@@ -18,10 +24,10 @@ const TAB =
 export type InspectorTab = "captions" | "scene" | "transcribe" | "dub";
 
 const TABS: { id: InspectorTab; label: string }[] = [
-  { id: "captions", label: "Altyazı" },
-  { id: "scene", label: "Sahne" },
-  { id: "transcribe", label: "Metin" },
-  { id: "dub", label: "Seslendirme" },
+  { id: "captions", label: T.inspector.tabCaptions },
+  { id: "scene", label: T.inspector.tabScene },
+  { id: "transcribe", label: T.inspector.tabText },
+  { id: "dub", label: T.inspector.tabDub },
 ];
 
 export type InspectorProps = TranscribeTabProps & {
@@ -48,12 +54,17 @@ export type InspectorProps = TranscribeTabProps & {
   voice: Voice;
   onVoice: (v: Voice) => void;
   preview: PreviewState;
-  onListen: () => void;
+  onListen: (speaker?: number) => void;
+  speakerVoices: ComponentProps<typeof DubPanelType>["speakerVoices"];
   /** The dub needs the translation first: it is made, then read. */
   canTranslateDub: boolean;
   onTranslateDub: () => void;
   /** How many words are censored (bleeped). */
   bleepCount?: number;
+  /** Finding the faces of the video. */
+  faces: ComponentProps<typeof FacesSectionType>;
+  /** The user's templates, at the top of the captions tab. */
+  templates: ComponentProps<typeof TemplateSectionType>;
   /** The language of the captions shown. */
   captionLang: string;
   tab?: InspectorTab;
@@ -87,6 +98,7 @@ export function Inspector(props: InspectorProps) {
     onVoice,
     preview,
     onListen,
+    speakerVoices,
     translate,
     translation,
     translationLang,
@@ -97,6 +109,8 @@ export function Inspector(props: InspectorProps) {
     sourceLang,
     bleepCount,
     speakers,
+    faces,
+    templates,
     captionLang,
     tab: controlledTab,
     onTab,
@@ -143,7 +157,10 @@ export function Inspector(props: InspectorProps) {
                 onScene={() => setTab("scene")}
                 speakerCount={speakers.speakers?.names.length}
                 bleepCount={bleepCount}
-              />
+                hasFaces={!!faces.faces?.tracks.length}
+              >
+                <TemplateSection {...templates} />
+              </CaptionStudio>
             ) : tab === "scene" ? (
               <SceneStudio
                 settings={settings}
@@ -152,7 +169,9 @@ export function Inspector(props: InspectorProps) {
                 onCaptions={() => setTab("captions")}
                 video={!audioOnly}
                 disabled={burning}
-              />
+              >
+                {!audioOnly && <FacesSection {...faces} />}
+              </SceneStudio>
             ) : tab === "dub" ? (
               <DubPanel
                 state={dub}
@@ -172,6 +191,7 @@ export function Inspector(props: InspectorProps) {
                 onVoice={onVoice}
                 preview={preview}
                 onListen={onListen}
+                speakerVoices={speakerVoices}
                 translation={translation}
                 translationLang={translationLang}
                 sourceLang={sourceLang}

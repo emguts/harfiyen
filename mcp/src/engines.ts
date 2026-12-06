@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as ortNode from "onnxruntime-node";
 import { SpeakerEmbedder } from "../../src/diarize";
+import { FaceDetector } from "../../src/faces/detect";
 import { DuyuEngine, type DuyuConfig } from "../../src/duyu";
 import { Engine, type ModelConfig } from "../../src/engine";
 import type { EncoderProvider, Ort } from "../../src/engine/models";
@@ -152,6 +153,9 @@ export const speakerEmbedder = (_: "speakers"): Promise<SpeakerEmbedder> =>
     const dir = requireUnit("speakers");
     return SpeakerEmbedder.create(ort, readBytes(join(dir, "campplus.onnx")), "cpu");
   });
+
+export const faceDetector = (_: "faces"): Promise<FaceDetector> =>
+  modelCache.get("faces", 1, async () => FaceDetector.create(ort, readBytes(join(requireUnit("faces"), "yunet.onnx")), "cpu"));
 
 export const vocalModel = (): Promise<VocalModel> =>
   modelCache.get("vocals", 460, async () => {

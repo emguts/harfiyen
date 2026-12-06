@@ -88,10 +88,12 @@ export const UNITS: Record<string, Unit> = {
     files: ["mel-roformer.fp16.onnx"],
     mb: 443,
   },
+  faces: { id: "faces", name: "Yüz bulma", dir: "yunet-face", probe: "model.json", files: ["yunet.onnx"], mb: 1 },
   "voice-ema": { id: "voice-ema", name: "Seslendirme: EMA Lightning", dir: "ema-lightning", probe: "model.json", mb: 37 },
   "voice-mini": { id: "voice-mini", name: "Seslendirme: Antalia Mini", dir: "antalia-mini", probe: "model.json", mb: 24 },
   "voice-ahenk": { id: "voice-ahenk", name: "Seslendirme: Ahenk Cep", dir: "ahenk-cep", probe: "model.json", mb: 18 },
   "voice-supertonic": { id: "voice-supertonic", name: "Seslendirme: Supertonic 3", dir: "supertonic-3", probe: "model.json", mb: 203 },
+  "voice-chatterbox": { id: "voice-chatterbox", name: "Seslendirme: Chatterbox (konuşmacının kendi sesi)", dir: "chatterbox-v2", probe: "model.json", mb: 866 },
 };
 
 const MT_MB: Record<string, number> = { "tr-en": 357, "en-tr": 357, "de-en": 131, "en-de": 131, "fr-en": 133, "en-fr": 133, "es-en": 141, "en-es": 141, "ru-en": 138, "en-ru": 138 };
@@ -200,6 +202,7 @@ export function installed() {
     punctuation: ready("punct"),
     speakers: ready("speakers"),
     vocals: ready("vocals"),
+    faces: ready("faces"),
     translation: Object.fromEntries(MT_PAIRS.map((p) => [p, ready(`translate-${p}`)])),
     /** What can be downloaded, with sizes; download_models fetches it after the user agrees. */
     missing: Object.values(UNITS)

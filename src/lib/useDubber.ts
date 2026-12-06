@@ -5,28 +5,15 @@ import { dubWav, type DubClip } from "../tts/dub";
 import type { StoredDub } from "./projectStore";
 import { RATE } from "../tts/ema";
 import { splitSentences } from "./translation";
-import { isMtLang } from "../engine/languages";
-import type { DubLang, DubLine, DubOverflow, FromTts, ToTts, Voice, VoiceModel } from "../worker/tts.worker";
+import type { DubLine, DubOverflow, DubSource, FromTts, ToTts } from "../worker/tts.worker";
+import { sameVoice, type DubLang, type Voice, type VoiceModel } from "../tts/voice";
 import { useIdleWorker } from "./useIdleWorker";
 
-export type { DubLang, DubOverflow, Voice, VoiceModel };
-export const DEFAULT_VOICE: Voice = { lang: "tr", model: "ema", style: "M3", pitch: 0, seed: 0 };
+export type { DubLang, DubOverflow, DubSource, Voice, VoiceModel };
+export { DEFAULT_VOICE, fitVoice, isOwnVoice, sameVoice, sameVoices, voiceFor } from "../tts/voice";
 
 /** Unload and terminate the idle TTS worker after 30s so its ONNX/WebGPU/WASM memory is reclaimed. */
 const IDLE_MS = 30_000;
-
-/** Only Supertonic reads a language other than Turkish; a saved voice from before languages reads Turkish. */
-export function fitVoice(v: Voice): Voice {
-  const lang = isMtLang(v.lang) ? v.lang : "tr";
-  return { ...v, lang, model: lang === "tr" ? v.model : "supertonic" };
-}
-
-export const sameVoice = (a: Voice, b: Voice) =>
-  a.lang === b.lang &&
-  a.model === b.model &&
-  a.style === b.style &&
-  a.pitch === b.pitch &&
-  a.seed === b.seed;
 /** Read when the transcript has no line yet. */
 const SAMPLE: Record<DubLang, string> = {
   tr: "Merhaba, seslendirme bu sesle yapılacak.",
@@ -72,8 +59,41 @@ export function textFromWords(words: Word[]): string {
   return cues.map(cueText).join("\n");
 }
 
-/** What the dub reads: `words` a sentence or a caption line at a time (dubBySentence). */
+/**
+ * What the dub reads: `words` a sentence or a caption line at a time (dubBySentence). Words that carry their
+ * speaker (labelWords) are read a speaker at a time too: a line where another one takes over is cut there, so
+ * each part can be read in its own speaker's voice.
+ */
 function dubLines(words: Word[], bySentence: boolean): SpokenLine[] {
+  return lines(words, bySentence).flatMap((l) => bySpeaker(words, l));
+}
+
+function bySpeaker(words: Word[], l: SpokenLine): SpokenLine[] {
+  const speaker = words[l.first]?.speaker;
+  if (speaker === undefined) return [l];
+  const out: SpokenLine[] = [];
+  let from = l.first;
+  const close = (to: number) => {
+    const part = words.slice(from, to);
+    out.push({
+      start: part[0].start,
+      end: part[part.length - 1].end,
+      text: part.map((w) => w.text).join(" "),
+      first: from,
+      count: to - from,
+      speaker: part[0].speaker,
+    });
+    from = to;
+  };
+  const to = l.first + l.count;
+  for (let i = l.first + 1; i < to; i++) if (words[i].speaker !== words[i - 1].speaker) close(i);
+  // A line said by one speaker keeps its own text, as it was put together.
+  if (from === l.first) return [{ ...l, speaker }];
+  close(to);
+  return out;
+}
+
+function lines(words: Word[], bySentence: boolean): SpokenLine[] {
   const imported = importedCues(words);
   if (imported)
     return imported.map((c) => ({
@@ -100,10 +120,11 @@ function dubLines(words: Word[], bySentence: boolean): SpokenLine[] {
   }));
 }
 
-/** A line of the dub, and the `count` words from `first` it reads. */
+/** A line of the dub, and the `count` words from `first` it reads; `speaker`, who says them, when known. */
 interface SpokenLine extends DubLine {
   first: number;
   count: number;
+  speaker?: number;
 }
 
 type StoredClip = StoredDub["clips"][number];
@@ -193,7 +214,8 @@ function timeToDub(
 export function dubKey(words: Word[]): string {
   let h = 0x811c9dc5;
   for (const w of words) {
-    const s = `${w.text}@${Math.round(w.start * 1000)} `;
+    // Who says a word only counts when the speakers are read in their own voices (the words then carry it).
+    const s = `${w.text}@${Math.round(w.start * 1000)}${w.speaker === undefined ? "" : `#${w.speaker}`} `;
     for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
   }
   return `${words.length}:${(h >>> 0).toString(16)}`;
@@ -227,6 +249,7 @@ export function storedDub(d: Extract<DubState, { status: "done" }>): StoredDub {
   const existing = pcm16ByState.get(d);
   return {
     voice: d.voice,
+    ...(d.voices.length && { voices: d.voices }),
     key: d.key,
     end: d.end,
     duration: d.duration,
@@ -269,6 +292,8 @@ export type DubState =
       timed: Word[];
       restored?: boolean;
       voice: Voice;
+      /** Per speaker, the voice they were read in; empty when everyone was read in `voice`. */
+      voices: Voice[];
       end: number;
       overflow: DubOverflow | null;
       elapsed: number;
@@ -294,6 +319,7 @@ export function useDubber() {
     duration: number;
     end: number;
     voice: Voice;
+    voices: Voice[];
     onDone?: (r: DubResult) => void;
   } | null>(null);
   const [state, setState] = useState<DubState>({ status: "idle" });
@@ -316,6 +342,7 @@ export function useDubber() {
 
   const { jobId, ensure, post, armIdle } = useIdleWorker<FromTts>({
     create: () => new Worker(new URL("../worker/tts.worker.ts", import.meta.url), { type: "module" }),
+    locale: true,
     idleMs: IDLE_MS,
     unload: true,
     isBusy: () => dubBusy.current || previewBusy.current,
@@ -357,7 +384,7 @@ export function useDubber() {
           dubBusy.current = false;
           armIdle();
           if (!p) break;
-          const { words, lines, duration, end, voice, onDone } = p;
+          const { words, lines, duration, end, voice, voices, onDone } = p;
           const last = m.clips.at(-1);
           const totalDuration = Math.max(duration, last ? last.start + last.audio.length / RATE : 0);
           const pcm16: StoredClip[] = m.clips.map((c) => ({
@@ -377,6 +404,7 @@ export function useDubber() {
               duration: totalDuration,
               timed,
               voice,
+              voices,
               end: finalEnd,
               overflow: m.overflow,
               elapsed: m.elapsed,
@@ -425,7 +453,11 @@ export function useDubber() {
   const url = state.status === "done" ? state.url : null;
   useEffect(() => () => void (url && URL.revokeObjectURL(url)), [url]);
 
-  /** `end`: where the dub must be over by (the video's end, or the trim's); 0 for standalone text. */
+  /**
+   * `end`: where the dub must be over by (the video's end, or the trim's); 0 for standalone text. `voices`: per
+   * speaker, the voice they are read in, for words that carry their speaker; empty reads everyone in `voice`.
+   * `source`: where the speakers' own voices are taken from, for those read in them.
+   */
   const dub = useCallback(
     (
       words: Word[],
@@ -434,6 +466,8 @@ export function useDubber() {
       voice: Voice,
       bySentence: boolean,
       onDone?: (r: DubResult) => void,
+      voices: Voice[] = [],
+      source?: DubSource,
     ) => {
       if (dubBusy.current) {
         post({ type: "cancel", jobId: jobId.current } satisfies ToTts);
@@ -441,23 +475,43 @@ export function useDubber() {
       const id = ++jobId.current;
       dubBusy.current = true;
       const lines = dubLines(words, bySentence);
-      pending.current = { words, lines, duration, end, voice, onDone };
+      pending.current = { words, lines, duration, end, voice, voices, onDone };
       setState({ status: "running", done: 0, total: 0 });
       ensure().postMessage({
         type: "dub",
         jobId: id,
-        lines: lines.map(({ start, end, text }) => ({ start, end, text })),
+        lines: lines.map(({ start, end, text, speaker }) => {
+          const own = speaker === undefined ? undefined : voices[speaker];
+          return {
+            start,
+            end,
+            text,
+            ...(own && !sameVoice(own, voice) && { voice: own }),
+            ...(speaker !== undefined && { speaker }),
+          };
+        }),
         duration,
         end,
         voice,
+        source,
       } satisfies ToTts);
     },
     [ensure],
   );
 
-  /** Reads the first line of `words` with `voice`; a second call while one runs stops it. */
+  /**
+   * Reads the first line of `words` with `voice` (the first `speaker` says, when given); a second call while one
+   * runs stops it. `voiceSource`: where a speaker's own voice is taken from.
+   */
   const listen = useCallback(
-    (words: Word[], voice: Voice, bySentence: boolean, sampleText?: string) => {
+    (
+      words: Word[],
+      voice: Voice,
+      bySentence: boolean,
+      sampleText?: string,
+      speaker?: number,
+      voiceSource?: DubSource,
+    ) => {
       stopSample();
       if (previewBusy.current) {
         post({ type: "cancel", jobId: -previewId.current } satisfies ToTts);
@@ -471,10 +525,19 @@ export function useDubber() {
         return;
       }
       const source = sampleText?.trim() ? wordsFromText(sampleText) : words;
-      const text = dubLines(source, bySentence)[0]?.text.trim() || SAMPLE[voice.lang];
+      const read = dubLines(source, bySentence);
+      const line = speaker === undefined ? read[0] : read.find((l) => l.speaker === speaker);
+      const text = line?.text.trim() || SAMPLE[voice.lang];
       previewBusy.current = true;
       setPreview({ status: "running" });
-      ensure().postMessage({ type: "preview", jobId: -id, text, voice } satisfies ToTts);
+      ensure().postMessage({
+        type: "preview",
+        jobId: -id,
+        text,
+        voice,
+        ...(line?.speaker !== undefined && { speaker: line.speaker }),
+        source: voiceSource,
+      } satisfies ToTts);
     },
     [ensure, stopSample, preview.status, armIdle],
   );
@@ -518,6 +581,7 @@ export function useDubber() {
           timed,
           restored: true,
           voice: d.voice,
+          voices: d.voices ?? [],
           end: d.end,
           overflow: d.overflow,
           elapsed: d.elapsed,

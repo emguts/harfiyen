@@ -13,6 +13,7 @@ import { readStorage, writeStorage } from "./storage";
 import { unloadAndTerminate } from "./terminateWorker";
 import { watchWorker } from "./useIdleWorker";
 import type { Translation } from "./translation";
+import { T, tellWorkerLocale } from "../i18n";
 
 /** Unload and terminate the idle ASR worker after 20s so its WASM/WebGPU memory is reclaimed quickly. */
 const IDLE_MS = 20_000;
@@ -120,7 +121,7 @@ function loadProvider(): ProviderChoice {
   return v === "webgpu" || v === "wasm" ? v : "auto";
 }
 
-const GPU_FAILED = "Ekran kartı (WebGPU) hata verdi, işlemci (WASM) kullanılıyor.";
+const GPU_FAILED = T.errors.gpuFailedCpu;
 
 const EMPTY_F32 = new Float32Array(0);
 
@@ -309,6 +310,7 @@ export function useTranscriber() {
 
   const spawn = useCallback(() => {
     const w = new Worker(new URL("../worker/asr.worker.ts", import.meta.url), { type: "module" });
+    tellWorkerLocale(w);
     workerRef.current = w;
     watchWorker(w, (message) => {
       if (workerRef.current === w) onWorkerCrash.current(message);
@@ -484,7 +486,7 @@ export function useTranscriber() {
               update(m.jobId, (x) => ({
                 ...x,
                 status: "error",
-                error: "Bu dosyanın sesi tarayıcıda çözülemedi. MP4, WebM, MP3, M4A veya WAV olarak kaydedip yeniden dene.",
+                error: T.errors.audioUndecodable,
               }));
               armIdle();
               break;
@@ -522,9 +524,9 @@ export function useTranscriber() {
       clearIdle();
       clearBuffers();
       settleReady(false);
-      for (const w of punctWaiters.current.values()) w.reject(new Error("Yarıda kaldı"));
+      for (const w of punctWaiters.current.values()) w.reject(new Error(T.errors.interrupted));
       punctWaiters.current.clear();
-      for (const w of alignWaiters.current.values()) w.reject(new Error("Yarıda kaldı"));
+      for (const w of alignWaiters.current.values()) w.reject(new Error(T.errors.interrupted));
       alignWaiters.current.clear();
       const w = workerRef.current;
       workerRef.current = null;
@@ -553,10 +555,10 @@ export function useTranscriber() {
       workerProvider.current = p;
       cpuReason.current = reason;
       settleReady(false);
-      for (const w of punctWaiters.current.values()) w.reject(new Error("Yarıda kaldı"));
+      for (const w of punctWaiters.current.values()) w.reject(new Error(T.errors.interrupted));
       punctWaiters.current.clear();
       setPunct({ phase: "idle" });
-      for (const w of alignWaiters.current.values()) w.reject(new Error("Yarıda kaldı"));
+      for (const w of alignWaiters.current.values()) w.reject(new Error(T.errors.interrupted));
       alignWaiters.current.clear();
       setAligning(null);
       setVocals({ phase: "idle" });
@@ -902,7 +904,7 @@ export function useTranscriber() {
     const m = modelInfo(workerModel.current);
     if (m.gpuOnly) {
       // No CPU to fall back to: say so and leave the choice to the user.
-      const message = `Ekran kartı hata verdi. ${m.name} işlemcide çalışmaz; Seda ile deneyebilirsin.`;
+      const message = T.errors.gpuFailedModel(m.name);
       restartWorker(workerProvider.current);
       setEngineState({ phase: "error", message });
       if (j?.status === "running") {
@@ -919,7 +921,7 @@ export function useTranscriber() {
         ...x,
         status: "error",
         tentative: [],
-        error: "Ekran kartı hata verdi, kayıt durduruldu. İşlemciyle yeniden kaydedebilirsin.",
+        error: T.errors.gpuFailedRecording,
       }));
     } else if (j?.status === "running" && j.file) {
       transcribe(j.options, j.range);

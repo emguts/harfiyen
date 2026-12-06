@@ -15,11 +15,10 @@ export interface ModelInfo {
   /** Which engine runs it. */
   engine: "seda" | "duyu" | "whisper";
   name: string;
-  /** Short tag next to the name. */
-  tier: string;
-  note: string;
+  // Its tag and note are the interface's: T.models[id].
   /** Approximate first download, ONNX runtime included. */
-  size: string;
+  /** Megabytes. */
+  downloadMb: number;
   /** Model and weight precision, for the inspector and exports. */
   spec: string;
   dir: string;
@@ -50,9 +49,7 @@ export const MODELS: ModelInfo[] = [
     id: "seda",
     engine: "seda",
     name: "Seda",
-    tier: "Hızlı",
-    note: "Küçük ve hızlı; canlı kayıtta ve her cihazda çalışır.",
-    size: "190 MB",
+    downloadMb: 190,
     spec: "seda-v0.2",
     dir: "seda-v0.2",
     files: [
@@ -77,9 +74,7 @@ export const MODELS: ModelInfo[] = [
     id: "mihu",
     engine: "seda",
     name: "Mihu",
-    tier: "Çok hızlı",
-    note: "Küçük ve düşük gecikmeli; canlı kayıtta ve her cihazda çalışır.",
-    size: "70 MB",
+    downloadMb: 70,
     spec: "turkish-stt-66m-v2",
     dir: "turkish-stt-66m-v2",
     files: [
@@ -101,9 +96,7 @@ export const MODELS: ModelInfo[] = [
     id: "duyu",
     engine: "duyu",
     name: "Duyu",
-    tier: "Hafif",
-    note: "Küçük; noktalama ve büyük harfi kendisi yazar. İşlemcide çalışır; canlı kayıtta kullanılmaz.",
-    size: "85 MB",
+    downloadMb: 85,
     spec: "Duyu-small (int8)",
     dir: "duyu-small",
     files: ["encoder_pre.onnx", "encoder_pass.onnx", "encoder_post.onnx", "decoder.onnx", "fbank.bin", "tokens.json"],
@@ -119,9 +112,7 @@ export const MODELS: ModelInfo[] = [
     id: "whisper-turbo-q4",
     engine: "whisper",
     name: "Whisper Turbo Hafif",
-    tier: "Daha küçük",
-    note: "Whisper Turbo'nun 4 bitlik hâli: üçte bir boyutta, zor seste biraz daha fazla hata. Ekran kartı gerekir; canlı kayıtta kullanılmaz.",
-    size: "600 MB",
+    downloadMb: 600,
     spec: "whisper-large-v3-turbo (q4f16 encoder, q4f16 decoder)",
     dir: "whisper-large-v3-turbo",
     files: ["encoder_model_q4f16.onnx", "decoder_model_merged_q4f16.onnx", "vocab.json", "silero_vad.onnx"],
@@ -137,9 +128,7 @@ export const MODELS: ModelInfo[] = [
     id: "whisper-turbo",
     engine: "whisper",
     name: "Whisper Turbo",
-    tier: "Yüksek doğruluk",
-    note: "En az hata, noktalama ve rakamlarla yazar. Büyük indirme, ekran kartı gerekir; canlı kayıtta kullanılmaz.",
-    size: "1,5 GB",
+    downloadMb: 1500,
     spec: "whisper-large-v3-turbo (fp16 encoder, q4f16 decoder)",
     dir: "whisper-large-v3-turbo",
     files: ["encoder_model_fp16.onnx", "decoder_model_merged_q4f16.onnx", "vocab.json", "silero_vad.onnx"],
@@ -167,7 +156,7 @@ export const modelFileUrl = (m: ModelInfo, file: string) => `${MODELS_BASE}/${m.
 
 // ---- every downloadable model ----
 
-export type PackKind = "asr" | "vocals" | "punct" | "mt" | "tts" | "speakers";
+export type PackKind = "asr" | "vocals" | "punct" | "mt" | "tts" | "speakers" | "faces";
 
 /**
  * A set of files downloaded together: a speech model above, or one of the
@@ -177,8 +166,10 @@ export type PackKind = "asr" | "vocals" | "punct" | "mt" | "tts" | "speakers";
 export interface ModelPack {
   id: string;
   kind: PackKind;
-  name: string;
-  note: string;
+  /** The model's own name; the helpers have none (the interface names them, see lib/modelText). */
+  name?: string;
+  /** A translation model's direction. */
+  pair?: MtPair;
   dir: string;
   /** The directory's manifest; its `files` gives each file's exact size. */
   manifest: string;
@@ -190,8 +181,6 @@ export interface ModelPack {
 export const PUNCT_PACK: ModelPack = {
   id: "punct",
   kind: "punct",
-  name: "Noktalama",
-  note: "Seda'nın dökümüne nokta, virgül, büyük harf ve kesme işareti ekler.",
   dir: "seda-formatter",
   manifest: "model.json",
   files: ["formatter.int8.onnx", "vocab.json"],
@@ -204,7 +193,6 @@ export const VOCALS_PACK: ModelPack = {
   id: "vocals",
   kind: "vocals",
   name: "Vokal ayırma",
-  note: "Mel-Band RoFormer (Kimberley Jensen, MIT); müzik modunda Whisper'dan önce şarkıdaki sesi çalgılardan ayırır.",
   dir: "mel-roformer",
   manifest: "model.json",
   files: ["mel-roformer.fp16.onnx"],
@@ -215,11 +203,20 @@ export const VOCALS_PACK: ModelPack = {
 export const SPEAKER_PACK: ModelPack = {
   id: "speakers",
   kind: "speakers",
-  name: "Konuşmacılar",
-  note: "3D-Speaker CAM++; kayıtta kimin ne zaman konuştuğunu sesinden ayırır.",
   dir: "3dspeaker-campplus",
   manifest: "model.json",
   files: ["campplus.onnx"],
+  gpuOnly: false,
+  needsF16: false,
+};
+
+/** YuNet (OpenCV Zoo, MIT): finds the faces in a picture. */
+export const FACE_PACK: ModelPack = {
+  id: "faces",
+  kind: "faces",
+  dir: "yunet-face",
+  manifest: "model.json",
+  files: ["yunet.onnx"],
   gpuOnly: false,
   needsF16: false,
 };
@@ -233,34 +230,13 @@ const MT_REPOS: Partial<Record<MtPair, string>> = {
   "en-tr": "opus-mt-tc-big-en-tr",
 };
 
-const MT_NAMES: Record<MtLang, string> = {
-  tr: "Türkçe",
-  en: "İngilizce",
-  de: "Almanca",
-  fr: "Fransızca",
-  es: "İspanyolca",
-  ru: "Rusça",
-};
-
-/** The language names with the "to" ending. */
-const MT_TO: Record<MtLang, string> = {
-  tr: "Türkçeye",
-  en: "İngilizceye",
-  de: "Almancaya",
-  fr: "Fransızcaya",
-  es: "İspanyolcaya",
-  ru: "Rusçaya",
-};
-
 const mtPack = (pair: MtPair): ModelPack => {
-  const [from, to] = pair.split("-") as [MtLang, MtLang];
   const dir = MT_REPOS[pair] ?? `opus-mt-${pair}`;
   return {
     // The two Turkish packs keep the ids they were first stored under.
     id: pair === "tr-en" ? "mt" : pair === "en-tr" ? "mt-en-tr" : `mt-${pair}`,
     kind: "mt",
-    name: pair === "tr-en" ? "İngilizce çeviri" : pair === "en-tr" ? "Türkçe çeviri" : `${MT_NAMES[from]} → ${MT_NAMES[to]} çeviri`,
-    note: `${dir}; ${MT_NAMES[from]} transkripti cümle cümle ${MT_TO[to]} çevirir.`,
+    pair,
     dir,
     manifest: "model.json",
     files: ["encoder.int8.onnx", "decoder.int8.onnx", "spm.json"],
@@ -286,7 +262,6 @@ export const VOICE_PACKS = {
     id: "tts-ema",
     kind: "tts",
     name: "EMA Lightning",
-    note: "Seslendirme sesi.",
     dir: "ema-lightning",
     manifest: "model.json",
     files: ["text.onnx", "sound.onnx", "decoder.onnx", "normalizer.wasm"],
@@ -297,7 +272,6 @@ export const VOICE_PACKS = {
     id: "tts-mini",
     kind: "tts",
     name: "Antalia Mini",
-    note: "Seslendirme sesi.",
     dir: "antalia-mini",
     manifest: "model.json",
     files: ["text.onnx", "cond.onnx", "flow.onnx", "vocoder.fp16.onnx", "frontend-data.json.gz"],
@@ -308,7 +282,6 @@ export const VOICE_PACKS = {
     id: "tts-ahenk",
     kind: "tts",
     name: "Ahenk Cep",
-    note: "Seslendirme sesi; rakamları, tarihleri ve kısaltmaları en iyi okuyan.",
     dir: "ahenk-cep",
     manifest: "model.json",
     files: ["text.f16.onnx", "cond.f16.onnx", "step.f16.onnx", "decoder.f16.onnx"],
@@ -319,7 +292,6 @@ export const VOICE_PACKS = {
     id: "tts-supertonic",
     kind: "tts",
     name: "Supertonic 3",
-    note: "Seslendirme sesi; Türkçe, İngilizce, Almanca, Fransızca, İspanyolca ve Rusça okur.",
     dir: "supertonic-3",
     manifest: "model.json",
     files: [
@@ -333,6 +305,28 @@ export const VOICE_PACKS = {
     gpuOnly: false,
     needsF16: false,
   },
+  chatterbox: {
+    id: "tts-chatterbox",
+    kind: "tts",
+    name: "Chatterbox",
+    dir: "chatterbox-v2",
+    manifest: "model.json",
+    files: [
+      "speech_encoder_q8.onnx",
+      "speech_encoder_q8.onnx_data",
+      "embed_tokens_v2.onnx",
+      "embed_tokens_v2.onnx_data",
+      "language_model_v2_q4.onnx",
+      "language_model_v2_q4.onnx_data",
+      "conditional_decoder_n6.onnx",
+      "conditional_decoder_n6.onnx_data",
+      "tokenizer.json",
+      "voice-male.pcm",
+      "voice-female.pcm",
+    ],
+    gpuOnly: true,
+    needsF16: true,
+  },
 } satisfies Record<string, ModelPack>;
 
 export const PACKS: ModelPack[] = [
@@ -341,7 +335,6 @@ export const PACKS: ModelPack[] = [
       id: m.id,
       kind: "asr",
       name: m.name,
-      note: m.note,
       dir: m.dir,
       manifest: "model.json",
       files: m.files,
@@ -352,11 +345,13 @@ export const PACKS: ModelPack[] = [
   VOCALS_PACK,
   PUNCT_PACK,
   SPEAKER_PACK,
+  FACE_PACK,
   ...PAIRS.map((p) => MT_PACKS[p]),
   VOICE_PACKS.ema,
   VOICE_PACKS.mini,
   VOICE_PACKS.ahenk,
   VOICE_PACKS.supertonic,
+  VOICE_PACKS.chatterbox,
 ];
 
 export const packFileUrl = (p: ModelPack, file: string) => `${MODELS_BASE}/${p.dir}/${file}`;

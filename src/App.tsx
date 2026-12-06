@@ -32,7 +32,7 @@ import { warmManifests } from "./lib/modelLibrary";
 import { usePhoto } from "./lib/photo";
 import { PROJECT_EXT, projectTitle } from "./lib/projectStore";
 import { snapToShots } from "./lib/shots";
-import { labelWords, merge as mergeSpeakers, rename as renameSpeaker } from "./lib/speakers";
+import { labelWords, merge as mergeSpeakers, rename as renameSpeaker, setVoice as setSpeakerVoice } from "./lib/speakers";
 import { readStorage, writeStorage } from "./lib/storage";
 import { offFrame, snapToFrames } from "./lib/timing";
 import { sourceKey, type Translation, type TranslationLang } from "./lib/translation";
@@ -47,11 +47,12 @@ import { usePlayer } from "./lib/usePlayer";
 import {
   baseName,
   EMPTY_BANDS,
-  forNewProject,
-  loadSettings,
+  newProjectJumpCut,
+  newProjectSettings,
   NO_CUTS,
-  offJumpCut,
   optionsFor,
+  saveJumpCut,
+  saveSettings,
   useProjectLifecycle,
 } from "./lib/useProjectLifecycle";
 import { useProjects } from "./lib/useProjects";
@@ -78,6 +79,16 @@ import {
   type VideoOutput,
 } from "./lib/videoOutput";
 import { DEFAULT_MODEL, modelInfo, modelKnows, MODELS, type ModelId } from "./models";
+import type { SettingsSection } from "./components/Settings";
+import type { Faces } from "./faces";
+import { facesOnFrame } from "./faces/avoid";
+import { canFollow, followPath, matchSpeakers, placementAt, talkByMouth } from "./faces/reframe";
+import { T } from "./i18n";
+import { facesProgress, useFaces } from "./lib/useFaces";
+import { useProjectTemplates } from "./lib/useProjectTemplates";
+import { frameOf, lookOf } from "./lib/templates";
+import { hotwords, joinTerms, myTerms, type Term } from "./lib/vocabulary";
+import type { DecodeOptions } from "./engine";
 import type { LogoLayer } from "./render/logoLayer";
 
 const NO_SHOTS: number[] = [];
@@ -117,6 +128,8 @@ export function App() {
 
   const [notice, setNotice] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** The section Settings opens at; undefined: where it was left. */
+  const [settingsAt, setSettingsAt] = useState<SettingsSection>();
   const [offline, setOffline] = useState(
     () => typeof navigator !== "undefined" && navigator.onLine === false,
   );
@@ -147,21 +160,49 @@ export function App() {
     writeStorage("harfiyen.vocals", vocals ? "1" : "0");
   }, [vocals]);
 
-  const [settings, setSettings] = useState<CaptionSettings>(loadSettings);
-  useEffect(() => {
-    writeStorage("harfiyen.captions", JSON.stringify(settings));
-  }, [settings]);
-
+  // The look and the jump cut a new project starts with; opening a project does not change what is remembered.
+  const [settings, setSettings] = useState<CaptionSettings>(newProjectSettings);
   const [crop, setCrop] = useState<Crop | null>(null);
-  const [jumpCut, setJumpCut] = useState<JumpCut>(offJumpCut);
-  useEffect(() => {
-    const { gap, pad, fillers } = jumpCut;
-    writeStorage("harfiyen.jumpCut", JSON.stringify({ gap, pad, fillers }));
-  }, [jumpCut]);
+  const [jumpCut, setJumpCut] = useState<JumpCut>(newProjectJumpCut);
+  /** Where the faces of the video are, once found; belongs to the project. */
+  const [faces, setFaces] = useState<Faces | null>(null);
+  /** The faces found are marked with boxes on the player (to check them; off unless asked). */
+  const [showFaces, setShowFaces] = useState(false);
+  /** The project's words the models do not know ("Özel kelimeler"); the user's own are added to them. */
+  const [terms, setTerms] = useState<Term[]>([]);
+  const termsNow = useRef(terms);
+  termsNow.current = terms;
+  /** `o` with the words to expect: the project's (`project`, the open one's by default) and the user's own. */
+  const withWords = useCallback((o: DecodeOptions, project: Term[] = termsNow.current): DecodeOptions => {
+    const words = hotwords(joinTerms(project, myTerms(), o.lang ?? "tr"));
+    return words.length ? { ...o, hotwords: words } : o;
+  }, []);
 
   const burner = useBurner();
   const resetBurn = burner.reset;
   const canResetBurn = burner.state.status === "done" || burner.state.status === "error";
+
+  // The user's own changes: remembered for the next project, and an export made before is out of date.
+  const changeJumpCut = (j: JumpCut) => {
+    setJumpCut(j);
+    saveJumpCut(j);
+    if (canResetBurn) resetBurn();
+  };
+  const changeSettings = (s: CaptionSettings) => {
+    setSettings(s);
+    saveSettings(s);
+    if (canResetBurn) resetBurn();
+  };
+  const templates = useProjectTemplates({
+    job,
+    settings,
+    crop,
+    jumpCut,
+    setSettings,
+    setJumpCut,
+    changeSettings,
+    changeJumpCut,
+  });
 
   const [videoOutput, setVideoOutput] = useState<VideoOutput>(loadOutput);
   const reels = crop?.aspect === "9:16";
@@ -207,6 +248,7 @@ export function App() {
 
   const translator = useTranslator();
   const speakerTool = useSpeakers();
+  const faceTool = useFaces();
   const stars = useStars("ozcancelik/harfiyen");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("captions");
   const [showEn, setShowEn] = useState(false);
@@ -218,13 +260,13 @@ export function App() {
     [trim, job?.duration, job?.decoded],
   );
   const jumpCutUnavailable = !job?.file
-    ? "Önce bir video ya da ses dosyası aç."
+    ? T.app.openMediaFirst
     : job.live
-      ? "Canlı kayıtta kullanılmaz."
+      ? T.app.notLive
       : job.status === "running"
-        ? "Yazıya döküm bitince kullanılabilir."
+        ? T.app.afterTranscribing
         : !job.words.length
-          ? "Önce yazıya dök: boşluklar transkriptten bulunur."
+          ? T.app.transcribeFirstGaps
           : null;
   const hasManualCuts = useMemo(
     () => !!job?.words.some((w) => w.cut !== undefined || w.cutGap !== undefined),
@@ -276,7 +318,7 @@ export function App() {
     rename,
     importFile,
     exportText,
-  } = useProjects(job, settings, crop, trim, jumpCut);
+  } = useProjects(job, settings, crop, trim, jumpCut, faces, terms);
   const needsMedia = !!job && !job.file && !job.live && (!!current || !!job.imported);
 
   const words = job?.words ?? [];
@@ -332,6 +374,7 @@ export function App() {
     punctuate,
     setWords,
     pushUndo: undoHistory.push,
+    terms,
   });
 
   const setPendingHandleRef = useRef<(h: FileSystemFileHandle | null) => void>(() => {});
@@ -356,14 +399,15 @@ export function App() {
     method,
     model,
     optionsFor,
-    forNewProject,
-    offJumpCut,
+    speakers,
+    startProject: templates.startProject,
+    placeFrame: templates.placeFrame,
+    setFaces,
     setNotice,
     setPendingHandle: setPendingHandleBridge,
     setSettings,
     setCrop,
     resetTrim: trimEd.resetTrim,
-    setJumpCut,
     setVideoLang,
     resetViewState,
     setSpoken,
@@ -418,6 +462,12 @@ export function App() {
     setVocals,
     setCustomText: dubWf.setCustomText,
     resetViewState,
+    setFaces,
+    setTerms,
+    withWords,
+    beginProject: templates.beginProject,
+    startProject: templates.startProject,
+    placeFrame: templates.placeFrame,
   });
   setPendingHandleRef.current = lifecycle.setPendingHandle;
 
@@ -446,6 +496,9 @@ export function App() {
   useEffect(() => cancelTranslation(), [job?.id, cancelTranslation]);
   const cancelSpeakers = speakerTool.cancel;
   useEffect(() => cancelSpeakers(), [job?.id, cancelSpeakers]);
+  // A face scan belongs to the file it was started on.
+  const cancelFaces = faceTool.cancel;
+  useEffect(() => cancelFaces(), [job?.id, cancelFaces]);
 
   const editable = !!job && job.status !== "running" && shown.length > 0;
   const wordEdits = useWordEdits(shown, undoHistory.commitWords, { jumpCut, lang, gapStart: span.start });
@@ -487,11 +540,11 @@ export function App() {
   const chosen = modelInfo(model);
   const gpuReason =
     provider === "wasm"
-      ? "İşlemci (WASM) seçili; bu model ekran kartı gerektirir."
+      ? T.app.cpuChosen
       : !("gpu" in navigator)
-        ? "Bu tarayıcı WebGPU desteklemiyor."
+        ? T.app.noWebGpu
         : engine.phase === "ready" && engine.provider === "wasm" && !chosen.gpuOnly && !chosen.cpuOnly
-          ? (engine.fallbackReason ?? "Ekran kartı kullanılamıyor.")
+          ? (engine.fallbackReason ?? T.app.noGpu)
           : null;
   const langIssue = langProblem(videoLang, chosen, gpuReason);
   const chooseVideoLang = (l: LangChoice) => {
@@ -501,7 +554,7 @@ export function App() {
 
   const micBlocked = chosen.live
     ? null
-    : `Canlı kayıt ${chosen.name} ile yapılamaz; mikrofon için üst çubuktan ${modelInfo(DEFAULT_MODEL).name}'yı seç.`;
+    : T.app2.micBlocked(chosen.name, modelInfo(DEFAULT_MODEL).name);
   const engineBusy =
     job?.status === "running" || punct.phase === "run" || punct.phase === "download";
 
@@ -512,7 +565,7 @@ export function App() {
     );
     if (fallback) {
       setModel(fallback.id);
-      setNotice(`Çevrimdışısın; bu tarayıcıda hazır olan ${fallback.name} modeline geçildi.`);
+      setNotice(T.app2.offlineSwitched(fallback.name));
     }
   }, [offline, engineBusy, cachedModels, model, videoLang, gpuReason, setModel]);
 
@@ -521,16 +574,18 @@ export function App() {
     resetBurn();
     if (micBlocked) return;
     resetViewState();
-    setSettings(forNewProject);
+    // A recording has no picture to frame.
+    templates.startProject();
     setCrop(null);
+    setFaces(null);
     trimEd.resetTrim(null);
-    setJumpCut(offJumpCut());
     try {
-      await startLive(optionsFor(method, "tr"));
+      // The microphone goes through Seda, which knows only Turkish.
+      await startLive(withWords(optionsFor(method, "tr")));
     } catch (e) {
       setNotice(e instanceof Error ? e.message : String(e));
     }
-  }, [micBlocked, method, resetBurn, resetViewState, startLive, trimEd.resetTrim]);
+  }, [micBlocked, method, resetBurn, resetViewState, startLive, trimEd.resetTrim, templates.startProject, withWords]);
 
   useAppShortcuts({
     job,
@@ -605,14 +660,14 @@ export function App() {
     return { w: r.width, h: r.height };
   }, [sourceInfo, videoOutput]);
 
-  const title = current ? projectTitle(current) : (job?.file?.name ?? (job?.live ? "Canlı kayıt" : ""));
+  const title = current ? projectTitle(current) : (job?.file?.name ?? (job?.live ? T.app2.liveRecording : ""));
   const name = current
     ? projectTitle(current)
     : job?.file
       ? baseName(job.file.name)
-      : "canli-kayit";
+      : T.app2.liveFileName;
   const exportName = translated ? `${name}.${lang}` : name;
-  const videoSuffix = !settings.hidden ? ".altyazili.mp4" : dubbing ? ".seslendirme.mp4" : ".mp4";
+  const videoSuffix = !settings.hidden ? T.app2.captionsSuffix : dubbing ? T.app2.dubSuffix : ".mp4";
 
   const burnVideo = () => {
     if (!job?.file) return;
@@ -632,6 +687,7 @@ export function App() {
       size: resolution && { width: resolution.width, height: resolution.height },
       crop: framed?.crop ?? null,
       fit: framed && !framed.crop ? framed.placement : null,
+      follow: framed?.crop ? follow : null,
       trim,
       cuts: cuts.length ? cuts : null,
       bleeps: bleeps.length ? bleeps : null,
@@ -652,6 +708,10 @@ export function App() {
       photo,
       photoVideo,
       `${exportName}${videoSuffix}`,
+      // The faces where they fall on the written frame, to keep the captions off.
+      faces
+        ? facesOnFrame(faces, follow && framed?.crop ? (t: number) => placementAt(follow, t) : (framed?.placement ?? null))
+        : null,
     );
   };
 
@@ -660,7 +720,7 @@ export function App() {
     if (job.words.length) undoHistory.push({ jobId: job.id, en: false, words: job.words });
     postProcess.unmarkPunctuated(job.id);
     resetBurn();
-    transcribe(optionsFor(method, videoLang, music, vocals), trim ?? undefined);
+    transcribe(withWords(optionsFor(method, videoLang, music, vocals)), trim ?? undefined);
   };
   const resumeJob = canResume(job)
     ? () => {
@@ -692,11 +752,11 @@ export function App() {
   };
 
   const speakersUnavailable = !job?.file
-    ? "Önce bir video ya da ses dosyası aç."
+    ? T.app.openMediaFirst
     : job.status === "running"
-      ? "Yazıya döküm bitince kullanılabilir."
+      ? T.app.afterTranscribing
       : !job.words.length
-        ? "Önce yazıya dök: konuşmacılar kelimelerin zamanından ayrılır."
+        ? T.app.transcribeFirstSpeakers
         : null;
   const runSpeakers = (count: number | undefined) => {
     if (!job?.file) return;
@@ -712,6 +772,53 @@ export function App() {
       undoHistory.push({ jobId: id, speakers: cur.speakers });
       setSpeakers(id, sp);
     });
+  };
+
+  /** Why the faces cannot be found now; null when they can. */
+  const facesUnavailable = !job?.file ? T.app.openMediaFirst : !player.isVideo ? T.faces.needsVideo : null;
+  /** The part in use reaches outside what was scanned. */
+  const facesStale =
+    !!faces &&
+    (trim
+      ? trim.start < faces.start - 0.05 || trim.end > faces.end + 0.3
+      : faces.start > 0.05 || (!!job?.duration && faces.end < job.duration - 0.3));
+  // Which face is whose voice, and the crop moving to whoever speaks.
+  const speakerMatch = useMemo(
+    () => (faces && speakers && speakers.names.length > 1 ? matchSpeakers(faces, speakers) : null),
+    [faces, speakers],
+  );
+  const followUnavailable = canFollow(crop) ? null : T.faces.followNeedsCrop;
+  const transcriptWords = job?.words;
+  // Without the speakers told apart, who speaks is told by their mouths, at the moments the transcript has speech.
+  const talks = useMemo(
+    () => (faces && crop?.follow && transcriptWords?.length ? talkByMouth(faces, transcriptWords) : null),
+    [faces, crop?.follow, transcriptWords],
+  );
+  const follow = useMemo(
+    () =>
+      faces && crop?.follow && canFollow(crop)
+        ? followPath(faces, crop, speakerMatch ? speakers! : null, speakerMatch?.face ?? null, talks)
+        : null,
+    // speakers only matters through speakerMatch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [faces, crop, speakerMatch, talks],
+  );
+  const followNote =
+    followUnavailable ??
+    (speakerMatch ? T.faces.followHint : transcriptWords?.length ? T.faces.followByMouth : T.faces.followNoWords);
+  /** Per face, the speaker it was guessed to be, or -1. */
+  const guessedSpeaker = faces
+    ? faces.tracks.map((_, f) => (speakerMatch ? speakerMatch.face.findIndex((x, s) => x === f && speakerMatch.guessed[s]) : -1))
+    : [];
+  /** New faces move the captions kept off them: an export made before is out of date. */
+  const changeFaces = (f: Faces | null) => {
+    setFaces(f);
+    if (canResetBurn) resetBurn();
+  };
+  const runFaces = () => {
+    if (!job?.file) return;
+    // The part in use, or all of it; the worker stops at the end of the file.
+    faceTool.scan(job.file, trim ?? { start: 0, end: job.duration ?? Number.MAX_SAFE_INTEGER }, (f) => changeFaces(f));
   };
 
   const otherLang =
@@ -745,8 +852,8 @@ export function App() {
     value: provider,
     engine,
     onChange: setProvider,
-    cpuUnavailable: chosen.gpuOnly ? `${chosen.name} işlemcide çalışmaz; önce Seda'ya geç.` : null,
-    gpuUnavailable: chosen.cpuOnly ? `${chosen.name} yalnızca işlemcide çalışır.` : null,
+    cpuUnavailable: chosen.gpuOnly ? T.app2.gpuOnlyModel(chosen.name) : null,
+    gpuUnavailable: chosen.cpuOnly ? T.app2.cpuOnlyModel(chosen.name) : null,
     locked: engineBusy,
   };
 
@@ -765,16 +872,13 @@ export function App() {
   };
   const changeCrop = (c: Crop | null) => {
     setCrop(c);
+    // Following the speaker needs the faces, with their mouths (scans from before had none): found now if not yet.
+    const scanning = faceTool.state.status === "running" || faceTool.state.status === "download";
+    const mouths = !!faces?.tracks.some((tr) => tr.boxes.some((b) => b.m !== undefined));
+    if (c?.follow && canFollow(c) && !scanning && !facesUnavailable && (!faces || !mouths || facesStale)) runFaces();
     if (canResetBurn) resetBurn();
   };
-  const changeJumpCut = (j: JumpCut) => {
-    setJumpCut(j);
-    if (canResetBurn) resetBurn();
-  };
-  const changeSettings = (s: CaptionSettings) => {
-    setSettings(s);
-    if (canResetBurn) resetBurn();
-  };
+  templates.changeCropRef.current = changeCrop;
   const exportProject = () => {
     const text = exportText();
     if (text) download(`${name}${PROJECT_EXT}`, text, "application/json");
@@ -821,7 +925,12 @@ export function App() {
         providerProps={providerProps}
         stars={stars}
         settingsOpen={settingsOpen}
-        onSettingsOpen={setSettingsOpen}
+        settingsAt={settingsAt}
+        onSettingsOpen={(o) => {
+          setSettingsOpen(o);
+          if (!o) setSettingsAt(undefined);
+        }}
+        busy={engineBusy || burner.state.status === "running"}
       />
 
       <div className="grid min-h-0 grid-cols-[minmax(260px,340px)_minmax(0,1fr)_312px] max-[1100px]:grid-cols-[minmax(220px,280px)_minmax(0,1fr)_280px] max-[860px]:contents">
@@ -898,6 +1007,13 @@ export function App() {
             photo={photo}
             photoVideo={photoVideoUrl}
             size={outputSize}
+            faces={showFaces ? faces : null}
+            captionFaces={faces}
+            follow={follow}
+            status={
+              facesProgress(faceTool.state)?.label ??
+              (faceTool.state.status === "error" && crop?.follow ? `${T.faces.failed} ${faceTool.state.message}` : null)
+            }
             bands={job?.bands ?? EMPTY_BANDS}
             loudness={
               (!translated && (!dubWf.dubTimed || ownFileIsDub) && job?.loudness) || EMPTY_BANDS
@@ -906,7 +1022,7 @@ export function App() {
             liveLevels={liveLevels}
             notice={
               badCodec &&
-              `Bu video ${badCodec} ile kodlanmış ve bu tarayıcı onu oynatamıyor. Chrome'da açabilir ya da videoyu H.264 olarak kaydedip yükleyebilirsin. Yazıya döküm ve altyazı dosyaları bundan etkilenmez.`
+              T.welcome.badCodec(badCodec)
             }
           >
             <ViewerDropzone
@@ -978,6 +1094,15 @@ export function App() {
           onVoice={dubWf.setVoice}
           preview={dubber.preview}
           onListen={dubWf.listenDub}
+          speakerVoices={
+            !dubWf.textMode && speakers && speakers.names.length > 1
+              ? {
+                  names: speakers.names,
+                  voices: speakers.names.map((_, i) => speakers.voices?.[i] ?? null),
+                  onChange: (i, v) => job && setSpeakers(job.id, setSpeakerVoice(speakers, i, v)),
+                }
+              : null
+          }
           translate={translator.state}
           translation={!!translation}
           translationLang={translation?.lang ?? null}
@@ -1027,6 +1152,58 @@ export function App() {
             onRename: (i, n) => speakers && undoHistory.commitSpeakers(renameSpeaker(speakers, i, n)),
             onMerge: (from, into) => speakers && undoHistory.commitSpeakers(mergeSpeakers(speakers, from, into)),
             onClear: () => undoHistory.commitSpeakers(undefined),
+          }}
+          words={{
+            terms,
+            onChange: setTerms,
+            lang: videoLang,
+            usesContext: modelInfo(model).engine !== "duyu",
+            fixes: postProcess.termFixes,
+            onFix: postProcess.applyTerms,
+            onOpenMine: () => {
+              setSettingsAt("words");
+              setSettingsOpen(true);
+            },
+          }}
+          templates={{
+            current: templates.templateId,
+            parts: { look: lookOf(settings), frame: frameOf(crop), jumpCut },
+            onApply: templates.applyTemplate,
+            canUndo: templates.canUndo,
+            onUndo: templates.undoTemplate,
+            onSaved: templates.savedTemplate,
+            onOpenMine: () => {
+              setSettingsAt("templates");
+              setSettingsOpen(true);
+            },
+          }}
+          faces={{
+            faces,
+            state: faceTool.state,
+            unavailable: facesUnavailable,
+            stale: facesStale,
+            show: showFaces,
+            onShow: setShowFaces,
+            onRun: runFaces,
+            onCancel: faceTool.cancel,
+            onClear: () => changeFaces(null),
+            onRemove: (i) => faces && changeFaces({ ...faces, tracks: faces.tracks.filter((_, j) => j !== i) }),
+            speakers: speakers && speakers.names.length > 1 ? speakers.names : null,
+            guessed: guessedSpeaker,
+            onSpeaker: (i, speaker) =>
+              faces &&
+              changeFaces({
+                ...faces,
+                tracks: faces.tracks.map((tr, j) => {
+                  if (j !== i) return tr;
+                  const { speaker: _, ...rest } = tr;
+                  return speaker === undefined ? rest : { ...rest, speaker };
+                }),
+              }),
+            follow: !!crop?.follow,
+            followUnavailable,
+            followNote,
+            onFollow: (on) => crop && changeCrop({ ...crop, follow: on }),
           }}
           translationStale={translationStale}
           targetLang={targetLang}

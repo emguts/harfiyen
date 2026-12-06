@@ -2,7 +2,8 @@ import { Suspense, type ComponentProps } from "react";
 import type { LangChoice, Word } from "../../engine";
 import type { JumpCut } from "../../lib/cuts";
 import { clock, duration as fmtDuration } from "../../lib/format";
-import { choiceName, langName } from "../../lib/lang";
+import { choiceName, langName } from "../../i18n/langNames";
+import { T } from "../../i18n";
 import type { LinePos } from "../../lib/lineStyle";
 import type { Translation, TranslationLang } from "../../lib/translation";
 import type { Player } from "../../lib/usePlayer";
@@ -152,7 +153,7 @@ export function TranscriptPane({
   return (
     <Pane side="left" label="Transkript">
       <PaneHead>
-        <PaneTitle>Transkript</PaneTitle>
+        <PaneTitle>{T.shell.transcript}</PaneTitle>
         {!translation && job && (
           <span
             className="mr-auto rounded-sm bg-well px-1.5 py-0.5 text-[10.5px] font-semibold tracking-[0.02em] text-fg-3"
@@ -165,11 +166,11 @@ export function TranscriptPane({
           <span
             className="mr-auto -my-1 flex gap-0.5 rounded-md border border-line-soft bg-well p-0.5"
             role="group"
-            aria-label="Gösterilen dil"
+            aria-label={T.shell.shownLang}
           >
             {[
-              { en: false, label: sourceLang.toUpperCase(), title: `${langName(sourceLang)} transkript` },
-              { en: true, label: translation.lang.toUpperCase(), title: `${langName(translation.lang)} çeviri` },
+              { en: false, label: sourceLang.toUpperCase(), title: T.shell.transcriptOf(langName(sourceLang)) },
+              { en: true, label: translation.lang.toUpperCase(), title: T.shell.translationOf(langName(translation.lang)) },
             ].map((o) => (
               <button
                 key={o.label}
@@ -188,15 +189,15 @@ export function TranscriptPane({
             <button
               className={`${LANG_BTN} whitespace-nowrap`}
               aria-pressed={sideActive}
-              title="Çeviriyi transkriptle yan yana, satır satır düzenle"
+              title={T.shell.sideBySideTip}
               disabled={job?.status === "running"}
               onClick={() => setSideBySide(true)}
             >
-              Yan yana
+              {T.shell.sideBySide}
             </button>
           </span>
         )}
-        {job && liveWords.length > 0 && <PaneMeta>{liveWords.length} kelime</PaneMeta>}
+        {job && liveWords.length > 0 && <PaneMeta>{T.status.words(liveWords.length)}</PaneMeta>}
         {(canUndo || editable) && (
           <span className="-my-1 -mr-1 flex gap-0.5 self-center">
             {canAlign && (
@@ -204,8 +205,8 @@ export function TranscriptPane({
                 className={aligning ? "bg-line text-fg" : ""}
                 onClick={() => setAligning(!aligning)}
                 aria-pressed={aligning}
-                title="Metni sese hizala: şarkı sözü, konuşma metni ya da şiir yapıştır"
-                aria-label="Metni sese hizala"
+                title={T.shell.alignTip}
+                aria-label={T.shell.alignLabel}
               >
                 <IconAlignText />
               </IconButton>
@@ -215,14 +216,14 @@ export function TranscriptPane({
                 className={found ? "bg-line text-fg" : ""}
                 onClick={found ? find.close : find.show}
                 aria-pressed={!!found}
-                title="Bul ve değiştir (⌘F)"
-                aria-label="Bul ve değiştir"
+                title={T.shell.findTip}
+                aria-label={T.shell.findLabel}
               >
                 <IconSearch />
               </IconButton>
             )}
             {canUndo && (
-              <IconButton onClick={onUndo} title="Geri al (⌘Z)" aria-label="Son düzenlemeyi geri al">
+              <IconButton onClick={onUndo} title={T.shell.undoTip} aria-label={T.shell.undoLabel}>
                 <IconUndo />
               </IconButton>
             )}
@@ -257,12 +258,9 @@ export function TranscriptPane({
       {(otherModel || otherLang) && job && (
         <div className="flex flex-none items-center gap-2.5 border-b border-line-soft bg-cini-wash px-3.5 py-2 text-[12px] text-fg-2">
           <span className="min-w-0 flex-1">
-            Bu döküm {modelInfo(job.model).name} ile
-            {otherLang &&
-              (job.options.lang === "auto"
-                ? `, dili kendisi bularak (${langName(sourceLang)})`
-                : `, ${langName(sourceLang)} olarak`)}{" "}
-            yapıldı.
+            {otherLang && job.options.lang === "auto"
+              ? T.shell.madeWithAuto(modelInfo(job.model).name, langName(sourceLang))
+              : T.shell.madeWith(modelInfo(job.model).name, otherLang ? langName(sourceLang) : null)}
           </span>
           <Button
             variant="primary"
@@ -271,9 +269,9 @@ export function TranscriptPane({
             title={langIssue ?? undefined}
             onClick={onTranscribeJob}
           >
-            {chosen.name} ile{" "}
-            {otherLang && (videoLang === "auto" ? "dili kendisi bularak " : `${choiceName(videoLang)} `)}
-            yeniden dök
+            {otherLang && videoLang === "auto"
+              ? T.shell.redoWithAuto(chosen.name)
+              : T.shell.redoWith(chosen.name, otherLang ? choiceName(videoLang) : null)}
           </Button>
         </div>
       )}
@@ -282,14 +280,14 @@ export function TranscriptPane({
           <div className="grid gap-3 px-3.5 py-4">
             <p className="m-0 text-[12.5px] leading-[1.6] text-fg-2">
               {job.file
-                ? "Yazıya dökmeden önce istersen kadrajı ayarla ve kullanacağın bölümü seç: zaman çizelgesinin sonundaki Kes düğmesine bas, iki ucu sürükle ve Tamam de (oynatırken I ve O tuşları da olur). Yalnızca seçili bölüm dökülür."
-                : "Bu proje henüz yazıya dökülmedi. Önce medya dosyasını seç."}
+                ? T.shell.beforeTranscribing
+                : T.shell.notTranscribed}
             </p>
             {job.file && (
               <p className="m-0 text-[12px] text-fg-3 tabular-nums">
                 {trim
-                  ? `Seçili bölüm ${clock(trim.start)} – ${clock(trim.end)}, ${fmtDuration(trim.end - trim.start)}`
-                  : `Dosyanın tamamı${player.duration ? `, ${fmtDuration(player.duration)}` : ""}`}
+                  ? T.shell.selectedPart(clock(trim.start), clock(trim.end), fmtDuration(trim.end - trim.start))
+                  : T.shell.wholeFile(player.duration ? fmtDuration(player.duration) : null)}
               </p>
             )}
             {job.file && (
@@ -311,7 +309,7 @@ export function TranscriptPane({
               disabled={!job.file || !!langIssue}
               onClick={onTranscribeJob}
             >
-              {trim ? "Seçili bölümü yazıya dök" : "Yazıya dök"}
+              {trim ? T.shell.transcribePart : T.shell.transcribe}
             </Button>
           </div>
         ) : job && sideActive && translation && job.status !== "running" ? (
@@ -364,7 +362,7 @@ export function TranscriptPane({
             cutSummary={cutSummary}
           />
         ) : (
-          <EmptyNote>Bir dosya açtığında konuşmalar burada, zaman kodlarıyla birlikte belirir.</EmptyNote>
+          <EmptyNote>{T.shell.emptyTranscript}</EmptyNote>
         )}
       </PaneBody>
     </Pane>

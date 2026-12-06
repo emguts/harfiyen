@@ -13,6 +13,7 @@ import type { Ort } from "../engine/models";
 import { packFileUrl, SPEAKER_PACK } from "../models";
 import { createBatchFetcher, fetchManifest } from "./modelStore";
 import { pcmChunks, pcmFloat, type Pcm16 } from "./pcm";
+import { W } from "../i18n/worker";
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -59,7 +60,7 @@ async function load(jobId: number): Promise<SpeakerEmbedder> {
   const { data: cfg } = await fetchManifest<{ files: Record<string, number> }>(
     packFileUrl(SPEAKER_PACK, SPEAKER_PACK.manifest),
   );
-  if (!cfg) throw new Error("Konuşmacı modeli bulunamadı. Önce `npm run models` çalıştırılmalı.");
+  if (!cfg) throw new Error(W.noSpeakerModel);
   const reqs = [
     ...SPEAKER_PACK.files.map((f) => ({ url: packFileUrl(SPEAKER_PACK, f), size: cfg.files[f] })),
     { url: ortWasmUrl, size: ORT_WASM_SIZE, approx: true },
@@ -119,7 +120,7 @@ async function run(m: Extract<ToSpeakers, { type: "diarize" }>) {
     } catch {
       throw new Undecodable();
     }
-    if (!track) throw new Error("Bu dosyada ses kanalı yok.");
+    if (!track) throw new Error(W.noAudioTrack);
     if (!(await track.canDecode())) throw new Undecodable();
     post({ type: "progress", jobId: m.jobId, phase: "read", done: 0 });
     const labels = await diarizeStream(

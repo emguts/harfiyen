@@ -4,6 +4,7 @@
 
 import { turnsOf, type Turn } from "../diarize/turns";
 import type { Word } from "../engine";
+import { readVoice, type Voice } from "../tts/voice";
 
 export type { Turn };
 
@@ -12,9 +13,14 @@ export interface Speakers {
   names: string[];
   /** Sorted, not overlapping. */
   turns: Turn[];
+  /** The voice each speaker is dubbed in; missing or null reads them in the dub's own voice. */
+  voices?: (Voice | null)[];
 }
 
-export const defaultName = (i: number) => `Konuşmacı ${i + 1}`;
+let speakerName = (n: number) => `Konuşmacı ${n}`;
+/** The page names speakers in the interface language (main.tsx); the MCP server keeps the Turkish default. */
+export const setSpeakerName = (name: (n: number) => string) => (speakerName = name);
+export const defaultName = (i: number) => speakerName(i + 1);
 
 /** Told apart on light and dark panes alike. */
 const COLORS = ["#476de6", "#e0703c", "#1f9e89", "#c04fa8", "#c9a227", "#6a8f2f", "#8a63d2", "#d1495b"];
@@ -84,7 +90,17 @@ export function assign(sp: Speakers, start: number, end: number, speaker: number
   turns.push({ start, end, speaker });
   const names = [...sp.names];
   while (names.length <= speaker) names.push(defaultName(names.length));
-  return dropUnused({ names, turns: tidy(turns) });
+  return dropUnused({ ...sp, names, turns: tidy(turns) });
+}
+
+/** `speaker` dubbed in `voice`; null goes back to the dub's own. */
+export function setVoice(sp: Speakers, speaker: number, voice: Voice | null): Speakers {
+  const voices = sp.names.map((_, i) => (i === speaker ? voice : (sp.voices?.[i] ?? null)));
+  return voices.some(Boolean) ? { ...sp, voices } : withoutVoices(sp);
+}
+
+function withoutVoices({ voices: _, ...sp }: Speakers): Speakers {
+  return sp;
 }
 
 export function rename(sp: Speakers, speaker: number, name: string): Speakers {
@@ -93,7 +109,7 @@ export function rename(sp: Speakers, speaker: number, name: string): Speakers {
 
 /** `from`'s turns become `into`'s, and `from` is gone. */
 export function merge(sp: Speakers, from: number, into: number): Speakers {
-  return dropUnused({ names: sp.names, turns: tidy(sp.turns.map((t) => (t.speaker === from ? { ...t, speaker: into } : t))) });
+  return dropUnused({ ...sp, turns: tidy(sp.turns.map((t) => (t.speaker === from ? { ...t, speaker: into } : t))) });
 }
 
 /** Speakers left with no turn are removed, the later ones renumbered. */
@@ -102,13 +118,20 @@ function dropUnused(sp: Speakers): Speakers {
   if (used.size === sp.names.length) return sp;
   const map = new Map<number, number>();
   const names: string[] = [];
+  // A voice goes with its speaker.
+  const voices: (Voice | null)[] = [];
   sp.names.forEach((n, i) => {
     if (!used.has(i)) return;
     map.set(i, names.length);
     // A default name follows its new number; a given one stays.
     names.push(n === defaultName(i) ? defaultName(names.length) : n);
+    voices.push(sp.voices?.[i] ?? null);
   });
-  return { names, turns: sp.turns.map((t) => ({ ...t, speaker: map.get(t.speaker)! })) };
+  return {
+    names,
+    turns: sp.turns.map((t) => ({ ...t, speaker: map.get(t.speaker)! })),
+    ...(voices.some(Boolean) && { voices }),
+  };
 }
 
 /** How long each speaker talks, seconds. */
@@ -128,5 +151,7 @@ export function readSpeakers(x: unknown): Speakers | undefined {
     (t): t is Turn =>
       ok(t?.start) && ok(t.end) && t.end >= t.start && Number.isInteger(t.speaker) && t.speaker! >= 0 && t.speaker! < names.length,
   );
-  return turns.length ? dropUnused({ names, turns: tidy(turns) }) : undefined;
+  const voices = Array.isArray(s.voices) ? names.map((_, i) => readVoice(s.voices![i])) : [];
+  if (!turns.length) return undefined;
+  return dropUnused({ names, turns: tidy(turns), ...(voices.some(Boolean) && { voices }) });
 }

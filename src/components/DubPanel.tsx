@@ -1,6 +1,7 @@
-import type { RefObject } from "react";
+import { useEffect, useState, type RefObject } from "react";
 import { MT_LANGS } from "../engine/languages";
-import { hasTranslation as canTranslateLang, LANG_NAMES, langName } from "../lib/lang";
+import { hasTranslation as canTranslateLang } from "../lib/lang";
+import { LANG_NAMES, langName } from "../i18n/langNames";
 import { translateProgress, type TranslateState } from "../lib/useTranslator";
 import {
   DEFAULT_VOICE,
@@ -10,7 +11,12 @@ import {
   type PreviewState,
   type Voice,
   type VoiceModel,
+  voiceFor,
 } from "../lib/useDubber";
+import { gpuSupport, unavailable, type GpuSupport } from "../lib/modelLibrary";
+import { speakerColor } from "../lib/speakers";
+import { VOICE_PACKS } from "../models";
+import { CHATTERBOX_VOICES, keepsPitch, OWN_VOICE } from "../tts/voice";
 import { Progress } from "./Indicators";
 import { OPT_NOTE, OPT_TEXT, OPT_TITLE, Select, type Option } from "./Select";
 import {
@@ -26,6 +32,7 @@ import {
   STUDIO,
   Switch,
 } from "./ui";
+import { formatNumber, T } from "../i18n";
 
 const MODELS: Record<
   VoiceModel,
@@ -42,75 +49,121 @@ const MODELS: Record<
     name: "EMA Lightning",
     size: "36 MB",
     link: "https://huggingface.co/canberkkkkkk/ema-lightning",
-    note: "Türkçe metin okuma modeli (Apache-2.0).",
-    short: "Varsayılan ses, hızlı.",
+    note: T.dub.emaNote,
+    short: T.dub.emaShort,
   },
   mini: {
     name: "Antalia Mini",
     size: "23 MB",
     link: "https://huggingface.co/cloud0day3/antalia-mini",
-    note: "Patientdesk.ai'nin Türkçe metin okuma modeli Antalia-2 Mini (Apache-2.0); 7,6 milyon parametreli, tek ses.",
-    short: "Tek ses; EMA'dan biraz yavaş, Ahenk'ten hızlı.",
+    note: T.dub.miniNote,
+    short: T.dub.miniShort,
   },
   ahenk: {
     name: "Ahenk Cep",
     size: "18 MB",
     link: "https://huggingface.co/ozgurguler/ahenk-cep-tr",
-    note: "Ahenk (github.com/ozguradmin/ahenk-turkish-tts), CC BY 4.0; EMA Lightning (Apache-2.0) mimarisinde, Alania verilerinden (PatientDesk AI, CC BY 4.0) türeyen Ahenk sesinden öğrenmiş küçük model. Rakam, tarih ve kısaltmaları iyi okur; diğerlerinden biraz yavaş.",
-    short: "Rakam, tarih ve kısaltmaları en iyi okur; biraz yavaş.",
+    note: T.dub.ahenkNote,
+    short: T.dub.ahenkShort,
   },
   supertonic: {
     name: "Supertonic 3",
     size: "203 MB",
     link: "https://huggingface.co/Supertone/supertonic-3",
-    note: "Supertone'un 31 dilde okuyan metin okuma modeli (OpenRAIL-M); on ses arasından seçilir.",
-    short: "İngilizce ve Türkçe, on ses; büyük indirme.",
+    note: T.dub.supertonicNote,
+    short: T.dub.supertonicShort,
+  },
+  chatterbox: {
+    name: "Chatterbox",
+    size: "865 MB",
+    link: "https://huggingface.co/ResembleAI/chatterbox",
+    note: T.dub.chatterboxNote,
+    short: T.dub.chatterboxShort,
   },
 };
 
 /** The models that read each language. */
 const LANG_MODELS: Record<DubLang, VoiceModel[]> = {
-  tr: ["ema", "mini", "ahenk", "supertonic"],
-  en: ["supertonic"],
-  de: ["supertonic"],
-  fr: ["supertonic"],
-  es: ["supertonic"],
-  ru: ["supertonic"],
+  tr: ["ema", "mini", "ahenk", "supertonic", "chatterbox"],
+  en: ["supertonic", "chatterbox"],
+  de: ["supertonic", "chatterbox"],
+  fr: ["supertonic", "chatterbox"],
+  es: ["supertonic", "chatterbox"],
+  ru: ["supertonic", "chatterbox"],
+};
+
+/** Chatterbox's voices: the speaker's own from the video, and the ready-made ones. */
+const CHATTERBOX: Record<string, { name: string; note: string }> = {
+  [OWN_VOICE]: { name: T.dub.ownVoice, note: T.dub.ownVoiceNote },
+  male: { name: T.dub.presetMale, note: T.dub.presetNote },
+  female: { name: T.dub.presetFemale, note: T.dub.presetNote },
 };
 
 const LANG_OPTIONS: Option<DubLang>[] = MT_LANGS.map((l) => ({ value: l, label: LANG_NAMES[l] }));
 
 /** Supertonic's voices, with the names and notes its demo gives them. */
 const STYLES: Record<string, { name: string; note: string; group: string }> = {
-  M1: { name: "Alex", note: "Canlı, enerjik, net.", group: "Erkek" },
-  M2: { name: "James", note: "Kalın, sakin, ciddi.", group: "Erkek" },
-  M3: { name: "Robert", note: "Otoriter, sunucu sesi.", group: "Erkek" },
-  M4: { name: "Sam", note: "Yumuşak, genç, samimi.", group: "Erkek" },
-  M5: { name: "Daniel", note: "Sıcak, anlatıcı.", group: "Erkek" },
-  F1: { name: "Sarah", note: "Sakin, hafif pes.", group: "Kadın" },
-  F2: { name: "Lily", note: "Neşeli, genç.", group: "Kadın" },
-  F3: { name: "Jessica", note: "Net, spiker sesi.", group: "Kadın" },
-  F4: { name: "Olivia", note: "Kendinden emin, etkileyici.", group: "Kadın" },
-  F5: { name: "Emily", note: "Yumuşak, yatıştırıcı.", group: "Kadın" },
+  M1: { name: "Alex", note: T.dub.voices.M1, group: T.dub.male },
+  M2: { name: "James", note: T.dub.voices.M2, group: T.dub.male },
+  M3: { name: "Robert", note: T.dub.voices.M3, group: T.dub.male },
+  M4: { name: "Sam", note: T.dub.voices.M4, group: T.dub.male },
+  M5: { name: "Daniel", note: T.dub.voices.M5, group: T.dub.male },
+  F1: { name: "Sarah", note: T.dub.voices.F1, group: T.dub.female },
+  F2: { name: "Lily", note: T.dub.voices.F2, group: T.dub.female },
+  F3: { name: "Jessica", note: T.dub.voices.F3, group: T.dub.female },
+  F4: { name: "Olivia", note: T.dub.voices.F4, group: T.dub.female },
+  F5: { name: "Emily", note: T.dub.voices.F5, group: T.dub.female },
 };
 
 const STYLE_OPTIONS = Object.entries(STYLES).map(([value, s]) => ({ value, label: s.name, group: s.group }));
 
 const PITCHES = [
-  { pitch: -2.5, label: "Kalın" },
-  { pitch: 0, label: "Normal" },
-  { pitch: 3, label: "İnce" },
+  { pitch: -2.5, label: T.dub.deep },
+  { pitch: 0, label: T.dub.normal },
+  { pitch: 3, label: T.dub.high },
 ];
+
+/** "main" for the dub's own voice, else a speaker's number. */
+type Whose = "main" | `${number}`;
+
+/** A short name for a voice, to tell speakers' voices apart in the list. */
+function voiceName(v: Voice) {
+  if (v.model === "supertonic") return STYLES[v.style]?.name ?? v.style;
+  if (v.model === "chatterbox") return CHATTERBOX[v.style]?.name ?? CHATTERBOX.male.name;
+  const pitch = v.pitch ? ` ${v.pitch > 0 ? "+" : "−"}${Math.abs(v.pitch)}` : "";
+  return `${MODELS[v.model].name}${pitch}`;
+}
+
+/**
+ * A voice for a speaker given one of their own, unlike the others': with Supertonic the first of its voices no one
+ * has yet, the other sex's first; with Chatterbox their own (where it may be used), else a ready-made one no one
+ * has; with a model of one voice, the same voice higher or deeper.
+ */
+function suggestVoice(main: Voice, taken: Voice[], ownAllowed: boolean): Voice {
+  if (main.model === "chatterbox") {
+    const order = ownAllowed ? [OWN_VOICE, ...CHATTERBOX_VOICES] : [...CHATTERBOX_VOICES];
+    const style = order.find((st) => !taken.some((v) => v.model === "chatterbox" && v.style === st));
+    return { ...main, style: style ?? main.style };
+  }
+  if (main.model === "supertonic") {
+    const other = main.style.startsWith("M") ? "F" : "M";
+    const order = Object.keys(STYLES).sort((a, b) => Number(b[0] === other) - Number(a[0] === other));
+    const style = order.find((st) => !taken.some((v) => v.model === "supertonic" && v.style === st));
+    return { ...main, style: style ?? main.style };
+  }
+  const pitch = [3, -2.5, 1.5, -1.5, 2, -1].find((p) => !taken.some((v) => v.model === main.model && v.pitch === p));
+  return { ...main, pitch: pitch ?? main.pitch };
+}
 
 const PRESET =
   "h-[26px] flex-1 rounded-ui border border-line bg-raised text-[12px] text-fg-2 hover:not-disabled:text-fg aria-pressed:border-cini aria-pressed:text-fg-strong disabled:opacity-45";
 
 function previewLabel(p: PreviewState) {
   if (p.status === "download")
-    return `Model %${Math.floor((p.loaded / (p.total || 1)) * 100)}`;
-  if (p.status === "running") return "Hazırlanıyor";
-  if (p.status === "playing") return "Durdur";
-  return "Dinle";
+    return T.dub.previewModel(Math.floor((p.loaded / (p.total || 1)) * 100));
+  if (p.status === "running") return T.dub.preparing;
+  if (p.status === "playing") return T.dub.stop;
+  return T.dub.listen;
 }
 
 /** The inspector's dubbing tab: read the transcript aloud with a synthetic voice. */
@@ -132,6 +185,7 @@ export function DubPanel({
   onVoice,
   preview,
   onListen,
+  speakerVoices,
   translation,
   translationLang,
   sourceLang,
@@ -166,7 +220,17 @@ export function DubPanel({
   voice: Voice;
   onVoice: (v: Voice) => void;
   preview: PreviewState;
-  onListen: () => void;
+  /** Reads a line in the voice being set: the first line, or the first `speaker` says. */
+  onListen: (speaker?: number) => void;
+  /**
+   * The speakers, when there is more than one: each may be dubbed in a voice of their own (null: in `voice`).
+   * Null when the speakers were not told apart.
+   */
+  speakerVoices?: {
+    names: string[];
+    voices: (Voice | null)[];
+    onChange: (speaker: number, voice: Voice | null) => void;
+  } | null;
   /** The job has a translation, into `translationLang`. */
   translation: boolean;
   translationLang: string | null;
@@ -190,8 +254,27 @@ export function DubPanel({
   const translating = translateProgress(translate);
   // While translating for the dub too: it starts with the voice chosen when it was asked for.
   const working = state.status === "download" || state.status === "running" || !!translating;
-  const setVoice = (v: Partial<Voice>) => onVoice({ ...voice, ...v });
+  // Whose voice the section below sets: the dub's own, or one speaker's.
+  const [whosePick, setWhose] = useState<Whose>("main");
+  const who = speakerVoices && whosePick !== "main" && Number(whosePick) < speakerVoices.names.length ? Number(whosePick) : null;
+  const own = who !== null ? (speakerVoices!.voices[who] ?? null) : null;
+  /** The voice the section below shows and sets. */
+  const editing = own ? voiceFor(voice, own) : voice;
+  /** Read in the dub's own voice, with none of their own yet. */
+  const inMain = who !== null && !own;
+  const setVoice = (v: Partial<Voice>) =>
+    who !== null && own ? speakerVoices!.onChange(who, { ...editing, ...v }) : onVoice({ ...voice, ...v });
   const model = MODELS[voice.model];
+  // Chatterbox needs a graphics card with 16-bit floats: why it cannot run here, once that is known.
+  const [gpu, setGpu] = useState<GpuSupport | null>(null);
+  useEffect(() => {
+    let live = true;
+    void gpuSupport().then((g) => live && setGpu(g));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const chatterboxIssue = gpu ? unavailable(VOICE_PACKS.chatterbox, gpu) : null;
   // A dub in the other language reads the translation into it.
   const fromTranslation = (!textMode || canTranslateDub) && voice.lang !== sourceLang;
   const hasTranslation = translation && translationLang === voice.lang;
@@ -200,24 +283,60 @@ export function DubPanel({
   // The one button translates first.
   const needsTranslation = fromTranslation && !hasTranslation && translatable;
   const ready = textMode && !fromTranslation ? customText.trim().length > 0 : needsTranslation ? canTranslateDub : canDub;
+  // The language is the dub's, whoever's voice is being set.
   const setLang = (lang: DubLang) =>
-    setVoice({ lang, model: LANG_MODELS[lang].includes(voice.model) ? voice.model : LANG_MODELS[lang][0] });
-  const modelOptions = LANG_MODELS[voice.lang].map((id) => ({ value: id, label: MODELS[id].name }));
+    onVoice({ ...voice, lang, model: LANG_MODELS[lang].includes(voice.model) ? voice.model : LANG_MODELS[lang][0] });
+  const whoseOptions: Option<Whose>[] = speakerVoices
+    ? [
+        { value: "main", label: T.dub.mainVoice },
+        ...speakerVoices.names.map((name, i) => ({ value: `${i}` as Whose, label: name })),
+      ]
+    : [];
+  // A speaker's own voice is only taken for a dub into another language than the file's.
+  const ownAllowed = !textMode && voice.lang !== sourceLang;
+  const giveOwn = () => {
+    if (!speakerVoices || who === null) return;
+    const taken = [voice, ...speakerVoices.voices.map((v) => voiceFor(voice, v))];
+    speakerVoices.onChange(who, suggestVoice(voice, taken, ownAllowed));
+  };
+  // Chatterbox is offered where it can run (or when it is already chosen, to say why it cannot).
+  const modelOptions = LANG_MODELS[voice.lang]
+    .filter((id) => id !== "chatterbox" || (gpu && !chatterboxIssue) || editing.model === "chatterbox")
+    .map((id) => ({ value: id, label: MODELS[id].name }));
+  const chatterboxOptions = Object.entries(CHATTERBOX)
+    .filter(([id]) => id !== OWN_VOICE || ownAllowed)
+    .map(([value, v]) => ({ value, label: v.name }));
+  /** The Chatterbox voice that reads: the own voice gives way to the ready-made male one where it may not be used. */
+  const chatterboxStyle =
+    editing.style === OWN_VOICE
+      ? ownAllowed
+        ? OWN_VOICE
+        : CHATTERBOX_VOICES[0]
+      : editing.style in CHATTERBOX
+        ? editing.style
+        : CHATTERBOX_VOICES[0];
+  /** A model chosen for the voice, with a voice of its own that suits it. */
+  const chooseModel = (id: VoiceModel) => {
+    let style = editing.style;
+    if (id === "chatterbox" && !(style in CHATTERBOX)) style = ownAllowed ? OWN_VOICE : CHATTERBOX_VOICES[0];
+    if (id === "supertonic" && !(style in STYLES)) style = DEFAULT_VOICE.style;
+    setVoice({ model: id, style });
+  };
   return (
     <div className={STUDIO}>
-      <Section title="Yapay sesle seslendirme">
+      <Section title={T.dub.title}>
         <Hint>
           {textMode && !fromTranslation
-            ? "Yazdığın metin yapay bir sesle okunur, kelime zamanlarıyla oynatıcıya ve altyazıya yerleşir."
+            ? T.dub.textNote
             : fromTranslation
-              ? `${LANG_NAMES[voice.lang]} çeviri yapay bir sesle okunur. Her cümle aslının başladığı anda başlar; yerine sığmayan cümleler biraz hızlı okunur.`
-              : "Transkript yapay bir sesle yeniden okunur. Her altyazı satırı kendi zamanında başlar; yerine sığmayan satırlar biraz hızlı okunur."}{" "}
-          Seçili ses ilk kullanımda yaklaşık {model.size} indirir.
+              ? T.dub.translationNote(LANG_NAMES[voice.lang])
+              : T.dub.transcriptNote}{" "}
+          {T.dub.downloadNote(model.size)}
         </Hint>
         <RowGroup>
-          <RowLabel>Dil</RowLabel>
+          <RowLabel>{T.dub.language}</RowLabel>
           <Select<DubLang>
-            label="Seslendirme dili"
+            label={T.dub.languageLabel}
             value={voice.lang}
             options={LANG_OPTIONS}
             onChange={setLang}
@@ -237,60 +356,57 @@ export function DubPanel({
             }
             value={customText}
             disabled={working}
-            aria-label="Seslendirilecek metin"
+            aria-label={T.dub.textLabel}
             onChange={(e) => onCustomText?.(e.target.value)}
           />
         )}
         {fromTranslation && !hasTranslation && !translatable && (
           <Hint>
-            Seslendirme dili {LANG_NAMES[voice.lang]}, transkript {langName(sourceLang)}: çeviri gerekir, ama bu dil için
-            çeviri modeli yok.
+            {T.dub.noModel(LANG_NAMES[voice.lang], langName(sourceLang))}
           </Hint>
         )}
         {needsTranslation && (
           <Hint>
-            Seslendirme dili {LANG_NAMES[voice.lang]}: transkript önce çevrilir; çeviri modeli ilk kullanımda indirilir
-            (yaklaşık 135 MB, Türkçe için 360 MB).
+            {T.dub.needsTranslation(LANG_NAMES[voice.lang])}
           </Hint>
         )}
         {fromTranslation && hasTranslation && translationStale && (
           <Hint>
-            Transkript çeviriden sonra değişti; seslendirme eski çeviriyi okur.
-            Yazıya dök sekmesinden yeniden çevrilebilir.
+            {T.dub.translationStale}
           </Hint>
         )}
         {translating && <Progress {...translating} />}
         {state.status === "download" && (
           <Progress
-            label={`Ses modeli indiriliyor %${Math.floor((state.loaded / (state.total || 1)) * 100)}`}
+            label={T.dub.downloading(Math.floor((state.loaded / (state.total || 1)) * 100))}
             value={state.loaded / (state.total || 1)}
           />
         )}
         {state.status === "running" && (
           <Progress
-            label={state.total ? `Seslendiriliyor ${state.done} / ${state.total}` : "Ses modeli hazırlanıyor"}
+            label={state.total ? T.dub.speaking(state.done, state.total) : T.dub.modelPreparing}
             value={state.total ? state.done / state.total : 0}
           />
         )}
         {needsTranslation && translate.status === "error" && (
-          <Hint>Çevrilemedi: {translate.message}</Hint>
+          <Hint>{T.dub.translateFailed} {translate.message}</Hint>
         )}
         {state.status === "error" && (
-          <Hint>Seslendirilemedi: {state.message}</Hint>
+          <Hint>{T.dub.failed} {state.message}</Hint>
         )}
         {state.status === "done" && state.overflow && !stale && (
           <>
             <Hint>
-              Son cümle videonun {onExtendTrim ? "seçili bölümünün " : ""}
-              sonuna sığmadı; erken başlatılıp hızlandırıldığı hâlde sonundaki{" "}
-              {state.overflow.seconds.toLocaleString("tr", { maximumFractionDigits: 1 })} sn
-              duyulmaz. Cümleyi kısaltıp yeniden seslendirebilirsin
-              {onExtendTrim ? " ya da bölümü uzatabilirsin." : "."}
+              {T.dub.overflow(
+                !!onExtendTrim,
+                formatNumber(state.overflow.seconds, { maximumFractionDigits: 1 }),
+                !!onExtendTrim,
+              )}
             </Hint>
             <SectionActions>
-              <Button onClick={onOverflow}>Cümleye git</Button>
+              <Button onClick={onOverflow}>{T.dub.goToSentence}</Button>
               {onExtendTrim && (
-                <Button onClick={onExtendTrim}>Bölümü uzat</Button>
+                <Button onClick={onExtendTrim}>{T.dub.extend}</Button>
               )}
             </SectionActions>
           </>
@@ -298,13 +414,13 @@ export function DubPanel({
         {state.status === "done" && stale && (
           <Hint>
             {textMode && !fromTranslation
-              ? "Metin ya da ses ayarları seslendirmeden sonra değişti."
-              : `${fromTranslation ? "Çeviri" : "Transkript"}, ses ayarları ya da seçili bölüm seslendirmeden sonra değişti.`}
+              ? T.dub.staleText
+              : T.dub.staleTranscript(!!fromTranslation)}
           </Hint>
         )}
         <SectionActions>
           {working ? (
-            <Button onClick={translating ? onCancelTranslate : onCancel}>Durdur</Button>
+            <Button onClick={translating ? onCancelTranslate : onCancel}>{T.dub.stop}</Button>
           ) : (
             <Button
               variant={
@@ -314,10 +430,10 @@ export function DubPanel({
               onClick={needsTranslation ? onTranslateDub : onDub}
             >
               {needsTranslation
-                ? "Çevir ve seslendir"
+                ? T.dub.translateAndDub
                 : state.status === "done"
-                  ? "Yeniden seslendir"
-                  : "Seslendir"}
+                  ? T.dub.redub
+                  : T.dub.dub}
             </Button>
           )}
           {state.status === "done" && (
@@ -326,22 +442,77 @@ export function DubPanel({
               href={state.url}
               download={fileName}
             >
-              WAV indir
+              {T.dub.downloadWav}
             </a>
           )}
         </SectionActions>
         {!ready && !textMode && state.status === "idle" && !(fromTranslation && !hasTranslation && !translatable) && (
-          <Hint>Önce bir dosyayı yazıya dök.</Hint>
+          <Hint>{T.dub.transcribeFirst}</Hint>
         )}
       </Section>
-      <Section title="Ses">
+      <Section title={T.dub.voice}>
+        {speakerVoices && (
+          <>
+            <RowGroup>
+              <RowLabel>{T.dub.whose}</RowLabel>
+              <Select<Whose>
+                label={T.dub.whoseLabel}
+                value={who === null ? "main" : `${who}`}
+                options={whoseOptions}
+                onChange={setWhose}
+                disabled={working}
+                render={(o, inList) => {
+                  const i = o.value === "main" ? null : Number(o.value);
+                  const v = i === null ? voice : speakerVoices.voices[i];
+                  return (
+                    <span className="flex min-w-0 items-center gap-2">
+                      {i !== null && (
+                        <span className="size-2 shrink-0 rounded-full" style={{ background: speakerColor(i) }} />
+                      )}
+                      <span className={OPT_TEXT}>
+                        <span className={OPT_TITLE}>{o.label}</span>
+                        {inList && (
+                          <span className={OPT_NOTE}>
+                            {i === null ? T.dub.mainVoiceNote : v ? voiceName(voiceFor(voice, v)) : T.dub.mainVoice}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  );
+                }}
+              />
+            </RowGroup>
+            <Hint>
+              {who === null
+                ? T.dub.speakersHint
+                : inMain
+                  ? T.dub.speakerInMain(speakerVoices.names[who])
+                  : T.dub.speakerOwn(speakerVoices.names[who])}
+            </Hint>
+            {who !== null && (
+              <SectionActions>
+                {inMain ? (
+                  <Button disabled={working} onClick={giveOwn}>
+                    {T.dub.giveOwn}
+                  </Button>
+                ) : (
+                  <Button disabled={working} onClick={() => speakerVoices.onChange(who, null)}>
+                    {T.dub.backToMain}
+                  </Button>
+                )}
+              </SectionActions>
+            )}
+          </>
+        )}
+        {!inMain && (
+          <>
         <RowGroup>
-          <RowLabel>Model</RowLabel>
+          <RowLabel>{T.dub.model}</RowLabel>
           <Select<VoiceModel>
-            label="Ses modeli"
-            value={voice.model}
+            label={T.dub.modelLabel}
+            value={editing.model}
             options={modelOptions}
-            onChange={(id) => setVoice({ model: id })}
+            onChange={chooseModel}
             disabled={working}
             render={(o, inList) => (
               <span className="flex min-w-0 items-baseline justify-between gap-3">
@@ -358,12 +529,12 @@ export function DubPanel({
             )}
           />
         </RowGroup>
-        {voice.model === "supertonic" && (
+        {editing.model === "supertonic" && (
           <RowGroup>
-            <RowLabel>Ses</RowLabel>
+            <RowLabel>{T.dub.voice}</RowLabel>
             <Select<string>
-              label="Supertonic sesi"
-              value={voice.style}
+              label={T.dub.supertonicVoice}
+              value={editing.style}
               options={STYLE_OPTIONS}
               onChange={(style) => setVoice({ style })}
               disabled={working}
@@ -378,17 +549,42 @@ export function DubPanel({
             />
           </RowGroup>
         )}
-        {/* Supertonic has ten voices instead, and its pitch shift would speed it up past where it stays clear. */}
-        {voice.model !== "supertonic" && (
+        {editing.model === "chatterbox" && (
           <>
-            <RowGroup role="group" aria-label="Hazır ses tonları">
-              <RowLabel>Ton</RowLabel>
+            {chatterboxIssue && <Hint>{T.dub.chatterboxGpu(chatterboxIssue)}</Hint>}
+            <RowGroup>
+              <RowLabel>{T.dub.voice}</RowLabel>
+              <Select<string>
+                label={T.dub.chatterboxVoice}
+                value={chatterboxStyle}
+                options={chatterboxOptions}
+                onChange={(style) => setVoice({ style })}
+                disabled={working}
+                render={(o, inList) => (
+                  <span className={OPT_TEXT}>
+                    <span className={OPT_TITLE}>{o.label}</span>
+                    {inList && <span className={OPT_NOTE}>{CHATTERBOX[o.value].note}</span>}
+                  </span>
+                )}
+              />
+            </RowGroup>
+            <Hint>{editing.style === OWN_VOICE && !ownAllowed ? T.dub.ownSameLang : T.dub.ownVoiceHint}</Hint>
+          </>
+        )}
+        {/*
+          Supertonic has ten voices instead, and its pitch shift would speed it up past where it stays clear;
+          Chatterbox reads in the speaker's own voice, or a ready-made one.
+        */}
+        {!keepsPitch(editing.model) && (
+          <>
+            <RowGroup role="group" aria-label={T.dub.presets}>
+              <RowLabel>{T.dub.tone}</RowLabel>
               {PITCHES.map((p) => (
                 <button
                   key={p.pitch}
                   type="button"
                   className={PRESET}
-                  aria-pressed={voice.pitch === p.pitch}
+                  aria-pressed={editing.pitch === p.pitch}
                   disabled={working}
                   onClick={() => setVoice({ pitch: p.pitch })}
                 >
@@ -397,23 +593,22 @@ export function DubPanel({
               ))}
             </RowGroup>
             <Row>
-              <RowLabel>Yarım ton</RowLabel>
+              <RowLabel>{T.dub.semitones}</RowLabel>
               <Range
                 min={-4}
                 max={4}
                 step={0.5}
-                value={voice.pitch}
+                value={editing.pitch}
                 disabled={working}
                 onChange={(e) => setVoice({ pitch: Number(e.target.value) })}
                 onDoubleClick={() => setVoice({ pitch: DEFAULT_VOICE.pitch })}
               />
               <RowValue>
-                {voice.pitch > 0 ? `+${voice.pitch}` : voice.pitch}
+                {editing.pitch > 0 ? `+${editing.pitch}` : editing.pitch}
               </RowValue>
             </Row>
             <Hint>
-              Sesin perdesi değişir, hızı ve satırların zamanlaması aynı kalır.
-              ±3'ün ötesi yapay duyulur.
+              {T.dub.pitchHint}
             </Hint>
           </>
         )}
@@ -423,7 +618,7 @@ export function DubPanel({
             type="number"
             min={0}
             className="h-6.5 w-0 min-w-0 flex-1 rounded-ui border border-line bg-bg px-2 text-[12.5px] text-fg tabular-nums"
-            value={voice.seed}
+            value={editing.seed}
             disabled={working}
             aria-label="Seed"
             onChange={(e) =>
@@ -438,23 +633,24 @@ export function DubPanel({
               setVoice({ seed: Math.floor(Math.random() * 100000) })
             }
           >
-            Rastgele
+            {T.dub.random}
           </Button>
         </RowGroup>
         <Hint>
-          Aynı seed aynı okumayı verir; değiştirince aynı ses biraz farklı bir
-          vurguyla okur.
+          {T.dub.seedHint}
         </Hint>
+          </>
+        )}
         <SectionActions>
-          <Button disabled={working || busy} onClick={onListen}>
+          <Button disabled={working || busy} onClick={() => onListen(who ?? undefined)}>
             {previewLabel(preview)}
           </Button>
         </SectionActions>
       </Section>
       {!textMode && (
-        <Section title="Dinleme ve dışa aktarma">
+        <Section title={T.dub.playback}>
           <Row>
-            <RowLabel wide>Yapay sesi kullan</RowLabel>
+            <RowLabel wide>{T.dub.useVoice}</RowLabel>
             <Switch
               checked={on}
               disabled={state.status !== "done" || busy}
@@ -462,7 +658,7 @@ export function DubPanel({
             />
           </Row>
           <Row>
-            <RowLabel>Orijinal ses</RowLabel>
+            <RowLabel>{T.dub.original}</RowLabel>
             <Range
               min={0}
               max={MAX_ORIGINAL}
@@ -472,21 +668,16 @@ export function DubPanel({
               onChange={(e) => onOriginal(Number(e.target.value))}
               onDoubleClick={() => onOriginal(0)}
             />
-            <RowValue>%{Math.round(original * 100)}</RowValue>
+            <RowValue>{T.dub.percent(Math.round(original * 100))}</RowValue>
           </Row>
           <Hint>
-            Açıkken oynatıcı ve altyazılı video yapay sesi kullanır. Orijinal ses
-            {original > 0
-              ? ` altta %${Math.round(original * 100)} seviyesinde duyulur; konuşma, müzik ve ortam sesi hafifçe kalır.`
-              : " hiç duyulmaz; müzik ve ortam sesi de kalkar."}
+            {original > 0 ? T.dub.mixOn(Math.round(original * 100)) : T.dub.mixOff}
           </Hint>
         </Section>
       )}
-      <Section title="Model">
+      <Section title={T.dub.model}>
         <Hint>
-          <a href={model.link}>{model.name}</a>, {model.note} Ses bu
-          bilgisayarda üretilir. Paylaşırken sesin yapay zekâyla üretildiğini
-          belirtmeyi unutma.
+          <a href={model.link}>{model.name}</a>, {model.note} {T.dub.disclosure}
         </Hint>
       </Section>
     </div>

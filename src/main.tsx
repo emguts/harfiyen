@@ -7,7 +7,11 @@ import { App } from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { watchStaleBuild } from "./lib/staleBuild";
 import { desktop, moveCacheToDisk } from "./worker/modelStore";
+import { T } from "./i18n";
+import { setSpeakerName } from "./lib/speakers";
 import "./index.css";
+
+setSpeakerName(T.errors.speaker);
 
 // Before anything starts a worker or fetches a lazy chunk.
 if (!desktop && import.meta.env.PROD) watchStaleBuild();

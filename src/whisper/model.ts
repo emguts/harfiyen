@@ -23,6 +23,8 @@ export interface WhisperConfig {
     noTimestamps: number;
     noSpeech: number;
     timestampBegin: number;
+    /** <|startofprev|>: text said before, or words to expect. Missing in model.json files from before: noSpeech - 1. */
+    startOfPrev?: number;
   };
   suppress: number[];
   beginSuppress: number[];
@@ -64,6 +66,11 @@ export const WHISPER_LANGS = (
 export class WhisperModel {
   /** The language token the prompt asks for; Turkish unless a recognizer says otherwise. */
   language: number;
+  /**
+   * Text tokens read before each window ("Özel kelimeler"): Whisper takes them for what was said before and
+   * spells names the way they are written there.
+   */
+  context: number[] = [];
 
   private constructor(
     private ort: Ort,
@@ -191,9 +198,11 @@ export class WhisperModel {
   }
 
   /** Greedy decoding of one 30 s window with timestamp tokens. */
-  async generate(enc: Tensor, maxNew = this.config.maxTargetPositions - 8): Promise<Generation> {
+  async generate(enc: Tensor): Promise<Generation> {
     const cfg = this.config;
-    const prompt = this.prompt;
+    const before = this.context.length ? [cfg.tokens.startOfPrev ?? cfg.tokens.noSpeech - 1, ...this.context] : [];
+    const prompt = [...before, ...this.prompt];
+    const maxNew = cfg.maxTargetPositions - prompt.length - 5;
     const decoderKv = this.names(["decoder"]);
     const encoderKv = this.names(["encoder"]);
 
@@ -228,11 +237,13 @@ export class WhisperModel {
 
       const V = logitsTensor.dims[2];
       const all = logitsTensor.data as Float32Array;
-      const noSpeechProb = softmaxAt(all.subarray(0, V), cfg.tokens.noSpeech);
-      // The same position holds Whisper's guess at the language: it sees only start-of-transcript.
+      // Read where start-of-transcript is (after the words to expect, if any).
+      const atSot = all.subarray(before.length * V, (before.length + 1) * V);
+      const noSpeechProb = softmaxAt(atSot, cfg.tokens.noSpeech);
+      // The same position holds Whisper's guess at the language.
       const first = cfg.tokens.sot + 1;
       let detected = first;
-      for (let id = first + 1; id < first + this.languageCount; id++) if (all[id] > all[detected]) detected = id;
+      for (let id = first + 1; id < first + this.languageCount; id++) if (atSot[id] > atSot[detected]) detected = id;
       let scores = Float32Array.from(all.subarray((prompt.length - 1) * V, prompt.length * V));
       logitsTensor.dispose?.();
       logitsTensor = null;

@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MT_LANGS } from "../engine/languages";
 import { looksLined, textLines, textUnits } from "../lib/align";
-import { LANG_NAMES } from "../lib/lang";
+import { LANG_NAMES } from "../i18n/langNames";
 import type { TranslationLang } from "../lib/translation";
 import { TapAlignView } from "./align/TapAlignView";
 import { IconClose } from "./icons";
 import { OPT_TITLE, Select, type Option } from "./Select";
 import { Button, IconButton } from "./ui";
+import { T } from "../i18n";
+import { rich } from "../i18n/rich";
 
 const FIELD =
   "min-h-[120px] w-full resize-y rounded-ui-sm border border-line bg-bg px-2 py-1.5 text-[12.5px] leading-[1.5] text-fg outline-none placeholder:text-fg-3 focus:border-cini";
@@ -195,14 +197,14 @@ export function AlignBar({
   return (
     <div className="grid flex-none gap-1.5 border-b border-line-soft px-3.5 py-2 text-[12px] text-fg-2">
       <div className="flex items-center gap-1.5">
-        <span className="flex-1 font-medium text-fg">Metni sese hizala</span>
-        <IconButton onClick={onClose} title="Kapat" aria-label="Metni hizalamayı kapat">
+        <span className="flex-1 font-medium text-fg">{T.align.title}</span>
+        <IconButton onClick={onClose} title={T.common.close} aria-label={T.align.close}>
           <IconClose size={14} />
         </IconButton>
       </div>
       <div className="inline-flex w-fit items-center gap-0.5 rounded-md border border-line bg-bg-1 p-0.5">
-        {modeTab("align", "Sese hizala")}
-        {modeTab("lines", "Satır zamanlarına")}
+        {modeTab("align", T.align.modeAlign)}
+        {modeTab("lines", T.align.modeLines)}
       </div>
       <textarea
         ref={area}
@@ -210,12 +212,8 @@ export function AlignBar({
         value={text}
         lang={mode === "lines" && asTranslation ? effectiveTarget : lang}
         spellCheck
-        placeholder={
-          mode === "lines"
-            ? "Mevcut satırlarla bire bir eşleşen metni (ör. çeviriyi) yapıştır…"
-            : "Şarkı sözlerini, konuşma metnini ya da şiiri yapıştır…"
-        }
-        aria-label={mode === "lines" ? "Satır zamanlarına yerleştirilecek metin" : "Hizalanacak metin"}
+        placeholder={mode === "lines" ? T.align.linesPlaceholder : T.align.placeholder}
+        aria-label={mode === "lines" ? T.align.linesTextLabel : T.align.textLabel}
         onChange={(e) => {
           onText(e.target.value);
           setError(null);
@@ -232,24 +230,21 @@ export function AlignBar({
       />
       {mode === "lines" && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-fg-3">
-          <span>
-            Mevcut: <b className="text-fg-2">{lineCount}</b> · Yapıştırılan:{" "}
-            <b className="text-fg-2">{pastedLines}</b>
-          </span>
+          <span>{rich(T.align.lineCounts(lineCount, pastedLines))}</span>
           {lineCount === 0 ? (
-            <span className="text-mercan">Yerleştirilecek mevcut satır yok</span>
+            <span className="text-mercan">{T.align.noLinesToPlace}</span>
           ) : pastedLines > 0 && lineDiff === 0 ? (
-            <span className="font-medium text-fg-1">Eşleşiyor</span>
+            <span className="font-medium text-fg-1">{T.align.linesMatch}</span>
           ) : pastedLines > 0 && lineDiff > 0 ? (
-            <span className="text-mercan">{lineDiff} fazla</span>
+            <span className="text-mercan">{T.align.linesExtra(lineDiff)}</span>
           ) : pastedLines > 0 ? (
-            <span className="text-mercan">{-lineDiff} eksik</span>
+            <span className="text-mercan">{T.align.linesMissing(-lineDiff)}</span>
           ) : null}
         </div>
       )}
       <label className="flex items-center gap-1.5">
         <input type="checkbox" checked={lines} onChange={(e) => setLinesChoice(e.target.checked)} />
-        Her satır ayrı altyazı satırı olsun
+        {T.align.eachLine}
       </label>
       {mode === "lines" ? (
         <div className="flex flex-wrap items-center gap-2">
@@ -263,7 +258,7 @@ export function AlignBar({
                 setError(null);
               }}
             />
-            Çeviri olarak ekle
+            {T.align.asTranslation}
           </label>
           {asTranslation && (
             <Select<TranslationLang>
@@ -274,7 +269,7 @@ export function AlignBar({
                 setError(null);
               }}
               disabled={busy}
-              label="Çeviri dili"
+              label={T.align.translationLang}
               render={(o) => <span className={OPT_TITLE}>{o.label}</span>}
             />
           )}
@@ -283,10 +278,7 @@ export function AlignBar({
         <>
           <label
             className={`flex items-center gap-1.5 ${refineIssue ? "opacity-60" : ""}`}
-            title={
-              refineIssue ??
-              "Whisper kelimeleri doğrudan seste arar; dökümün kaçırdığı kelimeler de gerçek zamanını alır."
-            }
+            title={refineIssue ?? T.align.refineTip}
           >
             <input
               type="checkbox"
@@ -294,7 +286,7 @@ export function AlignBar({
               disabled={!!refineIssue || busy}
               onChange={(e) => changeRefine(e.target.checked)}
             />
-            Sesle ince ayar (daha isabetli, daha yavaş)
+            {T.align.refine}
           </label>
           {refineIssue && <p className="m-0 -mt-1 pl-5 text-[11.5px] text-fg-3">{refineIssue}</p>}
         </>
@@ -306,11 +298,7 @@ export function AlignBar({
       )}
       {mode === "lines" ? (
         <>
-          <p className="m-0 text-[11.5px] leading-normal text-fg-3">
-            <b>Satır zamanlarına</b>: yapıştırdığın her satır, karşılık gelen mevcut satırın başlangıç ve bitiş
-            zamanına bire bir konur (çeviri veya farklı dil sözler için). <b>Çeviri olarak ekle</b> seçilirse mevcut
-            döküm korunur. <b>[Nakarat]</b> gibi tek başına duran başlıklar atlanır. ⌘Z / Ctrl+Z geri alır.
-          </p>
+          <p className="m-0 text-[11.5px] leading-normal text-fg-3">{rich(T.align.linesHint)}</p>
           <div className="flex items-center justify-end gap-1.5">
             <Button
               variant="primary"
@@ -318,28 +306,24 @@ export function AlignBar({
               onClick={placeLines}
               disabled={!count || busy || !linesMatch}
             >
-              Satırlara yerleştir
+              {T.align.placeLines}
             </Button>
           </div>
         </>
       ) : (
         <>
-          <p className="m-0 text-[11.5px] leading-normal text-fg-3">
-            <b>Sese hizala</b>: kelimeler metinden, zamanlar dökümden gelir. Dökümün duymadığı yerler için{" "}
-            <b>Elle tempo tut</b>: kayıt baştan çalar, her {lines ? "satır" : "cümle"} başlarken Enter'a basarsın.{" "}
-            <b>[Nakarat]</b> gibi tek başına duran başlıklar atlanır. ⌘Z / Ctrl+Z geri alır.
-          </p>
+          <p className="m-0 text-[11.5px] leading-normal text-fg-3">{rich(T.align.hint(lines))}</p>
           <div className="flex items-center justify-end gap-1.5">
             <Button
               className={SMALL}
               onClick={startTaps}
               disabled={!count || busy || !playback}
-              title={playback ? undefined : "Bu projede çalınacak ses dosyası yok."}
+              title={playback ? undefined : T.align.noPlayback}
             >
-              Elle tempo tut
+              {T.align.tap}
             </Button>
             <Button variant="primary" className={SMALL} onClick={align} disabled={!count || busy}>
-              {busy ? (progress ? `Seste aranıyor ${progress.done}/${progress.total}` : "Hizalanıyor…") : "Sese hizala"}
+              {busy ? (progress ? T.align.searching(progress.done, progress.total) : T.align.aligning) : T.align.align}
             </Button>
           </div>
         </>

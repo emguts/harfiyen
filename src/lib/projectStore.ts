@@ -13,12 +13,15 @@ import type { CaptionSettings } from "../captions/style";
 import type { DecodingMethod, LangChoice, SpeechLang, Word } from "../engine";
 import { isMtLang, SPEECH_LANGS } from "../engine/languages";
 import { readCrop, type Crop } from "./crop";
-import { DEFAULT_JUMP_CUT, type JumpCut } from "./cuts";
+import { readFaces, type Faces } from "../faces";
+import { readTerms, type Term } from "./vocabulary";
+import { readJumpCut, type JumpCut } from "./cuts";
 import { DEFAULT_MODEL, isModelId, type ModelId } from "../models";
 import { readSpeakers, type Speakers } from "./speakers";
 import type { Translation } from "./translation";
 import type { TimeRange } from "./useTranscriber";
 import type { DubOverflow, Voice } from "../worker/tts.worker";
+import { T } from "../i18n";
 
 export interface MediaInfo {
   name: string;
@@ -68,6 +71,10 @@ export interface Project {
   trim?: TimeRange;
   /** Cutting out the quiet between words; missing when it was never turned on. */
   jumpCut?: JumpCut;
+  /** Where the faces of the video are; missing when they were never looked for. */
+  faces?: Faces;
+  /** The words of this project the models do not know ("Özel kelimeler"); missing when there are none. */
+  terms?: Term[];
   media: MediaInfo | null;
   storage: MediaStorage;
 }
@@ -223,6 +230,8 @@ export const deleteProject = (id: string) =>
 /** A project's dub as stored: its speech at DUB_RATE in 16 bits, and what it was made from (see useDubber). */
 export interface StoredDub {
   voice: Voice;
+  /** Per speaker, the voice they were read in, when the speakers were read in different voices. */
+  voices?: Voice[];
   /** dubKey() of the words it reads. */
   key: string;
   end: number;
@@ -373,6 +382,8 @@ export function projectToFile(p: Project): string {
     ...(p.crop && { crop: p.crop }),
     ...(p.trim && { trim: p.trim }),
     ...(p.jumpCut && { jumpCut: p.jumpCut }),
+    ...(p.faces && { faces: p.faces }),
+    ...(p.terms?.length && { terms: p.terms }),
     words: p.words.map((w) => ({
       text: w.text,
       start: r(w.start),
@@ -397,6 +408,7 @@ export function projectToFile(p: Project): string {
       speakers: {
         names: p.speakers.names,
         turns: p.speakers.turns.map((t) => ({ start: r(t.start), end: r(t.end), speaker: t.speaker })),
+        ...(p.speakers.voices && { voices: p.speakers.voices }),
       },
     }),
     peaks: toBase64(p.peaks),
@@ -412,31 +424,17 @@ function readTrim(x: unknown): TimeRange | undefined {
   return r && ok(r.start) && ok(r.end) && r.end > r.start ? { start: r.start, end: r.end } : undefined;
 }
 
-/** Jump cut settings read back from a project file; undefined when missing. Values that are not numbers are the defaults. */
-export function readJumpCut(x: unknown): JumpCut | undefined {
-  const j = x as Partial<JumpCut> | null;
-  if (!j || typeof j !== "object") return undefined;
-  const num = (v: unknown, d: number, max: number) =>
-    typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.min(max, v) : d;
-  return {
-    on: j.on === true,
-    gap: num(j.gap, DEFAULT_JUMP_CUT.gap, 5),
-    pad: num(j.pad, DEFAULT_JUMP_CUT.pad, 1),
-    fillers: j.fillers !== false,
-  };
-}
-
 /** Read a project file; throws a readable message when it is not one. */
 export function projectFromFile(text: string, defaults: CaptionSettings): Project {
   let d: Record<string, unknown>;
   try {
     d = JSON.parse(text);
   } catch {
-    throw new Error("Proje dosyası okunamadı.");
+    throw new Error(T.errors.projectUnreadable);
   }
-  if (d?.format !== FORMAT || !Array.isArray(d.words)) throw new Error("Bu bir Harfiyen proje dosyası değil.");
+  if (d?.format !== FORMAT || !Array.isArray(d.words)) throw new Error(T.errors.notProject);
   if (typeof d.version !== "number" || d.version > 1)
-    throw new Error("Bu proje dosyası daha yeni bir Harfiyen sürümüyle kaydedilmiş.");
+    throw new Error(T.errors.newerProject);
   const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : null);
   const readWords = (list: unknown) =>
     (Array.isArray(list) ? (list as Record<string, unknown>[]) : [])
@@ -459,7 +457,7 @@ export function projectFromFile(text: string, defaults: CaptionSettings): Projec
   const now = Date.now();
   return {
     id: typeof d.id === "string" && d.id ? d.id : crypto.randomUUID(),
-    name: typeof d.name === "string" && d.name ? d.name : "Adsız proje",
+    name: typeof d.name === "string" && d.name ? d.name : T.errors.untitled,
     createdAt: num(d.createdAt) ?? now,
     updatedAt: now,
     live: d.live === true,
@@ -489,6 +487,8 @@ export function projectFromFile(text: string, defaults: CaptionSettings): Projec
     crop: readCrop(d.crop) ?? undefined,
     trim: readTrim(d.trim),
     jumpCut: readJumpCut(d.jumpCut),
+    faces: readFaces(d.faces),
+    terms: readTerms(d.terms),
     media: media && typeof media.name === "string" && typeof media.size === "number" ? media : null,
     storage: "none",
   };

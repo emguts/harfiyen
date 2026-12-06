@@ -6,6 +6,8 @@ import { IconMic, IconSound } from "../icons";
 import { MenuTitle } from "../Menu";
 import { ProjectList } from "../ProjectsMenu";
 import { Button, LinkButton } from "../ui";
+import { T } from "../../i18n";
+import { modelSize } from "../../lib/modelText";
 
 /** Welcome-screen buttons: long file names are cut; full width on phones. */
 const DROP_BTN = "min-w-0 max-w-full truncate max-[480px]:h-11 max-[480px]:w-full [&_svg]:mr-1.5";
@@ -60,51 +62,51 @@ export function ViewerDropzone({
       <Dropzone
         title={
           dragging
-            ? "Bırak, bağlayalım"
+            ? T.welcome.dropToLink
             : pendingHandle
-              ? "Video hazır, bir tık kaldı"
-              : "Medya dosyasını seç"
+              ? T.welcome.oneClickLeft
+              : T.welcome.pickMedia
         }
         text={
           pendingHandle
-            ? "Transkript ve stil geri yüklendi. Tarayıcı, kayıtlı dosyayı yeniden açmak için senin onayını istiyor."
+            ? T.welcome.restoredAsk
             : current?.media
-              ? "Transkript ve stil geri yüklendi. Oynatmak ve altyazılı video oluşturmak için dosyayı yeniden seç; kelime zamanları korunur."
-              : "Altyazı yüklendi. Oynatmak ve altyazılı video oluşturmak için video ya da ses dosyasını seç."
+              ? T.welcome.restoredPick
+              : T.welcome.subtitlesLoaded
         }
         actions={
           pendingHandle ? (
             <>
               <Button variant="primary" size="lg" className={DROP_BTN} onClick={onAllowHandle} title={pendingHandle.name}>
-                “{pendingHandle.name}” dosyasını aç
+                {T.welcome.openNamed(pendingHandle.name)}
               </Button>
               <Button size="lg" className={DROP_BTN} onClick={onPickFile}>
-                Başka dosya seç
+                {T.welcome.pickOther}
               </Button>
             </>
           ) : (
             <Button variant="primary" size="lg" className={DROP_BTN} onClick={onPickFile} title={current?.media?.name}>
-              {current?.media ? `“${current.media.name}” dosyasını seç` : "Dosyayı seç"}
+              {current?.media ? T.welcome.pickNamed(current.media.name) : T.welcome.pickFile}
             </Button>
           )
         }
-        fine="Dosyayı pencereye de sürükleyebilirsin."
+        fine={T.welcome.dragToo}
       />
     );
   }
 
   return (
     <Dropzone
-      title={dragging ? "Bırak, başlayalım" : "Video ya da ses dosyası aç"}
-      text="Konuşmayı yazıya döker, çevirir, seslendirir ve altyazıyı videonun içine yazar. Türkçe ve İngilizce desteklenir. Her şey bu bilgisayarda, ekran kartında çalışır; dosyan hiçbir yere gönderilmez."
+      title={dragging ? T.welcome.dropToStart : T.welcome.openMedia}
+      text={T.welcome.intro}
       actions={
         <>
           <Button variant="primary" size="lg" className={DROP_BTN} onClick={onPickFile}>
-            Dosya aç
+            {T.welcome.openFile}
           </Button>
           {liveWaiting ? (
-            <Button size="lg" className={DROP_BTN} onClick={onStopLive} title="Kayıt beklemesini iptal et">
-              Model hazırlanıyor, iptal et
+            <Button size="lg" className={DROP_BTN} onClick={onStopLive} title={T.record.cancelWaiting}>
+              {T.welcome.cancelWaiting}
             </Button>
           ) : (
             <Button
@@ -114,51 +116,48 @@ export function ViewerDropzone({
               disabled={!!micBlocked}
               title={micBlocked ?? undefined}
             >
-              <IconMic /> Mikrofonla başla
+              <IconMic /> {T.welcome.startMic}
             </Button>
           )}
           <Button size="lg" className={DROP_BTN} onClick={onOpenTextDub}>
-            <IconSound /> Metin seslendir
+            <IconSound /> {T.welcome.speakText}
           </Button>
         </>
       }
       fine={
         <>
-          Dosyayı pencereye sürükleyebilirsin: MP4, MOV, MKV, WebM, MP3, M4A, WAV, FLAC, OGG; altyazı için SRT ve VTT.{" "}
+          {T.welcome.formats}{" "}
           {cachedModels.has(model) ? (
-            <>{chosen.name} modeli bu tarayıcıda hazır; internet olmadan da çalışır.</>
+            <>{T.welcome.modelReady(chosen.name)}</>
           ) : offline ? (
-            <>
-              Çevrimdışısın ve {chosen.name} modeli henüz indirilmemiş. Modeller bir kez indirildikten sonra internet
-              olmadan çalışır.
-            </>
+            <>{T.welcome.offlineMissing(chosen.name)}</>
           ) : (
             <>
-              İlk kullanımda yaklaşık {chosen.size} model ({chosen.name}) indirilir ve saklanır.
+              {T.welcome.firstDownload(modelSize(chosen), chosen.name)}
               {engine.phase === "idle" && (
                 <>
                   {" "}
-                  <LinkButton onClick={onPrepare}>Şimdi indir</LinkButton>
+                  <LinkButton onClick={onPrepare}>{T.welcome.downloadNow}</LinkButton>
                 </>
               )}
             </>
           )}{" "}
-          Claude Code ya da Codex'ten kullanmak istersen{" "}
+          {T.welcome.mcpBefore}{" "}
           <a
             className="text-wave-played underline underline-offset-[0.18em]"
             href="https://harfiyen.dev/mcp/"
             target="_blank"
             rel="noopener noreferrer"
           >
-            MCP sunucusu
+            {T.welcome.mcpLink}
           </a>{" "}
-          da var.
+          {T.welcome.mcpAfter}
         </>
       }
     >
       {!job && saved.length > 0 && (
         <div className="mt-2.5 grid w-full gap-0.5 border-t border-line pt-3 text-left">
-          <MenuTitle>Son projeler</MenuTitle>
+          <MenuTitle>{T.projects.recent}</MenuTitle>
           <ProjectList projects={saved} onOpen={onOpenProject} onDelete={onDeleteProject} limit={3} />
         </div>
       )}

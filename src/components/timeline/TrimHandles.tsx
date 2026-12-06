@@ -1,5 +1,6 @@
 import type { TimeRange } from "../../lib/useTranscriber";
 import { clock } from "../../lib/format";
+import { T } from "../../i18n";
 
 /** Shortest trim, in seconds. */
 export const MIN_TRIM = 0.5;
@@ -45,12 +46,12 @@ export function TrimHandles({
         key={which}
         role="slider"
         tabIndex={0}
-        aria-label={which === "start" ? "Kesme başlangıcı" : "Kesme sonu"}
+        aria-label={which === "start" ? T.timeline.trimStart : T.timeline.trimEnd}
         aria-valuemin={0}
         aria-valuemax={Math.round(total)}
         aria-valuenow={Math.round(value)}
         aria-valuetext={clock(value)}
-        title={`${which === "start" ? "Başlangıç" : "Bitiş"} ${clock(value)} · sürükle ya da oynatırken ${which === "start" ? "I" : "O"}`}
+        title={T.timeline.handleTip(which === "start" ? T.timeline.start : T.timeline.end, clock(value), which === "start" ? "I" : "O")}
         className="absolute top-0 bottom-0 z-1 grid w-4 -translate-x-1/2 cursor-ew-resize touch-none place-items-center outline-none focus-visible:[&>span]:ring-2 focus-visible:[&>span]:ring-fg-strong [@media(pointer:coarse)]:w-6"
         style={{ left: `${(value / total) * 100}%` }}
         onPointerDown={(e) => {

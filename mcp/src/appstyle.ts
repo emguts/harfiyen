@@ -5,6 +5,7 @@
 
 import type { Corner, LogoSettings } from "../../src/captions/style";
 import { cropFor } from "../../src/lib/crop";
+import { readFaces, type Faces } from "../../src/faces";
 import { DEFAULT_JUMP_CUT, type JumpCut } from "../../src/lib/cuts";
 import { CROP_CENTER, type Aspect, type CaptionOptions, type CaptionStyle, type CropPosition } from "./captions";
 
@@ -29,6 +30,10 @@ export interface Look {
   backdrop?: "black" | "blur";
   /** The slice of the picture kept, as fractions of it (fill). */
   cropBox?: { x: number; y: number; w: number; h: number };
+  /** The crop follows whoever speaks (needs `faces`). */
+  follow?: boolean;
+  /** Where the faces are, as the app found them: keeps captions off them and moves a following crop. */
+  faces?: Faces;
   jumpCut?: Partial<JumpCut>;
   /** The project's caption settings as the app saved them, for the app's renderer. */
   settings?: Record<string, unknown>;
@@ -151,10 +156,13 @@ export function lookOf(app: Record<string, unknown> | undefined): Look {
       Object.assign(look, { aspect, fit: "fit", backdrop: c.backdrop === "blur" ? "blur" : "black" });
       look.used.crop = `kadraj ${aspect} sığdır, ${look.backdrop === "blur" ? "bulanık" : "siyah"} zemin`;
     } else if (!whole) {
-      Object.assign(look, { aspect, fit: "fill", cropBox: { x: c.x, y: c.y, w: c.w, h: c.h } });
+      Object.assign(look, { aspect, fit: "fill", cropBox: { x: c.x, y: c.y, w: c.w, h: c.h }, ...(c.follow === true && aspect && { follow: true }) });
       look.used.crop = `kadraj ${aspect ?? "serbest"} (${Math.round(c.x * 100)}%, ${Math.round(c.y * 100)}% köşeli kutu)`;
     }
   }
+
+  const faces = readFaces(app?.faces);
+  if (faces) look.faces = faces;
 
   const j = obj(app?.jumpCut);
   if (j?.on === true) {
@@ -180,6 +188,8 @@ export interface AppLookUpdate {
   fit?: "fill" | "fit";
   backdrop?: "black" | "blur";
   cropPosition?: CropPosition;
+  /** The crop follows whoever speaks ("Kadraj konuşanı takip etsin"). */
+  follow?: boolean;
   mediaSize?: { width: number; height: number };
   jumpCut?: boolean;
   jumpCutOpts?: Partial<JumpCut>;
@@ -244,6 +254,8 @@ export function saveLookToApp(prev: Record<string, unknown> | undefined, u: AppL
     const backdrop = u.backdrop ?? (prevCrop?.backdrop === "black" ? "black" : "blur");
     next.crop = { ...cropFor(aspect, w, h, center.cx, center.cy), fit, backdrop };
   }
+  const crop = obj(next.crop);
+  if (u.follow !== undefined && crop) next.crop = { ...crop, follow: u.follow && crop.fit !== "fit" };
 
   if (u.jumpCut !== undefined || u.jumpCutOpts) {
     const prevJc = obj(prev?.jumpCut);

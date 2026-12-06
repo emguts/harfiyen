@@ -24,6 +24,7 @@ import {
 } from "./timeline/paint";
 import { TrimHandles } from "./timeline/TrimHandles";
 import { spanOf, useTimelineZoom } from "./timeline/useTimelineZoom";
+import { T } from "../i18n";
 
 /** The timeline box; on phones it takes its own full-width row in the transport. */
 export const TIMELINE =
@@ -453,12 +454,12 @@ export function Timeline({
         live
           ? undefined
           : zoomed
-            ? "Ctrl/⌘ + tekerlek: yakınlaştır · tekerlek: kaydır · 0: hepsini göster"
-            : "Ctrl/⌘ + tekerlek ile yakınlaştır"
+            ? T.timeline.zoomedTip
+            : T.timeline.zoomTip
       }
       role="slider"
       tabIndex={live ? -1 : 0}
-      aria-label="Zaman çizelgesi"
+      aria-label={T.timeline.label}
       aria-valuemin={Math.round(v0)}
       aria-valuemax={Math.round(v1)}
       aria-valuenow={Math.round(ariaTime)}

@@ -4,10 +4,14 @@ import type { DecodeOptions, DecodingMethod, LangChoice, Word } from "../engine"
 import { DEFAULT_LANG } from "../engine/languages";
 import { DEFAULT_MODEL, type ModelId } from "../models";
 import type { Crop } from "./crop";
-import { DEFAULT_JUMP_CUT, type JumpCut } from "./cuts";
+import { DEFAULT_JUMP_CUT, readJumpCut, type JumpCut } from "./cuts";
 import { duration as fmtDuration } from "./format";
-import { PROJECT_EXT, readJumpCut, sameMedia, type Project } from "./projectStore";
-import { readStorage } from "./storage";
+import { PROJECT_EXT, sameMedia, type Project } from "./projectStore";
+import { readStorage, writeStorage } from "./storage";
+import { defaultTemplate, withLook, type Frame, type Template } from "./templates";
+import type { Faces } from "../faces";
+import type { Term } from "./vocabulary";
+import { T } from "../i18n";
 import { isSubtitle, parseSubtitles, readSubtitle, SUBTITLE_EXTS } from "./subtitles";
 import type { Job, TimeRange } from "./useTranscriber";
 
@@ -26,7 +30,7 @@ type HandleItem = DataTransferItem & {
 
 const PICKER_TYPES = [
   {
-    description: "Video, ses, altyazı veya Harfiyen projesi",
+    description: T.app.pickerTypes,
     accept: {
       "video/*": [".mp4", ".mov", ".mkv", ".webm", ".m4v"],
       "audio/*": [".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac"],
@@ -70,6 +74,7 @@ export const forNewProject = (s: CaptionSettings): CaptionSettings => {
     : s;
 };
 
+/** The look a new project starts with: the one the user last chose (opening a project does not change it). */
 export function loadSettings(): CaptionSettings {
   try {
     return forNewProject({
@@ -79,6 +84,11 @@ export function loadSettings(): CaptionSettings {
   } catch {
     return DEFAULT_SETTINGS;
   }
+}
+
+/** Remembered only when the user changes something, so a reopened project's look stays with that project. */
+export function saveSettings(s: CaptionSettings) {
+  writeStorage("harfiyen.captions", JSON.stringify(s));
 }
 
 /** The jump cut a new project starts with: off, with the lengths last used. */
@@ -92,6 +102,21 @@ export function offJumpCut(): JumpCut {
     return DEFAULT_JUMP_CUT;
   }
 }
+
+/** The lengths the user picked, for the next project; a reopened project's do not count. */
+export function saveJumpCut({ gap, pad, fillers }: JumpCut) {
+  writeStorage("harfiyen.jumpCut", JSON.stringify({ gap, pad, fillers }));
+}
+
+/** The look a new project starts with: the default template's when there is one, else the one last chosen. */
+export function newProjectSettings(): CaptionSettings {
+  const base = loadSettings();
+  const look = defaultTemplate()?.look;
+  return look ? withLook(base, look) : base;
+}
+
+/** The jump cut a new project starts with: the default template's when it has one, else off. */
+export const newProjectJumpCut = (): JumpCut => defaultTemplate()?.jumpCut ?? offJumpCut();
 
 export function baseName(name: string) {
   const i = name.lastIndexOf(".");
@@ -135,6 +160,12 @@ export function useProjectLifecycle({
   setVocals,
   setCustomText,
   resetViewState,
+  setFaces,
+  setTerms,
+  withWords,
+  beginProject,
+  startProject,
+  placeFrame,
 }: {
   job: Job | null;
   model: ModelId;
@@ -168,6 +199,15 @@ export function useProjectLifecycle({
   setVocals: (on: boolean) => void;
   setCustomText: (text: string) => void;
   resetViewState: () => void;
+  setFaces: (f: Faces | null) => void;
+  setTerms: (t: Term[]) => void;
+  /** Decode options with the words to expect: the project's (`project`, the open one's by default) and the user's own. */
+  withWords: (o: DecodeOptions, project?: Term[]) => DecodeOptions;
+  /** Another project opens; `fromTemplate`: it starts from the default template, which is returned. */
+  beginProject: (fromTemplate: boolean) => Template | null;
+  /** A new project from a file or recording; returns the template whose frame it takes. */
+  startProject: () => Template | null;
+  placeFrame: (frame: Frame | null, file: File) => void;
 }) {
   const [dragging, setDragging] = useState(false);
   /** The project's stored file handle, waiting for the user's permission. */
@@ -192,11 +232,14 @@ export function useProjectLifecycle({
         setPendingHandle(handle);
         setNotice(
           file && !sameMedia(p.media, file)
-            ? "Medya dosyası proje kaydedildikten sonra değişmiş görünüyor, zamanlar kayabilir."
+            ? T.app.mediaChanged
             : null,
         );
+        beginProject(false);
         setSettings(p.settings);
         setCrop(p.crop ?? null);
+        setFaces(p.faces ?? null);
+        setTerms(p.terms ?? []);
         resetTrim(p.trim ?? null);
         setJumpCut(p.jumpCut ?? offJumpCut());
         setMethod(p.method);
@@ -206,7 +249,7 @@ export function useProjectLifecycle({
         const jobId = load({
           file,
           model: p.model ?? DEFAULT_MODEL,
-          options: optionsFor(p.method, p.lang, p.music, p.vocals),
+          options: withWords(optionsFor(p.method, p.lang, p.music, p.vocals), p.terms),
           detectedLang: p.detectedLang,
           duration: p.duration,
           elapsed: p.elapsed,
@@ -222,7 +265,7 @@ export function useProjectLifecycle({
         markPunctuated(jobId);
         bind(jobId, p, file);
       } catch {
-        if (seq === openSeq.current) setNotice("Proje açılamadı.");
+        if (seq === openSeq.current) setNotice(T.app.projectFailed);
       }
     },
     [
@@ -241,6 +284,10 @@ export function useProjectLifecycle({
       load,
       markPunctuated,
       bind,
+      beginProject,
+      setFaces,
+      setTerms,
+      withWords,
     ],
   );
 
@@ -259,7 +306,7 @@ export function useProjectLifecycle({
   const openSubtitle = useCallback(
     async (f: File) => {
       if (job?.recording) {
-        setNotice("Kayıt sürerken altyazı açılamaz; önce kaydı durdur.");
+        setNotice(T.app.subtitleWhileRecording);
         return;
       }
       const seq = ++openSeq.current;
@@ -268,7 +315,7 @@ export function useProjectLifecycle({
         subs = parseSubtitles(await readSubtitle(f), f.name);
       } catch (e) {
         if (seq === openSeq.current) {
-          setNotice(e instanceof Error ? e.message : "Altyazı dosyası okunamadı.");
+          setNotice(e instanceof Error ? e.message : T.app.subtitleFailed);
         }
         return;
       }
@@ -277,7 +324,12 @@ export function useProjectLifecycle({
       setNotice(null);
       setPendingHandle(null);
       resetViewState();
-      setSettings(forNewProject);
+      // The media stays, and with it its frame and jump cut; the look is a new project's (with nothing open,
+      // the one set up before it).
+      if (job) {
+        beginProject(true);
+        setSettings(newProjectSettings());
+      }
       resetBurn();
       const jobId = load({
         file: media?.file ?? null,
@@ -293,7 +345,7 @@ export function useProjectLifecycle({
       });
       markPunctuated(jobId);
     },
-    [job, model, method, videoLang, music, vocals, load, resetBurn, resetViewState, setNotice, setSettings, markPunctuated],
+    [job, model, method, videoLang, music, vocals, load, resetBurn, resetViewState, setNotice, setSettings, markPunctuated, beginProject],
   );
 
   const openFile = useCallback(
@@ -311,10 +363,7 @@ export function useProjectLifecycle({
       if (
         needsMedia &&
         (sameMedia(current?.media ?? null, f) ||
-          confirm(
-            `“${f.name}”, bu projenin dosyasıyla (“${current?.media?.name}”) aynı görünmüyor. ` +
-              "Yine de projeye bağlansın mı? İptal dersen yeni bir döküm başlar.",
-          ))
+          confirm(T.app.otherMedia(f.name, current?.media?.name ?? "")))
       ) {
         setNotice(null);
         setPendingHandle(null);
@@ -324,15 +373,24 @@ export function useProjectLifecycle({
       openSeq.current++;
       setPendingHandle(null);
       resetViewState();
-      setSettings(forNewProject);
+      const template = startProject();
       resetBurn();
       setCrop(null);
+      // The template's frame, once the file's picture size is known.
+      if (template?.frame) placeFrame(template.frame, f);
+      setFaces(null);
+      // Words written in before any file was open are for this one; a project's stay with it.
+      if (current) setTerms([]);
       resetTrim(null);
-      setJumpCut(offJumpCut());
+      // The language belongs to the file, not to the project before it.
       setVideoLang(DEFAULT_LANG);
       open(f, optionsFor(method, DEFAULT_LANG, music, vocals));
     },
     [
+      startProject,
+      placeFrame,
+      setFaces,
+      setTerms,
       open,
       method,
       music,
@@ -346,10 +404,8 @@ export function useProjectLifecycle({
       current,
       attach,
       setNotice,
-      setSettings,
       setCrop,
       resetTrim,
-      setJumpCut,
       setVideoLang,
     ],
   );
@@ -378,7 +434,7 @@ export function useProjectLifecycle({
       attach(file);
     } else {
       setPendingHandle(null);
-      setNotice("Dosyaya ulaşılamadı, taşınmış ya da silinmiş olabilir. Yeniden seç.");
+      setNotice(T.app.fileGone);
     }
   }, [pendingHandle, fromHandle, attach, setNotice]);
 
@@ -387,24 +443,26 @@ export function useProjectLifecycle({
     setNotice(null);
     setPendingHandle(null);
     resetViewState();
-    setSettings(forNewProject);
+    // No file yet: the frame comes with the template when one is opened.
+    beginProject(true);
+    setSettings(newProjectSettings());
     resetBurn();
     setCrop(null);
+    setFaces(null);
+    setTerms([]);
     resetTrim(null);
-    setJumpCut(offJumpCut());
+    setJumpCut(newProjectJumpCut());
     setCustomText("");
     setVideoLang(DEFAULT_LANG);
     clear();
-  }, [setNotice, resetViewState, setSettings, resetBurn, setCrop, resetTrim, setJumpCut, setCustomText, setVideoLang, clear]);
+  }, [setNotice, resetViewState, beginProject, setSettings, resetBurn, setCrop, setFaces, setTerms, resetTrim, setJumpCut, setCustomText, setVideoLang, clear]);
 
   const discardJob = useCallback(() => {
     if (!job) return;
     const worked = job.speed > 0 ? job.decoded / job.speed : 0;
     if (
       worked >= LONG_JOB_SEC &&
-      !confirm(
-        `Yazıya dökme iptal edilsin mi? Şimdiye kadar dökülen ${fmtDuration(job.decoded)} silinir, proje kaydedilmez.`,
-      )
+      !confirm(T.app.confirmDiscard(fmtDuration(job.decoded)))
     ) {
       return;
     }

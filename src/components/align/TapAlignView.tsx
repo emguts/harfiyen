@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { TapPlayback } from "../AlignBar";
 import { IconClose } from "../icons";
 import { Button, IconButton } from "../ui";
+import { T } from "../../i18n";
+import { rich } from "../../i18n/rich";
 
 const SMALL = "h-[26px] flex-none px-2";
 const OFFSET_KEY = "harfiyen.tapOffset";
@@ -57,7 +59,6 @@ export function TapAlignView({
   const [now, setNow] = useState(() => playback.time());
   const tapBox = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLOListElement>(null);
-  const unitName = lines ? "Satır" : "Cümle";
 
   const nudgeOffset = (d: number) =>
     setOffset((o) => {
@@ -150,20 +151,18 @@ export function TapAlignView({
       className="grid flex-none gap-1.5 border-b border-line-soft px-3.5 py-2 text-[12px] text-fg-2 outline-none"
     >
       <div className="flex items-center gap-1.5">
-        <span className="flex-1 font-medium text-fg">
-          Elle tempo · {unitName} {n + 1} / {units.length}
-        </span>
-        <IconButton onClick={() => finish(null)} title="Kapat" aria-label="Metni hizalamayı kapat">
+        <span className="flex-1 font-medium text-fg">{T.align.tapTitle(lines, n + 1, units.length)}</span>
+        <IconButton onClick={() => finish(null)} title={T.common.close} aria-label={T.align.close}>
           <IconClose size={14} />
         </IconButton>
       </div>
       <div className="flex items-center gap-1.5">
         <span className="flex-1 tabular-nums text-fg-3">{clock(now)}</span>
-        <Button className={SMALL} onClick={() => playback.toggle()} title="Boşluk">
-          {playback.playing ? "Duraklat" : "Çal"}
+        <Button className={SMALL} onClick={() => playback.toggle()} title={T.align.playTip}>
+          {playback.playing ? T.align.pause : T.align.play}
         </Button>
-        <Button className={SMALL} onClick={restart} title="İşaretleri silip baştan başla">
-          Baştan
+        <Button className={SMALL} onClick={restart} title={T.align.restartTip}>
+          {T.align.restart}
         </Button>
       </div>
       <ol
@@ -177,7 +176,7 @@ export function TapAlignView({
               type="button"
               disabled={i > n}
               onClick={() => redoFrom(i)}
-              title={i < n ? `Bu ${lines ? "satırdan" : "cümleden"} yeniden işaretle` : undefined}
+              title={i < n ? T.align.redoFrom(lines) : undefined}
               className={`flex w-full gap-2 rounded-ui-sm border-0 border-l-2 bg-transparent px-1.5 py-1 text-left leading-[1.45] ${
                 i === n
                   ? "border-cini text-[13px] font-medium text-fg"
@@ -193,35 +192,30 @@ export function TapAlignView({
         ))}
       </ol>
       <div className="flex items-center gap-1.5">
-        <span className="flex-1 tabular-nums">Tepki payı: {offset} ms</span>
-        <Button className={SMALL} onClick={() => nudgeOffset(-OFFSET_STEP)} title="Eksi (−)">
+        <span className="flex-1 tabular-nums">{T.align.offset(offset)}</span>
+        <Button className={SMALL} onClick={() => nudgeOffset(-OFFSET_STEP)} title={T.align.minus}>
           −
         </Button>
-        <Button className={SMALL} onClick={() => nudgeOffset(OFFSET_STEP)} title="Artı (+)">
+        <Button className={SMALL} onClick={() => nudgeOffset(OFFSET_STEP)} title={T.align.plus}>
           +
         </Button>
       </div>
       <p className="m-0 text-[11.5px] leading-normal text-fg-3">
-        {unitName} başlarken <b>Enter</b> · <b>Backspace</b> son işareti siler ve kaydı onun {PREROLL} sn öncesine
-        alır · <b>←</b> / <b>→</b> {JUMP} sn geri / ileri (geri gidince sonraki işaretler silinir) · <b>Boşluk</b>{" "}
-        duraklatır · <b>+</b> / <b>−</b> tepki payı · <b>Esc</b> bitirir. Listede işaretli bir{" "}
-        {lines ? "satıra" : "cümleye"} tıklarsan oradan yeniden işaretlersin. Tepki payı her basıştan düşülür: altyazı
-        geç geliyorsa artır, erken geliyorsa azalt. İşaretlenmeyen {lines ? "satırlar" : "cümleler"} sonuncunun ardına
-        dizilir.
+        {rich(T.align.tapListHint(lines, PREROLL, JUMP))}
       </p>
       <div className="flex items-center gap-1.5">
         <Button variant="primary" className={SMALL} onClick={tap}>
-          {unitName} başladı
+          {T.align.started(lines)}
         </Button>
         <Button className={SMALL} disabled={!n} onClick={undoTap}>
-          Geri
+          {T.align.back}
         </Button>
         <span className="flex-1" />
-        <Button className={SMALL} onClick={() => finish(null)} title="İşaretleri at, metni değiştirme">
-          Vazgeç
+        <Button className={SMALL} onClick={() => finish(null)} title={T.align.cancelTip}>
+          {T.common.cancel}
         </Button>
         <Button className={SMALL} disabled={!n} onClick={() => finish(taps)}>
-          Bitir
+          {T.align.finish}
         </Button>
       </div>
     </div>

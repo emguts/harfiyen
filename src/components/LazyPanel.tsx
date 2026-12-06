@@ -1,11 +1,12 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import { reportStaleBuild } from "../lib/staleBuild";
 import { Button } from "./ui";
+import { T } from "../i18n";
 
 /** Shown in a pane while its code loads: the pane's place, quietly. */
 export const PanelFallback = () => (
   <p className="m-0 px-1 py-4 text-[12px] text-fg-3" role="status">
-    Yükleniyor…
+    {T.errors.panelLoading}
   </p>
 );
 
@@ -13,9 +14,9 @@ export const PanelFallback = () => (
 function Unavailable() {
   return (
     <div className="grid gap-2 px-1 py-4 text-[12px] text-fg-2" role="alert">
-      <p className="m-0">Bu bölüm yüklenemedi. Uygulamanın yeni bir sürümü yayımlanmış olabilir.</p>
+      <p className="m-0">{T.errors.panelFailed}</p>
       <Button className="justify-self-start" onClick={() => location.reload()}>
-        Sayfayı yenile
+        {T.errors.reloadPage}
       </Button>
     </div>
   );

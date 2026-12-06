@@ -7,8 +7,9 @@ import { IconCheck, IconClock, IconEdit, IconMerge, IconScissors, IconSpeaker, I
 import { Menu, MenuGroup, MenuItem, MenuTitle } from "../Menu";
 import { TimingEditor } from "../TimingEditor";
 import { IconButton } from "../ui";
+import { formatNumber, T } from "../../i18n";
 
-export const fmtGap = (s: number) => `${(s >= 10 ? Math.round(s).toString() : s.toFixed(1)).replace(".", ",")} sn`;
+export const fmtGap = (s: number) => `${formatNumber(s >= 10 ? Math.round(s) : Number(s.toFixed(1)))} ${T.common.seconds}`;
 
 /** Who says a line: one speaker per line, since lines break where the speaker changes. */
 export const speakerOf = (c: Cue) => c.words[0]?.speaker;
@@ -57,7 +58,7 @@ function SpeakerMenu({
             onPick(names.length);
           }}
         >
-          Yeni konuşmacı
+          {T.transcript.newSpeaker}
         </MenuItem>
       </MenuGroup>
     </Menu>
@@ -83,7 +84,7 @@ function CueEditor({ initial, onDone }: { initial: string; onDone: (text: string
       className="-my-[3px] block w-full resize-none overflow-hidden rounded-ui-sm border border-cini bg-bg px-1.5 py-0.5 text-[15px] leading-[1.6] font-[560] text-fg outline-none [font-family:inherit]"
       value={value}
       spellCheck
-      aria-label="Satırı düzenle"
+      aria-label={T.transcript.editLine}
       onChange={(e) => setValue(e.target.value.replace(/\n/g, " "))}
       onBlur={() => onDone(value)}
       onKeyDown={(e) => {
@@ -187,7 +188,7 @@ export const CueRow = memo(
               <SpeakerMenu
                 names={speakerNames!}
                 current={speaker}
-                title="Bu konuşmayı söyleyen"
+                title={T.transcript.turnSpeaker}
                 align="left"
                 onPick={(s) => onSpeaker(cue.start, turnEnd, s)}
                 trigger={(toggle) => (
@@ -195,7 +196,7 @@ export const CueRow = memo(
                     className="-mx-1.5 flex items-center gap-1.5 rounded-ui-sm border-0 bg-transparent px-1.5 py-0.5 text-[11.5px] font-semibold hover:bg-raised"
                     style={{ color: speakerColor(speaker) }}
                     onClick={toggle}
-                    title="Konuşmacıyı değiştir"
+                    title={T.transcript.changeSpeaker}
                   >
                     <span className="size-2 rounded-full" style={{ background: speakerColor(speaker) }} />
                     {speakerNames![speaker]}
@@ -215,7 +216,7 @@ export const CueRow = memo(
             active >= 0 ? "text-wave-played" : allCueCut ? "text-fg-3/45 line-through" : "text-fg-3"
           }`}
           onClick={() => onSeek(cue.start)}
-          aria-label={`${clock(cue.start)} konumuna git`}
+          aria-label={T.transcript.goTo(clock(cue.start))}
         >
           {clock(cue.start)}
         </button>
@@ -250,10 +251,10 @@ export const CueRow = memo(
                         }}
                         title={
                           gapCut
-                            ? `${fmtGap(gap)} sessizlik kısaltıldı · geri getirmek için tıkla`
-                            : `${fmtGap(gap)} sessizlik · tek tıkla kısalt`
+                            ? T.transcript.gapCutTip(fmtGap(gap))
+                            : T.transcript.gapTip(fmtGap(gap))
                         }
-                        aria-label={`${fmtGap(gap)} sessizlik, ${gapCut ? "kısaltıldı, geri getir" : "kısalt"}`}
+                        aria-label={T.transcript.gapLabel(fmtGap(gap), gapCut)}
                         className={`mx-0.5 inline-flex translate-y-[-0.5px] cursor-pointer items-center gap-1 rounded-full border px-1.5 py-0 text-[10.5px] leading-[1.45] font-medium tabular-nums select-none align-baseline transition-all duration-150 [font-feature-settings:'tnum'_1] ${
                           gapCut
                             ? "border-line-soft bg-transparent text-fg-3/45 line-through decoration-fg-3/65 hover:border-line hover:text-fg-2"
@@ -268,7 +269,7 @@ export const CueRow = memo(
                     </>
                   )}
                   {w.br && i > 0 && (
-                    <span className="mr-0.5 text-[11px] text-fg-3 select-none" title="Altyazının ikinci satırı burada başlar" aria-label="satır kırılımı">
+                    <span className="mr-0.5 text-[11px] text-fg-3 select-none" title={T.transcript.lineBreakTip} aria-label={T.transcript.lineBreak}>
                       ↵
                     </span>
                   )}
@@ -309,13 +310,13 @@ export const CueRow = memo(
                     }}
                     title={
                       w.bleep && !wordCut
-                        ? "Bip'lendi · kaldırmak için seç ve B'ye bas"
+                        ? T.transcript.bleepedTip
                         : wordCut
-                          ? "Kesildi · geri getirmek için tıkla (o ana gitmek için Shift+tıkla)"
+                          ? T.transcript.cutTip
                           : cutMode
-                            ? "Videodan kesmek için tıkla veya sürükle"
+                            ? T.transcript.cutModeTip
                             : filler
-                              ? "Dolgu sesi · kesmek için Delete veya Alt+tıkla"
+                              ? T.transcript.fillerTip
                               : undefined
                     }
                     style={w.color && !wordCut && !w.bleep ? { textDecoration: `underline 2px ${w.color}`, textUnderlineOffset: 3 } : undefined}
@@ -348,30 +349,30 @@ export const CueRow = memo(
         )}
         {onEdit && !editing && (
           <span className="absolute top-[3px] right-1.5 hidden gap-0.5 rounded-ui bg-raised p-0.5 group-hover/cue:flex focus-within:flex">
-            <IconButton onClick={() => setEditing(true)} title="Metni düzenle (çift tıkla)" aria-label="Satırı düzenle">
+            <IconButton onClick={() => setEditing(true)} title={T.transcript.editTip} aria-label={T.transcript.editLine}>
               <IconEdit />
             </IconButton>
             {speaker !== undefined && onSpeaker && (
               <SpeakerMenu
                 names={speakerNames!}
                 current={speaker}
-                title="Bu satırı söyleyen"
+                title={T.transcript.lineSpeaker}
                 align="right"
                 onPick={(s) => onSpeaker(cue.start, cue.end, s)}
                 trigger={(toggle) => (
-                  <IconButton onClick={toggle} title="Bu satırın konuşmacısı" aria-label="Bu satırın konuşmacısını değiştir">
+                  <IconButton onClick={toggle} title={T.transcript.lineSpeakerTip} aria-label={T.transcript.lineSpeakerLabel}>
                     <IconSpeaker />
                   </IconButton>
                 )}
               />
             )}
             {onRetime && onShift && (
-              <IconButton onClick={() => setTiming((t) => !t)} title="Zamanı düzenle" aria-label="Satırın zamanını düzenle">
+              <IconButton onClick={() => setTiming((t) => !t)} title={T.transcript.timeTip} aria-label={T.transcript.timeLabel}>
                 <IconClock />
               </IconButton>
             )}
             {onMerge && (
-              <IconButton onClick={() => onMerge(cue.first + cue.words.length)} title="Sonrakiyle birleştir" aria-label="Satırı sonraki satırla birleştir">
+              <IconButton onClick={() => onMerge(cue.first + cue.words.length)} title={T.transcript.mergeTip} aria-label={T.transcript.mergeLabel}>
                 <IconMerge />
               </IconButton>
             )}
@@ -383,13 +384,13 @@ export const CueRow = memo(
                     !allCueCut,
                   )
                 }
-                title={allCueCut ? "Satırı geri getir" : "Satırı videodan kes"}
-                aria-label={allCueCut ? "Satırı geri getir" : "Satırı videodan kes"}
+                title={allCueCut ? T.transcript.restoreLine : T.transcript.cutLine}
+                aria-label={allCueCut ? T.transcript.restoreLine : T.transcript.cutLine}
               >
                 {allCueCut ? <IconUndo /> : <IconScissors />}
               </IconButton>
             ) : (
-              <IconButton onClick={() => onEdit(cue.first, cue.words.length, "")} title="Satırı sil" aria-label="Satırı sil">
+              <IconButton onClick={() => onEdit(cue.first, cue.words.length, "")} title={T.transcript.deleteLine} aria-label={T.transcript.deleteLine}>
                 <IconTrash />
               </IconButton>
             )}

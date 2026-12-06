@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Word } from "../engine";
 import { modelInfo } from "../models";
 import { plainWord } from "../punct/turkish";
@@ -7,6 +7,7 @@ import { writeNumbers, type NumberMode } from "./numbers";
 import { readStorage, writeStorage } from "./storage";
 import type { UndoEntry } from "./useUndoHistory";
 import type { Job } from "./useTranscriber";
+import { countFixes, fixWords, joinTerms, useMyTerms, type Term } from "./vocabulary";
 
 const MAX_PUNCTUATED_IDS = 64;
 
@@ -19,8 +20,11 @@ export function useAutoPostProcess({
   punctuate,
   setWords,
   pushUndo,
+  terms,
 }: {
   job: Job | null;
+  /** The project's words the models do not know; the user's own are added to them. */
+  terms: Term[];
   punctuate: (words: string[]) => Promise<string[]>;
   setWords: (words: Word[]) => void;
   pushUndo: (entry: UndoEntry) => void;
@@ -57,6 +61,15 @@ export function useAutoPostProcess({
   }, []);
 
   const withDigits = useCallback((list: Word[]) => writeNumbers(list, numberMode), [numberMode]);
+  /** The project's words and the user's own, for the open transcript's language. */
+  const mine = useMyTerms();
+  const termsLang = transcriptLang(job?.options.lang, job?.detectedLang);
+  const allTerms = useMemo(() => joinTerms(terms, mine, termsLang), [terms, mine, termsLang]);
+  /** `list` put right by the custom words: misheard forms, spelling, a name's apostrophe. */
+  const withTerms = useCallback(
+    (list: Word[]) => (allTerms.length ? fixWords(list, allTerms, termsLang) : list),
+    [allTerms, termsLang],
+  );
 
   const applyPunct = useCallback(async () => {
     if (!job || job.status !== "done" || !job.words.length) return;
@@ -74,11 +87,11 @@ export function useAutoPostProcess({
           ? old.replace(/[.,;:!?…]+$/, "") + (/[.,;:!?…]+$/.exec(now)?.[0] ?? "")
           : now;
       pushUndo({ jobId, en: false, words: source });
-      setWords(withDigits(source.map((w, i) => ({ ...w, text: keep(w.text, written[i]) }))));
+      setWords(withTerms(withDigits(source.map((w, i) => ({ ...w, text: keep(w.text, written[i]) })))));
     } catch {
       // Shown in the status bar; the transcript stays as it was.
     }
-  }, [job, markPunctuated, punctuate, pushUndo, setWords, withDigits]);
+  }, [job, markPunctuated, punctuate, pushUndo, setWords, withDigits, withTerms]);
 
   const applyNumbers = useCallback(() => {
     if (!job || job.status !== "done" || !job.words.length || numberMode === "keep") return;
@@ -89,11 +102,40 @@ export function useAutoPostProcess({
     setWords(next);
   }, [job, numberMode, markPunctuated, withDigits, pushUndo, setWords]);
 
+  // The custom words on the open transcript (the "Metne uygula" button), one undo.
+  const applyTerms = useCallback(() => {
+    if (!job || job.status !== "done" || !job.words.length) return;
+    const next = withTerms(job.words);
+    if (next === job.words) return;
+    pushUndo({ jobId: job.id, en: false, words: job.words });
+    setWords(next);
+  }, [job, pushUndo, setWords, withTerms]);
+  /** How many words "Metne uygula" would change; null without a finished transcript. */
+  const termFixes = useMemo(
+    () =>
+      job && job.status === "done" && job.words.length
+        ? allTerms.length
+          ? countFixes(job.words, withTerms(job.words))
+          : 0
+        : null,
+    [job, allTerms, withTerms],
+  );
+
+  // Whisper punctuates by itself; numbers are written the chosen way for every model, and the custom words put
+  // right; all in one undo.
   useEffect(() => {
     if (job?.status !== "done" || !job.words.length || punctuated.current.has(job.id)) return;
-    if (autoPunct && !modelInfo(job.model).punctuates) void applyPunct();
+    if (autoPunct && !modelInfo(job.model).punctuates) {
+      void applyPunct();
+      return;
+    }
+    markPunctuated(job.id);
     // The number rules are Turkish.
-    else if (numberMode !== "keep" && transcriptLang(job.options.lang, job.detectedLang) === "tr") applyNumbers();
+    const digits = numberMode !== "keep" && transcriptLang(job.options.lang, job.detectedLang) === "tr";
+    const next = withTerms(digits ? withDigits(job.words) : job.words);
+    if (next.length === job.words.length && next.every((w, i) => w === job.words[i])) return;
+    pushUndo({ jobId: job.id, en: false, words: job.words });
+    setWords(next);
   }, [
     autoPunct,
     numberMode,
@@ -104,7 +146,11 @@ export function useAutoPostProcess({
     job?.detectedLang,
     job?.words.length,
     applyPunct,
-    applyNumbers,
+    markPunctuated,
+    withDigits,
+    withTerms,
+    pushUndo,
+    setWords,
   ]);
 
   return {
@@ -116,5 +162,7 @@ export function useAutoPostProcess({
     unmarkPunctuated,
     applyPunct,
     applyNumbers,
+    applyTerms,
+    termFixes,
   };
 }
