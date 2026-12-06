@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DEFAULT_SETTINGS, type CaptionSettings } from "../captions/style";
 import {
+  analysisChanged,
   askPersist,
   canCopy,
   COPY_LIMIT,
@@ -17,6 +18,7 @@ import {
   saveProject,
   stripExt,
   type Project,
+  type ProjectAnalysis,
   type StoredMedia,
 } from "./projectStore";
 import type { Crop } from "./crop";
@@ -61,6 +63,11 @@ export function useProjects(
   const dropped = useRef(new Set<number>());
   /** File handles from the picker or a drop (Chromium), so media need no copy. */
   const handles = useRef(new WeakMap<File, FileSystemFileHandle>());
+  /**
+   * Per project object, the peaks/bands/loudness last written to (or read
+   * from) the analysis store: autosave rewrites them only when they change.
+   */
+  const writtenAnalysis = useRef(new WeakMap<Project, ProjectAnalysis>());
   /** Pending debounced autosave, flushed on job switch, pagehide/beforeunload, or unmount. */
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSave = useRef<{ jobId: number; run: () => void } | null>(null);
@@ -77,7 +84,7 @@ export function useProjects(
     setProjects((l) => [summary, ...l.filter((x) => x.id !== summary.id)]);
   }, []);
 
-  const writeMedia = useCallback(async (p: Project, file: File) => {
+  const writeMedia = useCallback(async (p: Project, file: File, writeAnalysis: boolean) => {
     const handle = handles.current.get(file);
     let m: StoredMedia | null = null;
     if (handle) m = { kind: "handle", handle };
@@ -86,13 +93,13 @@ export function useProjects(
     p.storage = m?.kind ?? "none";
     if (m) {
       try {
-        await saveMedia({ ...p }, m);
+        await saveMedia({ ...p }, m, writeAnalysis);
         return;
       } catch {
         p.storage = "none"; // Over quota: the transcript is still saved.
       }
     }
-    await saveProject({ ...p });
+    await saveProject({ ...p }, writeAnalysis);
   }, []);
 
   const cancelPendingSave = useCallback(() => {
@@ -203,10 +210,13 @@ export function useProjects(
       if (dropped.current.has(id)) return;
       askPersist();
       const snapshot = { ...project };
+      const analysis = { peaks: snapshot.peaks, bands: snapshot.bands, loudness: snapshot.loudness };
+      const writeAnalysis = analysisChanged(writtenAnalysis.current.get(project), analysis);
       const media = file && storedFile.current.get(id) !== file;
       if (media && activeJobId.current === id) storedFile.current.set(id, file);
-      (media ? writeMedia(snapshot, file) : saveProject(snapshot))
+      (media ? writeMedia(snapshot, file, writeAnalysis) : saveProject(snapshot, writeAnalysis))
         .then(() => {
+          if (writeAnalysis) writtenAnalysis.current.set(project, analysis);
           // Keep live project's storage/media flags in sync after writeMedia finishes.
           project.media = snapshot.media;
           project.storage = snapshot.storage;
@@ -268,6 +278,8 @@ export function useProjects(
         activeJobId.current = jobId;
       }
       byJob.current.set(jobId, project);
+      // Opened from storage: its analysis is already there.
+      writtenAnalysis.current.set(project, { peaks: project.peaks, bands: project.bands, loudness: project.loudness });
       if (file) storedFile.current.set(jobId, file);
     },
     [flushPendingSave, evictExcept],
@@ -292,12 +304,13 @@ export function useProjects(
     async (id: string, name: string) => {
       name = name.trim();
       if (!name) return;
-      const p = [...byJob.current.values()].find((x) => x.id === id) ?? (await getProject(id).catch(() => undefined));
+      // A rename never touches the analysis: a project not open is read without it.
+      const p = [...byJob.current.values()].find((x) => x.id === id) ?? (await getProject(id, false).catch(() => undefined));
       if (!p || p.name === name) return;
       p.name = name;
       p.updatedAt = Date.now();
       remember(p);
-      await saveProject({ ...p }).then(
+      await saveProject({ ...p }, false).then(
         () => setSaveError(null),
         (e: unknown) => setSaveError(saveErrorMessage(e)),
       );
@@ -309,12 +322,12 @@ export function useProjects(
   const importFile = useCallback(
     async (f: File) => {
       const p = projectFromFile(await f.text(), DEFAULT_SETTINGS);
-      const existing = await getProject(p.id).catch(() => undefined);
+      const existing = await getProject(p.id, false).catch(() => undefined);
       if (existing) {
         p.storage = existing.storage;
         p.media = existing.media ?? p.media;
       }
-      await saveProject(p);
+      await saveProject(p, true);
       remember(p);
       return p;
     },

@@ -1,5 +1,7 @@
-// Projects live in IndexedDB: the transcript, style and waveform in one
-// store, the media in another, so the project list never loads a video.
+// Projects live in IndexedDB: the transcript and style in one store, the
+// waveform/bands/loudness analysis in its own (so autosaving an edit, or
+// listing projects, never clones megabytes of audio data), the media in
+// another, so the project list never loads a video.
 // Fonts the user adds sit in a third store, shared by every project; the
 // user's logo and background photo in a fourth, also shared. A project's dub has a fifth, so
 // neither the list nor the project itself loads its audio.
@@ -92,6 +94,49 @@ const FONTS = "fonts";
 /** Single files kept by name (the logo, the background photo). */
 const ASSETS = "assets";
 const DUBS = "dubs";
+/** A project's audio analysis (peaks, bands, loudness), by project id. */
+const ANALYSIS = "analysis";
+const DB_VERSION = 5;
+
+/** The heavy, rarely changing part of a project, kept apart from its record. */
+export interface ProjectAnalysis {
+  peaks: Float32Array;
+  bands: Float32Array;
+  loudness?: Float32Array;
+}
+
+/**
+ * A project as the projects store holds it: without its analysis. Records
+ * saved before version 5 may still carry it inline (see getProject).
+ */
+type StoredProject = Omit<Project, "peaks" | "bands" | "loudness"> & Partial<ProjectAnalysis>;
+
+/** The record to store: the project without its analysis. */
+export function projectRecord(p: Project): StoredProject {
+  const { peaks: _p, bands: _b, loudness: _l, ...rest } = p;
+  return rest;
+}
+
+/** The analysis of a project, as the analysis store holds it. */
+export const projectAnalysis = (p: Pick<Project, "peaks" | "bands" | "loudness">): ProjectAnalysis => ({
+  peaks: p.peaks,
+  bands: p.bands,
+  ...(p.loudness && { loudness: p.loudness }),
+});
+
+/** Both empty counts as the same: a missing loudness and an empty one store alike. */
+const sameArray = (a: Float32Array | undefined, b: Float32Array | undefined) =>
+  a === b || (!a?.length && !b?.length);
+
+/** The analysis differs from the one last written (or none was). */
+export const analysisChanged = (written: ProjectAnalysis | undefined, p: ProjectAnalysis) =>
+  !written || !sameArray(written.peaks, p.peaks) || !sameArray(written.bands, p.bands) || !sameArray(written.loudness, p.loudness);
+
+/** Inline analysis of a pre-version-5 record, if it has any. */
+const inlineAnalysis = (r: StoredProject): ProjectAnalysis | undefined =>
+  r.peaks || r.bands || r.loudness
+    ? { peaks: r.peaks ?? new Float32Array(0), bands: r.bands ?? new Float32Array(0), ...(r.loudness && { loudness: r.loudness }) }
+    : undefined;
 
 const EMPTY_WORDS: Word[] = [];
 const EMPTY_F32 = new Float32Array(0);
@@ -134,7 +179,7 @@ let db: Promise<IDBDatabase> | null = null;
 
 function open(): Promise<IDBDatabase> {
   db ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 4);
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = (e) => {
       if (e.oldVersion < 1) {
         req.result.createObjectStore(PROJECTS, { keyPath: "id" });
@@ -143,6 +188,25 @@ function open(): Promise<IDBDatabase> {
       if (e.oldVersion < 2) req.result.createObjectStore(FONTS, { keyPath: "id" });
       if (e.oldVersion < 3) req.result.createObjectStore(ASSETS);
       if (e.oldVersion < 4) req.result.createObjectStore(DUBS);
+      if (e.oldVersion < 5) {
+        const analysis = req.result.createObjectStore(ANALYSIS);
+        // Move the analysis out of existing records, one record at a time.
+        if (e.oldVersion >= 1) {
+          const cursorReq = req.transaction!.objectStore(PROJECTS).openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) return;
+            const r = cursor.value as StoredProject;
+            const a = inlineAnalysis(r);
+            if (a) {
+              analysis.put(a, r.id);
+              const { peaks: _p, bands: _b, loudness: _l, ...rest } = r;
+              cursor.update(rest);
+            }
+            cursor.continue();
+          };
+        }
+      }
     };
     req.onsuccess = () => {
       // A newer tab wants to upgrade: step aside, open again on next use.
@@ -178,8 +242,9 @@ async function tx(stores: string[], mode: IDBTransactionMode, fn: (t: IDBTransac
 
 /**
  * List saved projects as lightweight metadata summaries (newest first).
- * Iterates via cursor so heavy word/waveform TypedArrays are discarded per record
- * instead of loading every project's full payload into RAM simultaneously.
+ * Only the projects store is read: the analysis (waveform, bands, loudness)
+ * lives apart and is never loaded here. Iterates via cursor so word lists are
+ * discarded per record instead of held for every project at once.
  */
 export async function listProjects(): Promise<Project[]> {
   const t = (await open()).transaction(PROJECTS);
@@ -201,12 +266,45 @@ export async function listProjects(): Promise<Project[]> {
   return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export async function getProject(id: string): Promise<Project | undefined> {
-  const t = (await open()).transaction(PROJECTS);
-  return done(t.objectStore(PROJECTS).get(id) as IDBRequest<Project | undefined>);
+/**
+ * A saved project. With `withAnalysis` (the default) its peaks, bands and
+ * loudness are read from the analysis store (or, for a record saved before
+ * there was one, from the record itself); without, they are left empty.
+ */
+export async function getProject(id: string, withAnalysis = true): Promise<Project | undefined> {
+  const t = (await open()).transaction(withAnalysis ? [PROJECTS, ANALYSIS] : [PROJECTS]);
+  const [r, stored] = await Promise.all([
+    done(t.objectStore(PROJECTS).get(id) as IDBRequest<StoredProject | undefined>),
+    withAnalysis
+      ? done(t.objectStore(ANALYSIS).get(id) as IDBRequest<ProjectAnalysis | undefined>)
+      : Promise.resolve(undefined),
+  ]);
+  if (!r) return undefined;
+  const a = withAnalysis ? (stored ?? inlineAnalysis(r)) : undefined;
+  const p: Project = {
+    ...projectRecord(r as Project),
+    peaks: a?.peaks ?? EMPTY_F32,
+    bands: a?.bands ?? EMPTY_F32,
+    loudness: a?.loudness,
+  };
+  // A record the upgrade did not move (should not happen): move it now, so
+  // later saves without the analysis cannot lose it.
+  if (withAnalysis && !stored && a) await saveProject(p, true).catch(() => {});
+  return p;
 }
 
-export const saveProject = (p: Project) => tx([PROJECTS], "readwrite", (t) => t.objectStore(PROJECTS).put(p));
+/** Write the project's analysis too: only when it is new or has changed. */
+function putProject(t: IDBTransaction, p: Project, writeAnalysis: boolean) {
+  t.objectStore(PROJECTS).put(projectRecord(p));
+  if (writeAnalysis) t.objectStore(ANALYSIS).put(projectAnalysis(p), p.id);
+}
+
+/**
+ * Save a project's record; its analysis (peaks, bands, loudness) only with
+ * `writeAnalysis`, so frequent edits do not rewrite megabytes of audio data.
+ */
+export const saveProject = (p: Project, writeAnalysis: boolean) =>
+  tx(writeAnalysis ? [PROJECTS, ANALYSIS] : [PROJECTS], "readwrite", (t) => putProject(t, p, writeAnalysis));
 
 export async function getMedia(id: string): Promise<StoredMedia | undefined> {
   const t = (await open()).transaction(MEDIA);
@@ -214,17 +312,18 @@ export async function getMedia(id: string): Promise<StoredMedia | undefined> {
 }
 
 /** Store the media and record how, in one transaction. */
-export const saveMedia = (p: Project, m: StoredMedia) =>
-  tx([PROJECTS, MEDIA], "readwrite", (t) => {
+export const saveMedia = (p: Project, m: StoredMedia, writeAnalysis: boolean) =>
+  tx(writeAnalysis ? [PROJECTS, MEDIA, ANALYSIS] : [PROJECTS, MEDIA], "readwrite", (t) => {
     t.objectStore(MEDIA).put(m, p.id);
-    t.objectStore(PROJECTS).put(p);
+    putProject(t, p, writeAnalysis);
   });
 
 export const deleteProject = (id: string) =>
-  tx([PROJECTS, MEDIA, DUBS], "readwrite", (t) => {
+  tx([PROJECTS, MEDIA, DUBS, ANALYSIS], "readwrite", (t) => {
     t.objectStore(PROJECTS).delete(id);
     t.objectStore(MEDIA).delete(id);
     t.objectStore(DUBS).delete(id);
+    t.objectStore(ANALYSIS).delete(id);
   });
 
 /** A project's dub as stored: its speech at DUB_RATE in 16 bits, and what it was made from (see useDubber). */

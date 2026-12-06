@@ -8,7 +8,9 @@ const ALL_LANGS: SpeechLang[] = SPEECH_LANGS.map((l) => l.code);
 
 export type ModelId = "seda" | "mihu" | "duyu" | "whisper-turbo" | "whisper-turbo-q4";
 
-export const MODELS_BASE = (import.meta.env.VITE_MODELS_BASE_URL || `${import.meta.env.BASE_URL}models`).replace(/\/+$/, "");
+// Undefined outside Vite (node tests that import project code).
+const env: Partial<ImportMetaEnv> = import.meta.env ?? {};
+export const MODELS_BASE = (env.VITE_MODELS_BASE_URL || `${env.BASE_URL ?? "/"}models`).replace(/\/+$/, "");
 
 export interface ModelInfo {
   id: ModelId;
