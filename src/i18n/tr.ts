@@ -406,6 +406,18 @@ export const tr = {
       label: "Kilit ekranı",
       note: "iOS Kilit Ekranı ve Şimdi Çalınıyor cam kartı: üstte saat, ortada akan sözler, altta canlı ilerleme çubuğu ve ses göstergesi.",
     },
+    bildirim: {
+      label: "Bildirimler",
+      note: "iOS Kilit Ekranı bildirim yığını: her yeni dize üstten cam bildirim kartı olarak düşer, eskiler gerçek geçen süreyle altta birikir.",
+    },
+    sesli: {
+      label: "Sesli mesaj",
+      note: "Apple Mesajlar sesli mesaj balonu: üstte gerçek ses dalgası çubukları, altında balonun içinde canlı akan ses dökümü.",
+    },
+    kart: {
+      label: "Söz kartı",
+      note: "Hikâye paylaşım kartı: seçili paletin renginde dolgun kart içinde kalın, sol-yaslı senkron şarkı sözleri ve canlı ses çubuğu.",
+    },
   },
   kineticPalettes: {
     gece: "Gece & Altın",

@@ -6,16 +6,19 @@ import { TRANSCRIPT_LANG } from "../../lib/lang";
 import type { AuraLevels } from "../aura";
 import { drawSpeakerBadge, drawStageBackground, OutlineScratch, type SpeakerTurn, withAlpha } from "./drawUtils";
 import { AramaScene } from "./scenes/arama";
+import { BildirimScene } from "./scenes/bildirim";
 import { BoardScene } from "./scenes/board";
 import { CalarScene } from "./scenes/calar";
 import type { CameraScene } from "./scenes/camera";
 import { drawDarbeScene } from "./scenes/darbe";
+import { KartScene } from "./scenes/kart";
 import { acquireStage3D, drawKnotScene, loadStage3D, releaseStage3D } from "./scenes/knot";
 import { drawMaskeScene } from "./scenes/maske";
 import { NotlarScene } from "./scenes/notlar";
 import type { PhysicsScene } from "./scenes/physics";
 import { drawPosterScene } from "./scenes/poster";
 import { SatirScene } from "./scenes/satir";
+import { SesliScene } from "./scenes/sesli";
 import { SohbetScene } from "./scenes/sohbet";
 import { drawTunelScene } from "./scenes/tunel";
 import { kineticPaletteById, type KineticSettings, VEIL } from "./types";
@@ -41,6 +44,9 @@ export class KineticRenderer {
   private notlar: NotlarScene | null = null;
   private arama: AramaScene | null = null;
   private calar: CalarScene | null = null;
+  private bildirim: BildirimScene | null = null;
+  private sesli: SesliScene | null = null;
+  private kart: KartScene | null = null;
 
   /**
    * Settles once the active style's code is here. "fizik" (matter-js), "kamera" and "dugum" (WebGL2 stage) are
@@ -118,6 +124,15 @@ export class KineticRenderer {
       case "calar":
         this.calar = new CalarScene(words, W, H, lang);
         break;
+      case "bildirim":
+        this.bildirim = new BildirimScene(words, W, H, lang, speakers);
+        break;
+      case "sesli":
+        this.sesli = new SesliScene(words, W, H, lang, speakers, loudness);
+        break;
+      case "kart":
+        this.kart = new KartScene(words, W, H, lang);
+        break;
       case "tunel":
         this.groups = buildCues(words, { gap: 0.4, maxDuration: 1.6, maxChars: 18, maxWords: 1, minDuration: 0.38 });
         break;
@@ -150,7 +165,13 @@ export class KineticRenderer {
     const punch = levels.punch ?? 0;
 
     const ownsStage =
-      k.style === "sohbet" || k.style === "notlar" || k.style === "arama" || k.style === "calar";
+      k.style === "sohbet" ||
+      k.style === "notlar" ||
+      k.style === "arama" ||
+      k.style === "calar" ||
+      k.style === "bildirim" ||
+      k.style === "sesli" ||
+      k.style === "kart";
     if (k.backdrop === "stage") {
       if (!ownsStage) drawStageBackground(ctx, W, H, pal, t, energy);
     } else if (k.backdrop === "video" || k.backdrop === "blur") {
@@ -192,6 +213,15 @@ export class KineticRenderer {
       case "calar":
         this.calar?.draw(ctx, pal, k.font, k.backdrop, t, energy, punch);
         break;
+      case "bildirim":
+        this.bildirim?.draw(ctx, pal, k.font, k.backdrop, t);
+        break;
+      case "sesli":
+        this.sesli?.draw(ctx, pal, k.font, k.backdrop, t, energy, punch);
+        break;
+      case "kart":
+        this.kart?.draw(ctx, pal, k.font, k.backdrop, t, energy, punch);
+        break;
       case "tunel":
         drawTunelScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, this.outline, t, energy);
         break;
@@ -201,7 +231,7 @@ export class KineticRenderer {
         break;
     }
 
-    if (k.style !== "sohbet") {
+    if (k.style !== "sohbet" && k.style !== "bildirim" && k.style !== "sesli") {
       drawSpeakerBadge(ctx, W, H, this.turns, this.speakers, k.font, this.lang, pal, t);
     }
 
@@ -235,6 +265,9 @@ export class KineticRenderer {
     this.notlar?.destroy();
     this.arama?.destroy();
     this.calar?.destroy();
+    this.bildirim?.destroy();
+    this.sesli?.destroy();
+    this.kart?.destroy();
     this.board = null;
     this.physics = null;
     this.camera = null;
@@ -243,6 +276,9 @@ export class KineticRenderer {
     this.notlar = null;
     this.arama = null;
     this.calar = null;
+    this.bildirim = null;
+    this.sesli = null;
+    this.kart = null;
     this.groups = [];
     if (this.holdsStage3D) {
       this.holdsStage3D = false;

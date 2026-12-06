@@ -13,7 +13,10 @@ export type KineticStyleId =
   | "sohbet"
   | "notlar"
   | "arama"
-  | "calar";
+  | "calar"
+  | "bildirim"
+  | "sesli"
+  | "kart";
 export type KineticPaletteId = "gece" | "neon" | "krem" | "mercan" | "firuze";
 /** Solo/song flow for the "sohbet" (iMessage) style: all sent blue bubbles, or alternating blue/gray. */
 export type KineticChatMode = "blue" | "alternate";
@@ -74,6 +77,9 @@ export const KINETIC_STYLES: KineticStyleInfo[] = [
   { id: "notlar" },
   { id: "arama" },
   { id: "calar" },
+  { id: "bildirim" },
+  { id: "sesli" },
+  { id: "kart" },
 ];
 
 export interface KineticPalette {

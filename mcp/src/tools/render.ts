@@ -54,7 +54,7 @@ export function registerRenderTools(server: McpServer) {
         engine: z.enum(["auto", "ffmpeg", "chrome"]).default("auto"),
         preset: z.enum(["klasik", "karaoke", "dolgu", "akis", "odak", "vurgu", "pop", "tek", "netles", "sade", "cam"]).optional().describe("Uygulamanın stili; cam yalnız burada"),
         hidden: z.boolean().optional().describe("Yazı çizme (yalnız ses/aura/logo/kesim için)"),
-        kinetic: z.enum(["dugum", "pano", "fizik", "kamera", "poster", "darbe", "maske", "tunel", "satir", "sohbet", "notlar", "arama", "calar"]).optional().describe("Altyazı yerine tam ekran kinetik tipografi"),
+        kinetic: z.enum(["dugum", "pano", "fizik", "kamera", "poster", "darbe", "maske", "tunel", "satir", "sohbet", "notlar", "arama", "calar", "bildirim", "sesli", "kart"]).optional().describe("Altyazı yerine tam ekran kinetik tipografi"),
         kinetic_palette: z.enum(["gece", "neon", "krem", "mercan", "firuze"]).optional(),
         kinetic_backdrop: z.enum(["stage", "aura"]).optional().describe("Görüntü yokken kinetik zemin"),
         picture: z.enum(["video", "blur", "aura"]).optional().describe("blur: bulanık koyu görüntü; aura: görüntü yerine sesle hareket eden aura"),

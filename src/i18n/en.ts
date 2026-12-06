@@ -397,6 +397,18 @@ export const en: Messages = {
       label: "Lock screen",
       note: "iOS Lock Screen and frosted Now Playing card: clock on top, synced lyrics in the middle, live progress bar and equaliser underneath.",
     },
+    bildirim: {
+      label: "Notifications",
+      note: "iOS Lock Screen notification stack: each new line drops in from the top as a frosted card while older ones stack underneath with live timestamps.",
+    },
+    sesli: {
+      label: "Voice message",
+      note: "Apple Messages voice-note bubble: real audio waveform bars on top and a live synced transcript flowing inside the bubble.",
+    },
+    kart: {
+      label: "Lyric card",
+      note: "Story share-lyrics card: bold left-aligned synced lyrics inside a richly coloured rounded card with a live equaliser footer.",
+    },
   },
   kineticPalettes: {
     gece: "Night & Gold",
