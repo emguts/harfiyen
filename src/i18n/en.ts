@@ -381,6 +381,22 @@ export const en: Messages = {
       label: "Line flow",
       note: "Like a lyrics screen: all lines flow one under another; the line being sung is bright and sharp, the others dim and slightly blurred the further away they are.",
     },
+    sohbet: {
+      label: "Messages",
+      note: "Apple Messages look: blue bubbles flow one after another for solo speech or songs; when speakers are separated, each speaks in their own colour.",
+    },
+    notlar: {
+      label: "Notes",
+      note: "iOS Notes look: lines type in live with a blinking gold caret, and spoken or emphasised words sweep with a yellow highlighter.",
+    },
+    arama: {
+      label: "Search",
+      note: "Search bar look: the active line types into the search box while upcoming lines appear underneath like live autocomplete suggestions.",
+    },
+    calar: {
+      label: "Lock screen",
+      note: "iOS Lock Screen and frosted Now Playing card: clock on top, synced lyrics in the middle, live progress bar and equaliser underneath.",
+    },
   },
   kineticPalettes: {
     gece: "Night & Gold",
@@ -416,6 +432,11 @@ export const en: Messages = {
     fontLabel: "Kinetic typeface",
     uploadedFonts: "Your uploads",
     builtInFonts: "Built-in",
+    chatMode: "Bubble flow",
+    chatModeLabel: "Messages bubble flow",
+    chatBlue: "Blue (sent)",
+    chatAlternate: "Back & forth",
+    chatModeNote: "For a single speaker or songs; when speakers are separated, bubbles follow each speaker automatically.",
   },
   scene: {
     backdrops: { tint: ["From its colour", "A dark shade of the picture's main colour."], solid: ["Solid", "The colour you pick."], blur: ["Blurred", "The picture itself, blurred and dark."] },

@@ -5,14 +5,18 @@ import { buildCues, type Cue } from "../../lib/cues";
 import { TRANSCRIPT_LANG } from "../../lib/lang";
 import type { AuraLevels } from "../aura";
 import { drawSpeakerBadge, drawStageBackground, OutlineScratch, type SpeakerTurn, withAlpha } from "./drawUtils";
+import { AramaScene } from "./scenes/arama";
 import { BoardScene } from "./scenes/board";
+import { CalarScene } from "./scenes/calar";
 import type { CameraScene } from "./scenes/camera";
 import { drawDarbeScene } from "./scenes/darbe";
 import { acquireStage3D, drawKnotScene, loadStage3D, releaseStage3D } from "./scenes/knot";
 import { drawMaskeScene } from "./scenes/maske";
+import { NotlarScene } from "./scenes/notlar";
 import type { PhysicsScene } from "./scenes/physics";
 import { drawPosterScene } from "./scenes/poster";
 import { SatirScene } from "./scenes/satir";
+import { SohbetScene } from "./scenes/sohbet";
 import { drawTunelScene } from "./scenes/tunel";
 import { kineticPaletteById, type KineticSettings, VEIL } from "./types";
 
@@ -33,6 +37,10 @@ export class KineticRenderer {
   private physics: PhysicsScene | null = null;
   private camera: CameraScene | null = null;
   private satir: SatirScene | null = null;
+  private sohbet: SohbetScene | null = null;
+  private notlar: NotlarScene | null = null;
+  private arama: AramaScene | null = null;
+  private calar: CalarScene | null = null;
 
   /**
    * Settles once the active style's code is here. "fizik" (matter-js), "kamera" and "dugum" (WebGL2 stage) are
@@ -98,6 +106,18 @@ export class KineticRenderer {
       case "satir":
         this.satir = new SatirScene(words, W, H, lang);
         break;
+      case "sohbet":
+        this.sohbet = new SohbetScene(words, W, H, lang, speakers, k.chatMode ?? "blue");
+        break;
+      case "notlar":
+        this.notlar = new NotlarScene(words, W, H, lang, this.loud);
+        break;
+      case "arama":
+        this.arama = new AramaScene(words, W, H, lang);
+        break;
+      case "calar":
+        this.calar = new CalarScene(words, W, H, lang);
+        break;
       case "tunel":
         this.groups = buildCues(words, { gap: 0.4, maxDuration: 1.6, maxChars: 18, maxWords: 1, minDuration: 0.38 });
         break;
@@ -129,8 +149,10 @@ export class KineticRenderer {
     const energy = (levels.low + levels.mid + levels.high) / 3;
     const punch = levels.punch ?? 0;
 
+    const ownsStage =
+      k.style === "sohbet" || k.style === "notlar" || k.style === "arama" || k.style === "calar";
     if (k.backdrop === "stage") {
-      drawStageBackground(ctx, W, H, pal, t, energy);
+      if (!ownsStage) drawStageBackground(ctx, W, H, pal, t, energy);
     } else if (k.backdrop === "video" || k.backdrop === "blur") {
       ctx.fillStyle = withAlpha(pal.bg, VEIL[k.backdrop]);
       ctx.fillRect(0, 0, W, H);
@@ -158,6 +180,18 @@ export class KineticRenderer {
       case "satir":
         this.satir?.draw(ctx, pal, k.font, k.backdrop, t);
         break;
+      case "sohbet":
+        this.sohbet?.draw(ctx, pal, k.font, k.backdrop, t, energy);
+        break;
+      case "notlar":
+        this.notlar?.draw(ctx, pal, k.font, k.backdrop, t);
+        break;
+      case "arama":
+        this.arama?.draw(ctx, pal, k.font, k.backdrop, t);
+        break;
+      case "calar":
+        this.calar?.draw(ctx, pal, k.font, k.backdrop, t, energy, punch);
+        break;
       case "tunel":
         drawTunelScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, this.outline, t, energy);
         break;
@@ -167,12 +201,14 @@ export class KineticRenderer {
         break;
     }
 
-    drawSpeakerBadge(ctx, W, H, this.turns, this.speakers, k.font, this.lang, pal, t);
+    if (k.style !== "sohbet") {
+      drawSpeakerBadge(ctx, W, H, this.turns, this.speakers, k.font, this.lang, pal, t);
+    }
 
     const tick = Math.floor(t * 240);
     return {
       source: this.canvas,
-      key: `kin|${this.id}|${k.style}|${this.loaded ? 1 : 0}|${k.palette}|${k.backdrop}|${W}x${H}|${tick}`,
+      key: `kin|${this.id}|${k.style}|${k.chatMode ?? ""}|${this.loaded ? 1 : 0}|${k.palette}|${k.backdrop}|${W}x${H}|${tick}`,
       x: 0,
       y: 0,
       w: W,
@@ -195,10 +231,18 @@ export class KineticRenderer {
     this.physics?.destroy();
     this.camera?.destroy();
     this.satir?.destroy();
+    this.sohbet?.destroy();
+    this.notlar?.destroy();
+    this.arama?.destroy();
+    this.calar?.destroy();
     this.board = null;
     this.physics = null;
     this.camera = null;
     this.satir = null;
+    this.sohbet = null;
+    this.notlar = null;
+    this.arama = null;
+    this.calar = null;
     this.groups = [];
     if (this.holdsStage3D) {
       this.holdsStage3D = false;

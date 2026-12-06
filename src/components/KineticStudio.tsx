@@ -11,6 +11,7 @@ import {
   KineticRenderer,
   kineticStyleById,
   type KineticBackdrop,
+  type KineticChatMode,
   type KineticPaletteId,
   type KineticSettings,
   type KineticStyleId,
@@ -84,7 +85,7 @@ function KineticCard({
       c.width = 0;
       c.height = 0;
     };
-  }, [id, kinetic.palette, kinetic.font, backdrop, fontTick]);
+  }, [id, kinetic.palette, kinetic.font, kinetic.chatMode, backdrop, fontTick]);
 
   return (
     <button
@@ -171,6 +172,34 @@ export function KineticControls({
           ))}
         </div>
         <Hint>{T.kineticStyles[styleInfo.id].note}</Hint>
+        {kinetic.style === "sohbet" && (
+          <RowGroup>
+            <RowLabel>{T.kinetic.chatMode}</RowLabel>
+            <div className="grid grid-cols-2 gap-1.5" role="radiogroup" aria-label={T.kinetic.chatModeLabel}>
+              {(["blue", "alternate"] as KineticChatMode[]).map((m) => {
+                const active = (kinetic.chatMode ?? "blue") === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={disabled}
+                    onClick={() => set({ chatMode: m })}
+                    className={`h-[30px] cursor-pointer rounded-ui-sm border text-[12px] font-medium transition-colors disabled:opacity-45 ${
+                      active
+                        ? "border-cini bg-cini/15 text-fg-strong"
+                        : "border-line bg-bg text-fg-2 hover:border-line-strong hover:text-fg"
+                    }`}
+                  >
+                    {m === "blue" ? T.kinetic.chatBlue : T.kinetic.chatAlternate}
+                  </button>
+                );
+              })}
+            </div>
+            <Hint>{T.kinetic.chatModeNote}</Hint>
+          </RowGroup>
+        )}
       </Section>
 
       <Section title={T.kinetic.look}>

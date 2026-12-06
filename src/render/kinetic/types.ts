@@ -9,8 +9,14 @@ export type KineticStyleId =
   | "darbe"
   | "maske"
   | "tunel"
-  | "satir";
+  | "satir"
+  | "sohbet"
+  | "notlar"
+  | "arama"
+  | "calar";
 export type KineticPaletteId = "gece" | "neon" | "krem" | "mercan" | "firuze";
+/** Solo/song flow for the "sohbet" (iMessage) style: all sent blue bubbles, or alternating blue/gray. */
+export type KineticChatMode = "blue" | "alternate";
 
 /**
  * What the kinetic stage is drawn over: "stage" the palette's own ground; "aura" the WebGPU aura;
@@ -26,6 +32,8 @@ export interface KineticSettings {
   palette: KineticPaletteId;
   font: FontId;
   backdrop: KineticBackdrop;
+  /** Only for style "sohbet" when there is a single speaker / song. Defaults to "blue". */
+  chatMode?: KineticChatMode;
 }
 
 /**
@@ -62,6 +70,10 @@ export const KINETIC_STYLES: KineticStyleInfo[] = [
   { id: "maske" },
   { id: "tunel" },
   { id: "satir" },
+  { id: "sohbet" },
+  { id: "notlar" },
+  { id: "arama" },
+  { id: "calar" },
 ];
 
 export interface KineticPalette {

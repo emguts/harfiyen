@@ -9,6 +9,7 @@ export {
   kineticPaletteById,
   kineticStyleById,
   type KineticBackdrop,
+  type KineticChatMode,
   type KineticPalette,
   type KineticPaletteId,
   type KineticSettings,

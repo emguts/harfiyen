@@ -390,6 +390,22 @@ export const tr = {
       label: "Satır akışı",
       note: "Şarkı sözü ekranı gibi: bütün satırlar alt alta akar, söylenen satır parlak ve net, ötekiler sönük ve uzaklaştıkça hafif bulanık.",
     },
+    sohbet: {
+      label: "Sohbet",
+      note: "Apple Mesajlar görünümü: tek kişide veya şarkılarda mavi balonlar peş peşe akar; konuşmacılar ayrıldıysa herkes kendi renginde karşılıklı yazışır.",
+    },
+    notlar: {
+      label: "Notlar",
+      note: "iOS Notlar görünümü: dizeler canlı yazılıyormuş gibi sarı imleçle akar, söylenen ve vurgulu kelimeler fosforlu kalemle çizilir.",
+    },
+    arama: {
+      label: "Arama",
+      note: "Arama çubuğu görünümü: söylenen dize canlı yazılırken sıradaki dizeler altta otomatik tamamlama önerisi gibi sıralanır.",
+    },
+    calar: {
+      label: "Kilit ekranı",
+      note: "iOS Kilit Ekranı ve Şimdi Çalınıyor cam kartı: üstte saat, ortada akan sözler, altta canlı ilerleme çubuğu ve ses göstergesi.",
+    },
   },
   kineticPalettes: {
     gece: "Gece & Altın",
@@ -425,6 +441,11 @@ export const tr = {
     fontLabel: "Kinetik yazı tipi",
     uploadedFonts: "Yüklediklerin",
     builtInFonts: "Hazır",
+    chatMode: "Balon akışı",
+    chatModeLabel: "Sohbet balon akışı",
+    chatBlue: "Mavi (giden)",
+    chatAlternate: "Karşılıklı",
+    chatModeNote: "Tek konuşmacı veya şarkılar için; konuşmacılar ayrıldıysa renkler otomatik konuşmacılara göre seçilir.",
   },
   scene: {
     backdrops: { tint: ["Renginden", "Zemin, görselin baskın renginin koyusu."], solid: ["Tek renk", "Zemin, seçtiğin renk."], blur: ["Bulanık", "Zemin, görselin kendisi bulanık ve koyu."] } as Record<string, [string, string]>,
