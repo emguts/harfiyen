@@ -13,7 +13,7 @@ import {
   type AuraLevels,
 } from "../../render/aura";
 import type { Compositor, PhotoFrame } from "../../render/compositor";
-import type { KineticRenderer } from "../../render/kinetic";
+import type { KineticRenderer } from "../../render/kinetic/renderer";
 import type { LogoLayer } from "../../render/logoLayer";
 import type { PhotoLayout } from "../../render/photoLayout";
 

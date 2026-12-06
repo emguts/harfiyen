@@ -4,7 +4,7 @@ import type { GroundPreview } from "../lib/groundPreview";
 import type { DubState, PreviewState, Voice } from "../lib/useDubber";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { lazyNamed, PanelFallback } from "./LazyPanel";
-import { TranscribeTab, type TranscribeTabProps } from "./TranscribeTab";
+import type { TranscribeTabProps } from "./TranscribeTab";
 import type { DubPanel as DubPanelType } from "./DubPanel";
 import type { FacesSection as FacesSectionType } from "./FacesSection";
 import type { TemplateSection as TemplateSectionType } from "./Templates";
@@ -17,6 +17,7 @@ const SceneStudio = lazyNamed(() => import("./SceneStudio"), "SceneStudio");
 const DubPanel = lazyNamed(() => import("./DubPanel"), "DubPanel");
 const TemplateSection = lazyNamed(() => import("./Templates"), "TemplateSection");
 const FacesSection = lazyNamed(() => import("./FacesSection"), "FacesSection");
+const TranscribeTab = lazyNamed(() => import("./TranscribeTab"), "TranscribeTab");
 
 const TAB =
   "h-[26px] flex-1 rounded-[5px] border-0 bg-transparent text-[12px] font-medium tracking-[-0.01em] text-fg-2 transition-all duration-150 ease-[ease] hover:not-aria-selected:text-fg aria-selected:bg-raised aria-selected:font-[550] aria-selected:text-fg-strong aria-selected:shadow-[0_1px_3px_var(--shadow-pop),inset_0_1px_0_var(--tint)]";

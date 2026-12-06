@@ -8,7 +8,7 @@ import { settingsFor, withOverrides, type CaptionSettings, type Corner, type Pre
 import { addFontFile } from "../../src/captions/userFonts";
 import type { Word } from "../../src/engine";
 import type { Faces } from "../../src/faces";
-import { DEFAULT_KINETIC, type KineticSettings } from "../../src/render/kinetic";
+import { DEFAULT_KINETIC, type KineticSettings } from "../../src/render/kinetic/types";
 import type { LogoLayer } from "../../src/render/logoLayer";
 import type { DubMix } from "../../src/tts/dub";
 import type { BurnExtras, Encode, FromRender, ToRender } from "../../src/worker/render.worker";

@@ -1,7 +1,7 @@
 import type { Censor } from "../lib/bleep";
 import type { CueRules } from "../lib/cues";
 import type { AuraPaletteId, AuraStyleId } from "../render/aura";
-import { DEFAULT_KINETIC, type KineticSettings } from "../render/kinetic";
+import { DEFAULT_KINETIC, type KineticSettings } from "../render/kinetic/types";
 import type { PhotoBackdrop, PhotoLayout } from "../render/photoLayout";
 import type { FontId } from "./fonts";
 

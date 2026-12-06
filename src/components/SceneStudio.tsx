@@ -3,7 +3,7 @@ import { shownPicture, type CaptionSettings } from "../captions/style";
 import type { GroundPreview } from "../lib/groundPreview";
 import { removePhoto, setPhotoFile, usePhoto } from "../lib/photo";
 import { AURA_PALETTES, AURA_STYLES, paletteById, type AuraPaletteId, type AuraStyleId } from "../render/aura";
-import { DEFAULT_KINETIC, kineticPaletteById } from "../render/kinetic";
+import { DEFAULT_KINETIC, kineticPaletteById } from "../render/kinetic/types";
 import { Swatches } from "./CaptionStudio";
 import { PHOTO_BACKDROPS } from "../render/photoLayout";
 import { KineticControls } from "./KineticStudio";

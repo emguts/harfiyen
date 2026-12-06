@@ -7,7 +7,9 @@ import { cropFor, framing, wholeCrop, type Aspect, type Crop } from "../lib/crop
 import type { Player } from "../lib/usePlayer";
 import type { AuraLevels } from "../render/aura";
 import { createCompositor, type Compositor } from "../render/compositor";
-import { backdropFor, KineticRenderer } from "../render/kinetic";
+import { backdropFor } from "../render/kinetic/types";
+import type { KineticRenderer } from "../render/kinetic/renderer";
+import { reportStaleBuild } from "../lib/staleBuild";
 import type { LogoLayer } from "../render/logoLayer";
 import { CropOverlay } from "./CropOverlay";
 import { useViewerKeys } from "./viewer/useViewerKeys";
@@ -26,6 +28,23 @@ const MEDIA = "pointer-events-none absolute size-px opacity-0";
 const AUDIO_FRAME = { w: 1920, h: 1080 };
 
 type Destroyable = { destroy?: () => void };
+
+type KineticModule = typeof import("../render/kinetic/renderer");
+/** The kinetic stage's code (with all its scenes), fetched the first time a project turns it on. */
+let kineticModule: KineticModule | null = null;
+let kineticLoad: Promise<KineticModule> | null = null;
+function loadKinetic(): Promise<KineticModule> {
+  kineticLoad ??= import("../render/kinetic/renderer").then(
+    (m) => (kineticModule = m),
+    (e: unknown) => {
+      // A deploy since this tab opened, or offline: the update toast offers the reload; a later try fetches again.
+      kineticLoad = null;
+      reportStaleBuild();
+      throw e;
+    },
+  );
+  return kineticLoad;
+}
 
 /**
  * The player. The media element only decodes and plays sound; the picture
@@ -253,10 +272,24 @@ export function Viewer({
     [settings.kinetic, ground],
   );
   const stageSettings = useDeferredValue(kineticSettings);
+  // The stage's code is fetched once it is wanted; until then the frame shows no caption ("preparing").
+  const [kineticCode, setKineticCode] = useState<KineticModule | null>(kineticModule);
+  const wantKinetic = !!kineticSettings?.on;
+  useEffect(() => {
+    if (!wantKinetic || kineticCode) return;
+    let mounted = true;
+    loadKinetic()
+      .then((m) => mounted && setKineticCode(m))
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [wantKinetic, kineticCode]);
   const preparing =
-    stageSettings !== kineticSettings &&
-    !!kineticSettings?.on &&
-    (!stageSettings?.on || stageSettings.style !== kineticSettings.style);
+    (stageSettings !== kineticSettings &&
+      !!kineticSettings?.on &&
+      (!stageSettings?.on || stageSettings.style !== kineticSettings.style)) ||
+    (wantKinetic && !kineticCode);
   const useKinetic = !!stageSettings?.on;
   // The faces where they fall on the frame, for the captions to keep off; only over the video's own picture.
   const avoid = hasPicture ? captionFaces : null;
@@ -269,13 +302,13 @@ export function Viewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [words, settings, frame, fontTick, settings.voiceEmphasis ? loudness : null, lang, speakers, !draft, useKinetic, frameFaces],
   );
-  const kinetic = useMemo(
+  const kinetic = useMemo<KineticRenderer | null>(
     () =>
-      words.length && !draft && useKinetic && stageSettings
-        ? new KineticRenderer(words, stageSettings, frame.w, frame.h, loudness, lang, speakers)
+      words.length && !draft && useKinetic && stageSettings && kineticCode
+        ? new kineticCode.KineticRenderer(words, stageSettings, frame.w, frame.h, loudness, lang, speakers)
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [words, stageSettings, frame, fontTick, loudness, lang, speakers, !draft, useKinetic],
+    [words, stageSettings, frame, fontTick, loudness, lang, speakers, !draft, useKinetic, kineticCode],
   );
 
   // Release renderer GPU/OffscreenCanvas resources on replacement or true unmount (StrictMode-safe).

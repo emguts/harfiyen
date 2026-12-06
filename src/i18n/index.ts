@@ -4,8 +4,7 @@
 // This is the language of the buttons, menus and messages only. The transcript has its own language (the
 // project's), and what works on its text — upper-casing captions, the dotted i — follows that one, not this.
 
-import { en } from "./en";
-import { tr, type Messages } from "./tr";
+import type { Messages } from "./tr";
 import { LOCALE_MESSAGE, setWorkerLocale } from "./worker";
 
 export type { Messages };
@@ -14,7 +13,6 @@ export type Locale = "tr" | "en";
 export type LocaleChoice = "system" | Locale;
 
 const KEY = "harfiyen.locale";
-const DICTS: Record<Locale, Messages> = { tr, en };
 
 const inBrowser = typeof window !== "undefined" && typeof document !== "undefined";
 
@@ -42,8 +40,12 @@ function loadChoice(): LocaleChoice {
 /** Outside a browser (the tests, the MCP server) the app's own language stays Turkish. */
 export const localeChoice: LocaleChoice = inBrowser ? loadChoice() : "tr";
 export const locale: Locale = localeChoice === "system" ? systemLocale() : localeChoice;
-/** The interface's strings. */
-export const T: Messages = DICTS[locale];
+/**
+ * The interface's strings. Only the active language's dictionary is loaded (its own chunk in the build): a page
+ * only ever shows one, since changing it reloads. Top-level await, so every module that reads T at load time
+ * (module constants included) runs after it is in place.
+ */
+export const T: Messages = locale === "en" ? (await import("./en")).en : (await import("./tr")).tr;
 
 setWorkerLocale(locale);
 if (inBrowser) {

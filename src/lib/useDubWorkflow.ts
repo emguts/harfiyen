@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CaptionSettings } from "../captions/style";
 import type { DecodeOptions, DecodingMethod, LangChoice, SpeechLang, Word } from "../engine";
 import type { ModelId } from "../models";
-import { DEFAULT_KINETIC } from "../render/kinetic";
+import { DEFAULT_KINETIC } from "../render/kinetic/types";
 import { dubMetrics } from "../tts/dub";
 import { isSpeechLang, transcriptLang } from "./lang";
 import { getDub, saveDub } from "./projectStore";
