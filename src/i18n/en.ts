@@ -1236,6 +1236,10 @@ export const en: Messages = {
     pending: "Once transcribed, the subtitles are checked here for reading speed and timing.",
     rules: "Check rules",
     title: "Subtitle check",
+    more: (n) => `and ${n} more`,
+    fixButton: (n) => `Fix (${n})`,
+    fixed: (n) => `${n} changes made; undo with ⌘Z / Ctrl+Z.`,
+    hint: "Characters per second (cps), duration, line length and gaps between subtitles are checked against the SRT and VTT export. Click a line to jump there.",
   },
   meta: {
     title: "Harfiyen: Transcribe, translate and dub video in your browser",

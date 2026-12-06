@@ -11,6 +11,7 @@ import type { Frame, Template } from "./templates";
 import { voiceReferences } from "./voiceRefs";
 import type { Faces } from "../faces";
 import { readStorage, writeStorage } from "./storage";
+import { T } from "../i18n";
 import type { Translation } from "./translation";
 import {
   DEFAULT_VOICE,
@@ -251,8 +252,11 @@ export function useDubWorkflow({
             : j.translation?.lang === d.voice.lang
               ? j.translation.words
               : [];
-        // Read in the speakers' own voices: its words carried their speaker.
-        restoreDub(d, d.voices?.length ? labelWords(read, j.speakers) : read, dubBySentence(d.voice.lang, spoken));
+        // Read in the speakers' own voices (or per-speaker overrides): its words carried their speaker.
+        const bySpk =
+          !!d.voices?.length ||
+          (d.voice.lang !== spoken && isOwnVoice(d.voice) && (j.speakers?.names.length ?? 0) > 1);
+        restoreDub(d, bySpk ? labelWords(read, j.speakers) : read, dubBySentence(d.voice.lang, spoken));
       })
       .catch(() => {});
     return () => {
@@ -322,7 +326,7 @@ export function useDubWorkflow({
           // If the user switched away from the TTS job before synthesis finished, do not overwrite another job.
           if (startedIsTts && startedJobId !== null && d.job?.id !== startedJobId) return;
           const { peaks, bands, loudness } = dubMetrics(r.clips, r.duration);
-          const file = new File([r.wav], "Metin seslendirme.wav", { type: "audio/wav" });
+          const file = new File([r.wav], T.player.textDubFile, { type: "audio/wav" });
           const opts = d.optionsFor(d.method, langChoice);
           d.resetBurn();
           autoPlay.current = true;

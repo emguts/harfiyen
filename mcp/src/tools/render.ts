@@ -224,7 +224,7 @@ export function registerRenderTools(server: McpServer) {
           early.push("Konuşanı takip eden kadraj ve yüzlerden uzak altyazı yalnızca Chrome yolunda var; ffmpeg yolunda kadraj sabit kaldı.");
         } else if (chrome && !opts.faces && (follow || a.avoid_faces) && t.source) {
           if (follow && !opts.aspect) early.push("follow_speaker için dar bir kadraj gerekir (aspect, ör. 9:16).");
-          else {
+          if ((follow && opts.aspect) || a.avoid_faces) {
             const faces = await findFaces(t, (p, m) => report(p * 0.3, m));
             keepFaces(t, faces);
             store.save(t);

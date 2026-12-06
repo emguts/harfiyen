@@ -1089,7 +1089,7 @@ export function App() {
             player.seek(dubWf.dubOverflow.start);
           }}
           onExtendTrim={dubWf.longerTrim && (() => trimEd.changeTrim(dubWf.longerTrim))}
-          dubName={`${dubWf.voice.lang === "tr" ? name : `${name}.${dubWf.voice.lang}`}.seslendirme.wav`}
+          dubName={`${dubWf.voice.lang === "tr" ? name : `${name}.${dubWf.voice.lang}`}${T.player.dubWavSuffix}`}
           voice={dubWf.voice}
           onVoice={dubWf.setVoice}
           preview={dubber.preview}

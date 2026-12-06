@@ -1251,6 +1251,10 @@ export const tr = {
     pending: "Yazıya dökülünce altyazılar burada okuma hızına ve zamanlamaya göre denetlenir.",
     rules: "Denetim kuralları",
     title: "Altyazı denetimi",
+    more: (n: number) => `ve ${n} tane daha`,
+    fixButton: (n: number) => `Düzelt (${n})`,
+    fixed: (n: number) => `${n} değişiklik yapıldı; ⌘Z / Ctrl+Z ile geri alınır.`,
+    hint: "Saniyedeki karakter (kr/sn), süre, satır uzunluğu ve altyazılar arası boşluk, SRT ve VTT dışa aktarmadaki altyazılara göre denetlenir. Satıra tıklayınca oraya gidilir.",
   },
   meta: {
     title: "Harfiyen: Videoyu tarayıcıda yazıya dök, çevir, seslendir",

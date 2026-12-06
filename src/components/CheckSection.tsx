@@ -163,7 +163,7 @@ export function CheckSection({
               </button>
             ))}
           </div>
-          {issues.length > MAX_ROWS && <Hint>ve {issues.length - MAX_ROWS} tane daha</Hint>}
+          {issues.length > MAX_ROWS && <Hint>{T.check.more(issues.length - MAX_ROWS)}</Hint>}
         </>
       )}
       {onFix && previewFix && cues && cues.length > 0 && (
@@ -177,18 +177,15 @@ export function CheckSection({
           ))}
           <div className="flex items-center gap-2">
             <Button type="button" disabled={pending === 0} onClick={runFix}>
-              Düzelt ({pending})
+              {T.check.fixButton(pending)}
             </Button>
           </div>
           {done !== null && (
-            <Hint>{done} değişiklik yapıldı; ⌘Z / Ctrl+Z ile geri alınır.</Hint>
+            <Hint>{T.check.fixed(done)}</Hint>
           )}
         </div>
       )}
-      <Hint>
-        Saniyedeki karakter (kr/sn), süre, satır uzunluğu ve altyazılar arası boşluk, SRT ve VTT dışa aktarmadaki
-        altyazılara göre denetlenir. Satıra tıklayınca oraya gidilir.
-      </Hint>
+      <Hint>{T.check.hint}</Hint>
     </Section>
   );
 }

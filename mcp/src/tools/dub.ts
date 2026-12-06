@@ -118,7 +118,7 @@ export function registerDubTools(server: McpServer) {
         const baseLang = effectiveLang(t);
         const lang = tr ? t.translation!.lang : baseLang;
         if (!words.length) throw new Error("Okunacak metin yok.");
-        const ownAllowed = tr && lang !== t.lang && !!t.source;
+        const ownAllowed = tr && lang !== baseLang && !!t.source;
         const { voice, note } = voiceOf(a, lang, ownAllowed);
         const allLines = dubLines(words, dubBySentence(lang, baseLang));
         const lines = t.range ? allLines.filter((l) => l.end > t.range!.start && l.start < t.range!.end) : allLines;

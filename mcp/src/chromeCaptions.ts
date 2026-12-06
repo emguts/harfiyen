@@ -226,6 +226,18 @@ export async function renderChrome(
           mime: (/\.jpe?g$/i.test(o.output) ? "image/jpeg" : "image/png") as "image/png" | "image/jpeg",
         }
       : undefined;
+  // Faces: a crop that follows whoever speaks, and the captions kept off the faces as they fall on the frame.
+  let follow: Follow | null = null;
+  if (o.faces && o.follow && frame.crop && frame.slice && canFollow({ ...frame.slice, follow: true })) {
+    const sp = t.speakers && t.speakers.names.length > 1 ? t.speakers : null;
+    const match = sp ? matchSpeakers(o.faces, sp) : null;
+    const talks = match ? null : talkByMouth(o.faces, t.words);
+    follow = followPath(o.faces, frame.slice, match ? sp : null, match?.face ?? null, talks);
+  } else if (o.follow) {
+    notes.push("Konuşmacıyı takip eden kadraj için yüzler ve kırpma gerekir; kadraj sabit kaldı.");
+  }
+  const faceBoxes = o.faces ? facesOnFrame(o.faces, follow ? (x: number) => placementAt(follow!, x) : frame.placement) : null;
+
   const job = (encoder: Encode["encoder"]): BurnJob => ({
     words: shownWords,
     secondary: shownSecondary,
@@ -257,18 +269,6 @@ export async function renderChrome(
       bleeps: bleeps.length ? bleeps : null,
     },
   });
-
-  // Faces: a crop that follows whoever speaks, and the captions kept off the faces as they fall on the frame.
-  let follow: Follow | null = null;
-  if (o.faces && o.follow && frame.crop && frame.slice && canFollow({ ...frame.slice, follow: true })) {
-    const sp = t.speakers && t.speakers.names.length > 1 ? t.speakers : null;
-    const match = sp ? matchSpeakers(o.faces, sp) : null;
-    const talks = match ? null : talkByMouth(o.faces, t.words);
-    follow = followPath(o.faces, frame.slice, match ? sp : null, match?.face ?? null, talks);
-  } else if (o.follow) {
-    notes.push("Konuşmacıyı takip eden kadraj için yüzler ve kırpma gerekir; kadraj sabit kaldı.");
-  }
-  const faceBoxes = o.faces ? facesOnFrame(o.faces, follow ? (x: number) => placementAt(follow!, x) : frame.placement) : null;
 
   const writing = (s: number, m?: string) => progress(0.15 + 0.85 * s, m);
   let result;
