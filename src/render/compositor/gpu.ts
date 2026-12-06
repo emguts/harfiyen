@@ -115,6 +115,11 @@ export class GpuCompositor implements Compositor {
   private photo: { image: ImageBitmap; key: string; w: number; h: number; texture: GPUTexture; bind: GPUBindGroup } | null = null;
   private photoBuffer: GPUBuffer;
   private photoPlaceBuffer: GPUBuffer;
+  /** Reusable uniform upload scratch arrays to avoid per-frame GC allocations. */
+  private placeScratch = new Float32Array(8);
+  private rectScratch = new Float32Array(4);
+  private logoScratch = new Float32Array(8);
+  private photoPlaceScratch = new Float32Array(8);
   private auraPipeline: GPURenderPipeline;
   private auraBuffer: GPUBuffer;
   private auraBind: GPUBindGroup;
@@ -191,9 +196,20 @@ export class GpuCompositor implements Compositor {
   setPlacement(p: Placement | null) {
     if (this.destroyed || lostDevices.has(this.device)) return;
     const whole: Rect = { x: 0, y: 0, w: 1, h: 1 };
-    const rects = (src: Rect, dst: Rect) => new Float32Array([src.x, src.y, src.w, src.h, dst.x, dst.y, dst.w, dst.h]);
-    this.device.queue.writeBuffer(this.placeBuffer, 0, rects(p?.src ?? whole, p?.dst ?? whole));
-    this.device.queue.writeBuffer(this.coverBuffer, 0, rects(p?.cover ?? whole, whole));
+    const writeRects = (buf: GPUBuffer, src: Rect, dst: Rect) => {
+      const a = this.placeScratch;
+      a[0] = src.x;
+      a[1] = src.y;
+      a[2] = src.w;
+      a[3] = src.h;
+      a[4] = dst.x;
+      a[5] = dst.y;
+      a[6] = dst.w;
+      a[7] = dst.h;
+      this.device.queue.writeBuffer(buf, 0, a);
+    };
+    writeRects(this.placeBuffer, p?.src ?? whole, p?.dst ?? whole);
+    writeRects(this.coverBuffer, p?.cover ?? whole, whole);
     this.backdrop = p?.backdrop ?? null;
   }
 
@@ -271,16 +287,16 @@ export class GpuCompositor implements Compositor {
   private logoQuad(layer: LogoLayer) {
     const { width: W, height: H } = this.canvas;
     const r = logoRect(W, H, layer.image, layer.corner, layer.size);
-    return new Float32Array([
-      (r.x / W) * 2 - 1,
-      1 - ((r.y + r.h) / H) * 2,
-      ((r.x + r.w) / W) * 2 - 1,
-      1 - (r.y / H) * 2,
-      layer.opacity,
-      0,
-      0,
-      0,
-    ]);
+    const a = this.logoScratch;
+    a[0] = (r.x / W) * 2 - 1;
+    a[1] = 1 - ((r.y + r.h) / H) * 2;
+    a[2] = ((r.x + r.w) / W) * 2 - 1;
+    a[3] = 1 - (r.y / H) * 2;
+    a[4] = layer.opacity;
+    a[5] = 0;
+    a[6] = 0;
+    a[7] = 0;
+    return a;
   }
 
   render(picture: Picture, caption: CaptionImage | null) {
@@ -320,7 +336,16 @@ export class GpuCompositor implements Compositor {
         const sh = wider ? 1 : vRatio / ratio;
         const sx = wider ? (1 - sw) / 2 : 0;
         const sy = wider ? 0 : (1 - sh) / 2;
-        d.queue.writeBuffer(this.photoPlaceBuffer, 0, new Float32Array([sx, sy, sw, sh, 0, 0, 1, 1]));
+        const pp = this.photoPlaceScratch;
+        pp[0] = sx;
+        pp[1] = sy;
+        pp[2] = sw;
+        pp[3] = sh;
+        pp[4] = 0;
+        pp[5] = 0;
+        pp[6] = 1;
+        pp[7] = 1;
+        d.queue.writeBuffer(this.photoPlaceBuffer, 0, pp);
         const bind = d.createBindGroup({
           layout: this.videoPipeline.getBindGroupLayout(0),
           entries: [
@@ -446,14 +471,15 @@ export class GpuCompositor implements Compositor {
     const hh = (c.h * c.scale * sy) / 2;
     const W = this.canvas.width;
     const H = this.canvas.height;
-    const rect = new Float32Array([
-      ((cx - hw) / W) * 2 - 1,
-      1 - ((cy + hh) / H) * 2,
-      ((cx + hw) / W) * 2 - 1,
-      1 - ((cy - hh) / H) * 2,
-    ]);
+    const rect = this.rectScratch;
+    rect[0] = ((cx - hw) / W) * 2 - 1;
+    rect[1] = 1 - ((cy + hh) / H) * 2;
+    rect[2] = ((cx + hw) / W) * 2 - 1;
+    rect[3] = 1 - ((cy - hh) / H) * 2;
     this.device.queue.writeBuffer(this.rectBuffer, 0, rect);
-    this.placed = { rect, w: hw * 2, h: hh * 2 };
+    this.placed.rect.set(rect);
+    this.placed.w = hw * 2;
+    this.placed.h = hh * 2;
     return this.overlay!.bind;
   }
 

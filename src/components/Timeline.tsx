@@ -161,6 +161,7 @@ export function Timeline({
     const g = c.getContext("2d")!;
     const { colors: C, font } = readTimelineColors(c);
     let raf = 0;
+    let lastAnimDraw = 0;
     let shown = props.current.decoded; // animated frontier
     let lastKey = "";
     let lastLayerKey = "";
@@ -178,14 +179,24 @@ export function Timeline({
     let lastTotal = 0;
     const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-    // The timeline less its playhead, kept between frames.
+    // Two cached timeline layers (unplayed & played waveform colours) so playback only composites + draws the playhead.
     const layer = new OffscreenCanvas(1, 1);
     const lg = layer.getContext("2d")!;
+    const playedLayer = new OffscreenCanvas(1, 1);
+    const pg = playedLayer.getContext("2d")!;
 
     const draw = () => {
       raf = 0;
+      if (document.hidden) return;
       const p = props.current;
-      const dpr = window.devicePixelRatio || 1;
+      const playingNow = !!p.media && !p.media.paused && !p.media.ended;
+      const nowWall = performance.now();
+      // Cap playback-only timeline repaints to ~30 fps; seeks/drags/zooms draw immediately.
+      if (playingNow && !p.live && !drag.current && zoom === null && nowWall - lastAnimDraw < 32) {
+        raf = requestAnimationFrame(draw);
+        return;
+      }
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = c.clientWidth;
       const h = c.clientHeight;
       if (!w || !h) return;
@@ -245,24 +256,32 @@ export function Timeline({
       const [v0, v1] = view;
       const playX = ((t - v0) / (v1 - v0)) * w;
       const on = dg ? "" : activeCuesKey(p.cues, p.maxCueDur, t);
-      const layerKey = `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${Math.floor(playX / 3)}|${on}|${peaksGen}|${p.peaks.length}|${p.total}|${cuesGen}|${p.range?.start}|${p.range?.end}|${p.editing}|${v0}|${v1}|${cutsGen}|${shotsGen}|${p.selectedIdx}`;
-      const key = `${layerKey}|${t}|${!!p.media}`;
+      const layerKey = `${dragVersion.current}|${w}x${h}|${dpr}|${shown}|${p.doneFrom}|${on}|${peaksGen}|${p.peaks.length}|${p.total}|${cuesGen}|${p.range?.start}|${p.range?.end}|${p.editing}|${v0}|${v1}|${cutsGen}|${shotsGen}|${p.selectedIdx}`;
+      const key = `${layerKey}|${Math.round(playX * dpr)}|${!!p.media}`;
 
       if (key !== lastKey) {
         lastKey = key;
+        if (playingNow) lastAnimDraw = nowWall;
         if (layerKey !== lastLayerKey) {
           lastLayerKey = layerKey;
           if (layer.width !== cw || layer.height !== ch) {
             layer.width = cw;
             layer.height = ch;
+            playedLayer.width = cw;
+            playedLayer.height = ch;
           }
           lg.setTransform(dpr, 0, 0, dpr, 0, 0);
           lg.clearRect(0, 0, w, h);
-          paintStatic(lg, p, w, h, t, [v0, v1], dg, C, font, shown);
+          paintStatic(lg, p, w, h, t, [v0, v1], dg, C, font, shown, "none");
+          pg.setTransform(dpr, 0, 0, dpr, 0, 0);
+          pg.clearRect(0, 0, w, h);
+          paintStatic(pg, p, w, h, t, [v0, v1], dg, C, font, shown, "all");
         }
         g.setTransform(1, 0, 0, 1, 0, 0);
         g.clearRect(0, 0, cw, ch);
-        g.drawImage(layer, 0, 0);
+        const split = Math.min(cw, Math.max(0, Math.round(playX * dpr)));
+        if (split > 0) g.drawImage(playedLayer, 0, 0, split, ch, 0, 0, split, ch);
+        if (split < cw) g.drawImage(layer, split, 0, cw - split, ch, split, 0, cw - split, ch);
         g.setTransform(dpr, 0, 0, dpr, 0, 0);
 
         if (t > 0 || p.media) {
@@ -276,27 +295,34 @@ export function Timeline({
 
       // Continue rAF only while actively playing or animating (zero idle 60fps loop).
       const playing = !!p.media && !p.media.paused && !p.media.ended;
-      if (playing || animatingFrontier || zoom !== null) {
+      if (!document.hidden && (playing || animatingFrontier || zoom !== null)) {
         raf = requestAnimationFrame(draw);
       }
     };
 
     const schedule = () => {
-      if (!raf) raf = requestAnimationFrame(draw);
+      if (!raf && !document.hidden) raf = requestAnimationFrame(draw);
+    };
+    const onVisibility = () => {
+      if (!document.hidden) schedule();
     };
     scheduleDrawRef.current = schedule;
     schedule();
 
     const ro = new ResizeObserver(schedule);
     ro.observe(c);
+    document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
+      document.removeEventListener("visibilitychange", onVisibility);
       scheduleDrawRef.current = () => {};
-      // Promptly release OffscreenCanvas GPU/RAM backing store on unmount or theme switch.
+      // Promptly release OffscreenCanvas GPU/RAM backing stores on unmount or theme switch.
       layer.width = 0;
       layer.height = 0;
+      playedLayer.width = 0;
+      playedLayer.height = 0;
     };
   }, [theme]);
 

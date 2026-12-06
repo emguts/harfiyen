@@ -14,9 +14,9 @@ const AUTO_KEY = "harfiyen.autoShots";
 /** Terminate the idle shots worker after 15s so decoder/WASM memory is reclaimed. */
 const IDLE_MS = 15_000;
 
-/** Whether shot changes are looked for as soon as a video opens (remembered; on unless turned off). */
+/** Whether shot changes are looked for as soon as a video opens (remembered; off by default so opening a video never stalls the GPU). */
 export function useAutoShots(): [boolean, (on: boolean) => void] {
-  const [auto, setAuto] = useState(() => readStorage(AUTO_KEY) !== "0");
+  const [auto, setAuto] = useState(() => readStorage(AUTO_KEY) === "1");
   const set = useCallback((on: boolean) => {
     setAuto(on);
     writeStorage(AUTO_KEY, on ? "1" : "0");

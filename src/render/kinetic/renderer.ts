@@ -64,6 +64,8 @@ export class KineticRenderer {
     loudness: Float32Array | null = null,
     private lang: string = TRANSCRIPT_LANG,
     private speakers: string[] | null = null,
+    /** Live preview skips heavy per-word ctx.filter Gaussian blurs so low-end GPUs stay smooth; exports render full quality. */
+    private preview = false,
   ) {
     if (speakers && speakers.length > 1) {
       for (const w of words) {
@@ -199,7 +201,7 @@ export class KineticRenderer {
         drawMaskeScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, t, punch);
         break;
       case "satir":
-        this.satir?.draw(ctx, pal, k.font, k.backdrop, t);
+        this.satir?.draw(ctx, pal, k.font, k.backdrop, t, this.preview);
         break;
       case "sohbet":
         this.sohbet?.draw(ctx, pal, k.font, k.backdrop, t, energy);
@@ -211,7 +213,7 @@ export class KineticRenderer {
         this.arama?.draw(ctx, pal, k.font, k.backdrop, t);
         break;
       case "calar":
-        this.calar?.draw(ctx, pal, k.font, k.backdrop, t, energy, punch);
+        this.calar?.draw(ctx, pal, k.font, k.backdrop, t, energy, punch, this.preview);
         break;
       case "bildirim":
         this.bildirim?.draw(ctx, pal, k.font, k.backdrop, t);
@@ -223,7 +225,7 @@ export class KineticRenderer {
         this.kart?.draw(ctx, pal, k.font, k.backdrop, t, energy, punch);
         break;
       case "tunel":
-        drawTunelScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, this.outline, t, energy);
+        drawTunelScene(ctx, this.groups, W, H, pal, k.font, this.lang, this.loud, this.outline, t, energy, this.preview);
         break;
       case "darbe":
       default:
@@ -235,7 +237,7 @@ export class KineticRenderer {
       drawSpeakerBadge(ctx, W, H, this.turns, this.speakers, k.font, this.lang, pal, t);
     }
 
-    const tick = Math.floor(t * 240);
+    const tick = Math.floor(t * (this.preview ? 60 : 240));
     return {
       source: this.canvas,
       key: `kin|${this.id}|${k.style}|${k.chatMode ?? ""}|${this.loaded ? 1 : 0}|${k.palette}|${k.backdrop}|${W}x${H}|${tick}`,

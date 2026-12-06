@@ -1,7 +1,7 @@
-import { captionStack, captionWeight, fontById, type CaptionFont, type FontId } from "../../../captions/fonts";
+import { captionStack, fontById, type CaptionFont, type FontId } from "../../../captions/fonts";
 import type { Word } from "../../../engine";
 import { buildCues, type Cue } from "../../../lib/cues";
-import { easeInOutCubic, easeOutCubic, upperWord, withAlpha, wrapWords } from "../drawUtils";
+import { easeInOutCubic, easeOutCubic, UI_FONT_STACK, upperWord, withAlpha, wrapWords } from "../drawUtils";
 import type { KineticBackdrop, KineticPalette } from "../types";
 
 /** A line starts scrolling into the reading place this long before its first word, over SCROLL seconds. */
@@ -92,6 +92,7 @@ export class CalarScene {
   private lines: LyricLine[] | null = null;
   private linesKey = "";
   private trackTitle = "";
+  private clockMetrics: { px: number; cell: number; colonW: number; capH: number } | null = null;
 
   constructor(
     words: Word[],
@@ -176,6 +177,7 @@ export class CalarScene {
     t: number,
     energy: number,
     punch: number,
+    preview = false,
   ): void {
     const light = pal.id === "krem";
     const stage = backdrop === "stage";
@@ -191,9 +193,9 @@ export class CalarScene {
     // Over footage everything gets a soft shadow (a light one on the cream veil) so it reads on any picture.
     const shadow = stage ? null : light ? "rgba(255, 255, 255, 0.6)" : "rgba(0, 0, 0, 0.5)";
 
-    this.drawClock(ctx, L, font, fg, shadow, t);
-    this.drawLyrics(ctx, L, font, pal, fg, shadow, light, t, p);
-    this.drawCard(ctx, L, font, pal, fg, light, stage, t, e, p);
+    this.drawClock(ctx, L, fg, shadow, t);
+    this.drawLyrics(ctx, L, font, pal, fg, shadow, light, t, p, preview);
+    this.drawCard(ctx, L, pal, fg, light, stage, t, e, p);
     ctx.restore();
   }
 
@@ -224,12 +226,12 @@ export class CalarScene {
     ctx.fillRect(0, 0, W, H);
   }
 
-  private drawClock(ctx: OffscreenCanvasRenderingContext2D, L: Layout, font: CaptionFont, fg: string, shadow: string | null, t: number) {
+  private drawClock(ctx: OffscreenCanvasRenderingContext2D, L: Layout, fg: string, shadow: string | null, t: number) {
     const { cx, top, size, label, labelPx } = L.clock;
     ctx.save();
     if (shadow) {
       ctx.shadowColor = shadow;
-      ctx.shadowBlur = size * 0.12;
+      ctx.shadowBlur = Math.min(20, size * 0.12);
       ctx.shadowOffsetY = size * 0.01;
     }
 
@@ -240,7 +242,7 @@ export class CalarScene {
     ctx.strokeStyle = withAlpha(fg, 0.86);
     let lockX = cx - lockH * 0.35;
     if (label) {
-      ctx.font = `${captionWeight(font, 600)} ${Math.round(labelPx)}px ${captionStack(font.id)}`;
+      ctx.font = `600 ${Math.round(labelPx)}px ${UI_FONT_STACK}`;
       const text = this.tr ? "Şimdi Çalınıyor" : "Now Playing";
       const tw = ctx.measureText(text).width;
       const gap = labelPx * 0.5;
@@ -254,13 +256,17 @@ export class CalarScene {
 
     // Numerals in fixed cells, so the clock does not jitter as digits change.
     const px = Math.round(size);
-    ctx.font = `${captionWeight(font, 700)} ${px}px ${captionStack(font.id)}`;
+    ctx.font = `700 ${px}px ${UI_FONT_STACK}`;
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
-    let cell = 0;
-    for (const d of "0123456789") cell = Math.max(cell, ctx.measureText(d).width);
-    const colonW = Math.max(ctx.measureText(":").width * 1.25, px * 0.22);
-    const capH = ctx.measureText("0").actualBoundingBoxAscent || px * 0.72;
+    if (!this.clockMetrics || this.clockMetrics.px !== px) {
+      let cell = 0;
+      for (const d of "0123456789") cell = Math.max(cell, ctx.measureText(d).width);
+      const colonW = Math.max(ctx.measureText(":").width * 1.25, px * 0.22);
+      const capH = ctx.measureText("0").actualBoundingBoxAscent || px * 0.72;
+      this.clockMetrics = { px, cell, colonW, capH };
+    }
+    const { cell, colonW, capH } = this.clockMetrics;
     const text = mmss(t, true);
     const widths = [...text].map((c) => (c === ":" ? colonW : cell * 0.98));
     const totalW = widths.reduce((a, w) => a + w, 0);
@@ -329,6 +335,7 @@ export class CalarScene {
     light: boolean,
     t: number,
     punch: number,
+    preview: boolean,
   ) {
     const gs = this.groups;
     const Z = L.lyrics;
@@ -378,7 +385,7 @@ export class CalarScene {
       ctx.scale(s, s);
       ctx.translate(0, -ln.height / 2);
       const blur = Math.max(0, dist - 0.6) * px * 0.03;
-      if (blur > 0.4) ctx.filter = `blur(${blur.toFixed(1)}px)`;
+      if (!preview && blur > 0.4) ctx.filter = `blur(${blur.toFixed(1)}px)`;
       for (const pw of ln.words) {
         const w = pw.word;
         const spoken = t >= w.end;
@@ -397,13 +404,13 @@ export class CalarScene {
           ctx.translate(pw.x + pw.w / 2, y + px / 2);
           ctx.scale(sc, sc);
           ctx.shadowColor = glow;
-          ctx.shadowBlur = px * (0.35 + punch * 0.25);
+          ctx.shadowBlur = Math.min(20, px * (0.35 + punch * 0.25));
           ctx.fillText(pw.text, -pw.w / 2, -px / 2);
           ctx.restore();
         } else {
-          if (shadow) {
+          if (shadow && (!preview || near > 0.2)) {
             ctx.shadowColor = shadow;
-            ctx.shadowBlur = px * 0.28;
+            ctx.shadowBlur = Math.min(16, px * 0.28);
             ctx.shadowOffsetY = px * 0.02;
           }
           ctx.fillText(pw.text, pw.x, y);
@@ -417,7 +424,6 @@ export class CalarScene {
   private drawCard(
     ctx: OffscreenCanvasRenderingContext2D,
     L: Layout,
-    font: CaptionFont,
     pal: KineticPalette,
     fg: string,
     light: boolean,
@@ -491,10 +497,10 @@ export class CalarScene {
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
     ctx.fillStyle = withAlpha(fg, 0.95);
-    ctx.font = `${captionWeight(font, 700)} ${Math.round(b * 0.38)}px ${captionStack(font.id)}`;
+    ctx.font = `700 ${Math.round(b * 0.38)}px ${UI_FONT_STACK}`;
     ctx.fillText(fitText(ctx, this.tr ? "Şimdi çalınıyor" : "Now Playing", tMax), tx, ay + A * 0.32);
     ctx.fillStyle = withAlpha(fg, 0.6);
-    ctx.font = `${captionWeight(font, 500)} ${Math.round(b * 0.32)}px ${captionStack(font.id)}`;
+    ctx.font = `500 ${Math.round(b * 0.32)}px ${UI_FONT_STACK}`;
     ctx.fillText(fitText(ctx, this.title(), eqX + eqW - tx), tx, ay + A * 0.72);
 
     // Scrubber.
@@ -518,7 +524,7 @@ export class CalarScene {
     // Times.
     const timeY = trackY + b * 0.2 + b * 0.18;
     ctx.fillStyle = withAlpha(fg, 0.58);
-    ctx.font = `${captionWeight(font, 600)} ${Math.round(b * 0.28)}px ${captionStack(font.id)}`;
+    ctx.font = `600 ${Math.round(b * 0.28)}px ${UI_FONT_STACK}`;
     ctx.textAlign = "left";
     ctx.fillText(mmss(Math.min(t, this.total), false), tl, timeY);
     ctx.textAlign = "right";
@@ -661,5 +667,6 @@ export class CalarScene {
     this.lines = null;
     this.linesKey = "";
     this.trackTitle = "";
+    this.clockMetrics = null;
   }
 }

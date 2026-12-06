@@ -141,6 +141,7 @@ export function paintStatic(
   C: TimelineColors,
   font: string,
   shown: number,
+  playedMode: "byPlayhead" | "all" | "none" = "byPlayhead",
 ) {
   const roomy = h >= 56;
   const waveTop = roomy ? LABEL_PX : 4;
@@ -233,7 +234,7 @@ export function paintStatic(
       pk = Math.max(pk, p.peaks[k]);
     }
     const done = t1 > p.doneFrom && t0 < shown;
-    const played = x < playX;
+    const played = playedMode === "all" ? true : playedMode === "none" ? false : x < playX;
     const inOn = !!onRegion && x + bar > onRegion.x0 && x < onRegion.x1;
     const a = Math.max(1, amp(pk));
     addBar(

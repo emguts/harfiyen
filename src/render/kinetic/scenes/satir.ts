@@ -38,7 +38,14 @@ export class SatirScene {
     this.groups = buildCues(words, { gap: 1.2, maxDuration: 9, maxChars: 48 });
   }
 
-  draw(ctx: OffscreenCanvasRenderingContext2D, pal: KineticPalette, fontId: FontId, backdrop: KineticBackdrop, t: number) {
+  draw(
+    ctx: OffscreenCanvasRenderingContext2D,
+    pal: KineticPalette,
+    fontId: FontId,
+    backdrop: KineticBackdrop,
+    t: number,
+    preview = false,
+  ) {
     const { W, H } = this;
     const gs = this.groups;
     if (!gs.length) return;
@@ -80,10 +87,10 @@ export class SatirScene {
       ctx.globalAlpha = dim + (1 - dim) * near;
       ctx.translate(left, y + ln.height / 2);
       ctx.scale(s, s);
-      if (blur > 0.3) ctx.filter = `blur(${blur.toFixed(1)}px)`;
+      if (!preview && blur > 0.3) ctx.filter = `blur(${blur.toFixed(1)}px)`;
       if (picture) {
         ctx.shadowColor = "rgba(0, 0, 0, 0.5)";
-        ctx.shadowBlur = px * 0.25;
+        ctx.shadowBlur = Math.min(20, px * 0.25);
       }
       ctx.fillStyle = pal.text;
       ln.rows.forEach((row, r) => ctx.fillText(row, 0, r * lineH - ln.height / 2 + (lineH - px) / 2));

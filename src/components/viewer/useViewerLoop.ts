@@ -161,6 +161,7 @@ export function useViewerLoop({
     let last = "";
     /** Cap animated preview rendering at ~60 fps so 120/144/240 Hz monitors don't multiply GPU/Canvas2D work. */
     let lastAnimDraw = 0;
+    let lastPlace: Placement | null | undefined = undefined;
     let anchorMedia = -1;
     let anchorWall = 0;
     let smoothT = 0;
@@ -170,11 +171,12 @@ export function useViewerLoop({
     const layout = JSON.parse(layoutKey) as PhotoLayout | null;
     const photoFrame: PhotoFrame | null = photoPic && photo ? { kind: "photo", image: photo, video: bgVideo, layout } : null;
 
-    const shouldAnimate = () => live || (!!el && !el.paused && !el.ended);
+    const shouldAnimate = () => !document.hidden && (live || (!!el && !el.paused && !el.ended));
 
     const draw = () => {
       raf = 0;
       if (!activeLoop) return;
+      if (document.hidden) return;
       const animating = shouldAnimate();
       const nowWall = performance.now();
       if (animating && nowWall - lastAnimDraw < 15.5) {
@@ -182,7 +184,14 @@ export function useViewerLoop({
         return;
       }
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const fit = Math.min(1, (st.clientWidth * dpr) / frame.w, (st.clientHeight * dpr) / frame.h);
+      const isFullscreen = document.fullscreenElement === st;
+      // Keep preview light even on 1440p/4K HiDPI displays or integrated GPUs:
+      // pure Aura shaders (e.g. raymarched Küre / Halo) cap at 540p short side in windowed preview,
+      // video/photo caps at 720p windowed (1080p fullscreen). Export always renders at full output size.
+      const maxShort = isFullscreen ? 1080 : ground ? 720 : 540;
+      const frameShort = Math.max(1, Math.min(frame.w, frame.h));
+      const capFit = Math.min(1, maxShort / frameShort);
+      const fit = Math.min(capFit, (st.clientWidth * dpr) / frame.w, (st.clientHeight * dpr) / frame.h);
       const w = Math.max(2, Math.round(frame.w * fit));
       const h = Math.max(2, Math.round(frame.h * fit));
       let t = liveRef.current;
@@ -252,8 +261,11 @@ export function useViewerLoop({
         last = key;
         if (animating) lastAnimDraw = nowWall;
         compositor.resize(w, h);
-        // Always: once the crop stops following, the frame goes back to where the crop is.
-        compositor.setPlacement(place);
+        // Only upload placement uniforms when the placement actually changed.
+        if (place !== lastPlace) {
+          lastPlace = place;
+          compositor.setPlacement(place);
+        }
         compositor.render(aura ?? photoFrame ?? video, cap);
         if (activeVideo && activeVideo.readyState >= 2) drawn = true;
       }
@@ -263,8 +275,11 @@ export function useViewerLoop({
     };
 
     const scheduleDraw = () => {
-      if (!activeLoop || raf) return;
+      if (!activeLoop || raf || document.hidden) return;
       raf = requestAnimationFrame(draw);
+    };
+    const onVisibility = () => {
+      if (!document.hidden) scheduleDraw();
     };
 
     requestDrawRef.current = scheduleDraw;
@@ -290,6 +305,7 @@ export function useViewerLoop({
       for (const ev of bgEvents) bgVideo.addEventListener(ev, scheduleDraw);
     }
     window.addEventListener("resize", scheduleDraw);
+    document.addEventListener("visibilitychange", onVisibility);
 
     scheduleDraw();
 
@@ -304,6 +320,7 @@ export function useViewerLoop({
         for (const ev of bgEvents) bgVideo.removeEventListener(ev, scheduleDraw);
       }
       window.removeEventListener("resize", scheduleDraw);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [
     stage,

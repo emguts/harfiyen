@@ -1,7 +1,7 @@
 import { captionStack, captionWeight, fontById, type CaptionFont, type FontId } from "../../../captions/fonts";
 import type { Word } from "../../../engine";
 import { buildCues, type Cue } from "../../../lib/cues";
-import { easeInOutCubic, easeOutCubic, upperWord, withAlpha, wrapWords } from "../drawUtils";
+import { easeInOutCubic, easeOutCubic, UI_FONT_STACK, upperWord, withAlpha, wrapWords } from "../drawUtils";
 import type { KineticBackdrop, KineticPalette, KineticPaletteId } from "../types";
 
 /** A line starts scrolling into the reading place this long before its first word, over SCROLL seconds. */
@@ -91,6 +91,7 @@ export class KartScene {
   /** Laid out on the first draw (it measures with the canvas), again when the font or size changes. */
   private lines: LyricLine[] | null = null;
   private linesKey = "";
+  private footMetrics: { px: number; cell: number; colonW: number } | null = null;
 
   constructor(
     words: Word[],
@@ -161,7 +162,7 @@ export class KartScene {
     if (stage) this.drawStage(ctx, look, light, t, e);
     this.drawCard(ctx, L, look, light, stage, t, e);
     this.drawLyrics(ctx, L, font, look, light, t, p);
-    this.drawFooter(ctx, L, font, look, light, t, e, p);
+    this.drawFooter(ctx, L, look, light, t, e, p);
     ctx.restore();
   }
 
@@ -381,7 +382,6 @@ export class KartScene {
   private drawFooter(
     ctx: OffscreenCanvasRenderingContext2D,
     L: Layout,
-    font: CaptionFont,
     look: CardLook,
     light: boolean,
     t: number,
@@ -418,12 +418,17 @@ export class KartScene {
     }
 
     // Time · label on the left, the time's digits in fixed cells so it never jitters.
+    const rpx = Math.round(fpx);
     ctx.textBaseline = "middle";
     ctx.textAlign = "center";
-    ctx.font = `${captionWeight(font, 700)} ${Math.round(fpx)}px ${captionStack(font.id)}`;
-    let cell = 0;
-    for (const d of "0123456789") cell = Math.max(cell, ctx.measureText(d).width);
-    const colonW = Math.max(ctx.measureText(":").width, fpx * 0.3);
+    ctx.font = `700 ${rpx}px ${UI_FONT_STACK}`;
+    if (!this.footMetrics || this.footMetrics.px !== rpx) {
+      let cell = 0;
+      for (const d of "0123456789") cell = Math.max(cell, ctx.measureText(d).width);
+      const colonW = Math.max(ctx.measureText(":").width, fpx * 0.3);
+      this.footMetrics = { px: rpx, cell, colonW };
+    }
+    const { cell, colonW } = this.footMetrics;
     ctx.fillStyle = withAlpha(look.ink, light ? 0.82 : 0.9);
     let cx = left;
     for (const c of mmss(Math.min(Math.max(0, t), this.total))) {
@@ -442,8 +447,8 @@ export class KartScene {
     const label = this.tr ? "Şarkı Sözü" : "Lyrics";
     const room = eqX - fpx * 0.8 - lx;
     ctx.textAlign = "left";
-    ctx.font = `${captionWeight(font, 600)} ${Math.round(fpx)}px ${captionStack(font.id)}`;
-    const text = font.capsOnly ? upperWord(label, this.lang) : label;
+    ctx.font = `600 ${rpx}px ${UI_FONT_STACK}`;
+    const text = label;
     if (room > 0 && ctx.measureText(text).width <= room) {
       ctx.fillStyle = withAlpha(look.ink, light ? 0.6 : 0.68);
       ctx.fillText(text, lx, mid);
@@ -454,5 +459,6 @@ export class KartScene {
   destroy(): void {
     this.lines = null;
     this.groups = [];
+    this.footMetrics = null;
   }
 }

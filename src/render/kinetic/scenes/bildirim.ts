@@ -10,6 +10,7 @@ import {
   easeInOutCubic,
   easeOutBack,
   easeOutCubic,
+  UI_FONT_STACK,
   upperWord,
   withAlpha,
   wrapWords,
@@ -286,17 +287,15 @@ export class BildirimScene {
     const stack = captionStack(font.id);
     const bodyCss = (px: number) =>
       `${captionWeight(font, 450)} ${px}px ${stack}`;
-    const titleCss = (px: number) =>
-      `${captionWeight(font, 650)} ${px}px ${stack}`;
-    const metaCss = (px: number) =>
-      `${captionWeight(font, 400)} ${px}px ${stack}`;
+    const titleCss = (px: number) => `600 ${px}px ${UI_FONT_STACK}`;
+    const metaCss = (px: number) => `400 ${px}px ${UI_FONT_STACK}`;
     const L = this.layoutFor(ctx, font.id, bodyCss, caps);
     ctx.textBaseline = "alphabetic";
 
     const textShadow = (on: boolean, blur: number) => {
       if (on && picture) {
         ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
-        ctx.shadowBlur = blur;
+        ctx.shadowBlur = Math.min(20, blur);
         ctx.shadowOffsetY = 0;
       } else {
         ctx.shadowColor = "transparent";
@@ -307,7 +306,7 @@ export class BildirimScene {
 
     // The lock screen clock.
     if (L.clock) {
-      ctx.font = `${captionWeight(font, 600)} ${L.clock.px}px ${stack}`;
+      ctx.font = `600 ${L.clock.px}px ${UI_FONT_STACK}`;
       ctx.textAlign = "center";
       ctx.fillStyle = colors.clock;
       textShadow(true, L.clock.px * 0.25);

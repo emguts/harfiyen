@@ -2,7 +2,7 @@ import { captionStack, captionWeight, fontById, type FontId } from "../../../cap
 import type { Word } from "../../../engine";
 import { buildCues, type Cue } from "../../../lib/cues";
 import { BAND_RATE } from "../../bands";
-import { easeOutCubic, upperWord, wrapWords } from "../drawUtils";
+import { easeOutCubic, UI_FONT_STACK, upperWord, wrapWords } from "../drawUtils";
 import type { KineticBackdrop, KineticPalette } from "../types";
 
 /** A new voice message slides in this long before its first word... */
@@ -329,7 +329,7 @@ export class SesliScene {
     const font = fontById(fontId);
     const stack = captionStack(font.id);
     const textCss = (px: number) => `${captionWeight(font, 560)} ${px}px ${stack}`;
-    const metaCss = (px: number) => `${captionWeight(font, 500)} ${px}px ${stack}`;
+    const metaCss = (px: number) => `500 ${px}px ${UI_FONT_STACK}`;
     const L = this.layoutFor(ctx, font.id, textCss, metaCss, !!font.capsOnly);
     ctx.textBaseline = "alphabetic";
     ctx.lineJoin = "round";

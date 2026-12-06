@@ -1,7 +1,7 @@
 import { captionStack, fontById, type FontId } from "../../../captions/fonts";
 import type { Word } from "../../../engine";
 import { buildCues } from "../../../lib/cues";
-import { easeInOutCubic, easeOutBack, easeOutCubic, upperWord, wrapWords } from "../drawUtils";
+import { easeInOutCubic, easeOutBack, easeOutCubic, UI_FONT_STACK, upperWord, wrapWords } from "../drawUtils";
 import type { KineticBackdrop, KineticPalette } from "../types";
 
 /** "blue": every line is a sent blue bubble; "alternate": sent and received take turns. */
@@ -227,6 +227,7 @@ export class SohbetScene {
     }
     const font = fontById(fontId);
     const fontCss = (px: number) => `${font.weight} ${px}px ${captionStack(font.id)}`;
+    const metaCss = (px: number) => `500 ${px}px ${UI_FONT_STACK}`;
     const L = this.layoutFor(ctx, font.id, fontCss, !!font.capsOnly);
     ctx.textBaseline = "alphabetic";
     ctx.lineJoin = "round";
@@ -335,12 +336,11 @@ export class SohbetScene {
 
       // The name above the first bubble of a turn.
       if (b.name) {
-        ctx.font = fontCss(L.metaPx);
+        ctx.font = metaCss(L.metaPx);
         ctx.textAlign = right ? "right" : "left";
         ctx.fillStyle = META_GRAY;
         metaShadow();
-        const name = font.capsOnly ? upperWord(b.name, this.lang) : b.name;
-        ctx.fillText(name, right ? x + bl.w - L.padX : x + L.padX, top - L.metaPx * 0.45);
+        ctx.fillText(b.name, right ? x + bl.w - L.padX : x + L.padX, top - L.metaPx * 0.45);
       }
 
       // The bubble: one path, mirrored for the left side.
@@ -387,7 +387,7 @@ export class SohbetScene {
       const rv = i === r1 ? vis1 : i === r0 ? vis0 : 0;
       if (rv > 0) {
         ctx.globalAlpha = alpha * rv;
-        ctx.font = fontCss(L.metaPx);
+        ctx.font = metaCss(L.metaPx);
         ctx.textAlign = "right";
         ctx.fillStyle = META_GRAY;
         metaShadow();
@@ -447,7 +447,7 @@ export class SohbetScene {
     // The time, small and centred at the top.
     const stamp = mmss(a >= 0 ? bs[a].start : t);
     ctx.globalAlpha = 1;
-    ctx.font = fontCss(L.metaPx);
+    ctx.font = metaCss(L.metaPx);
     ctx.textAlign = "center";
     ctx.fillStyle = META_GRAY;
     metaShadow();

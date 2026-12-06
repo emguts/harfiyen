@@ -25,6 +25,7 @@ export function drawTunelScene(
   outline: OutlineScratch,
   t: number,
   energy: number,
+  preview = false,
 ) {
   const short = Math.min(W, H);
   const font = fontById(fontId);
@@ -97,7 +98,7 @@ export function drawTunelScene(
     ctx.translate(W / 2, H / 2);
     ctx.rotate(0.02 * Math.sin(t * 0.4));
     ctx.scale(scale, scale);
-    if (blur > 0.3) ctx.filter = `blur(${blur.toFixed(1)}px)`;
+    if (!preview && blur > 0.3) ctx.filter = `blur(${blur.toFixed(1)}px)`;
 
     if (landed) {
       ctx.strokeStyle = pal.text;

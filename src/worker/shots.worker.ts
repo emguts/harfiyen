@@ -17,6 +17,8 @@ export type FromShots = { id: number; cuts: number[]; progress: number; done: bo
 const W = 48;
 const H = 27;
 const POST_EVERY = 250;
+/** Yield briefly every N decoded frames so manual shot scanning does not starve playback or UI on modest GPUs. */
+const YIELD_EVERY = 24;
 
 let current = 0;
 let queue: Promise<void> = Promise.resolve();
@@ -32,17 +34,26 @@ async function read(id: number, file: File) {
     const sink = new CanvasSink(track, { width: W, height: H, fit: "fill", poolSize: 2 });
     const det = new CutDetector();
     const cuts: number[] = [];
-    let prev: Uint8Array | null = null;
+    let bufA = new Uint8Array(W * H);
+    let bufB = new Uint8Array(W * H);
+    let hasPrev = false;
+    let frames = 0;
     let last = performance.now();
     for await (const { canvas, timestamp } of sink.canvases()) {
       if (id !== current) return;
       const g = (canvas as OffscreenCanvas).getContext("2d", { willReadFrequently: true })!;
-      const now = grey(g.getImageData(0, 0, W, H).data);
-      if (prev && det.push(timestamp, frameDiff(prev, now))) cuts.push(timestamp);
-      prev = now;
+      const now = grey(g.getImageData(0, 0, W, H).data, bufA);
+      if (hasPrev && det.push(timestamp, frameDiff(bufB, now))) cuts.push(timestamp);
+      const tmp = bufB;
+      bufB = bufA;
+      bufA = tmp;
+      hasPrev = true;
       if (performance.now() - last > POST_EVERY) {
         last = performance.now();
         self.postMessage({ id, cuts: cuts.slice(), progress: Math.min(1, timestamp / duration), done: false } satisfies FromShots);
+      }
+      if (++frames % YIELD_EVERY === 0) {
+        await new Promise((r) => setTimeout(r, 0));
       }
     }
     if (id === current) self.postMessage({ id, cuts, progress: 1, done: true } satisfies FromShots);

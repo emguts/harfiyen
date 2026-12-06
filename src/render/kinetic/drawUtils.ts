@@ -4,6 +4,9 @@ import { hasDottedI } from "../../lib/lang";
 import { speakerColor } from "../../lib/speakers";
 import type { KineticPalette } from "./types";
 
+/** Clean system sans-serif stack for phone/app UI chrome (clocks, timestamps, receipts) so serif caption fonts never leak into OS chrome. */
+export const UI_FONT_STACK = `-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`;
+
 export const easeOutCubic = (x: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, x)), 3);
 
 export const easeInOutCubic = (x: number) => {

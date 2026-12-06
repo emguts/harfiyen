@@ -325,7 +325,7 @@ export function Viewer({
   const kinetic = useMemo<KineticRenderer | null>(
     () =>
       words.length && !draft && useKinetic && stageSettings && kineticCode
-        ? new kineticCode.KineticRenderer(words, stageSettings, kineticFrame.w, kineticFrame.h, loudness, lang, speakers)
+        ? new kineticCode.KineticRenderer(words, stageSettings, kineticFrame.w, kineticFrame.h, loudness, lang, speakers, true)
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [words, stageSettings, kineticFrame, fontTick, loudness, lang, speakers, !draft, useKinetic, kineticCode],
