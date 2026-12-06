@@ -49,9 +49,33 @@ async function load(): Promise<Chatterbox> {
   return Chatterbox.withSessions(ort, meta, sessions, files);
 }
 
-/** The model, loaded on first use and kept by the shared LRU/idle cache (about 870 MB). */
+/**
+ * The model, loaded on first use and kept by the shared LRU/idle cache (about 870 MB). When the cache lets it go
+ * (idle, over budget, or releaseAllModels() before Chrome), the voices and readings made with it go too.
+ */
 export function chatterbox(): Promise<Chatterbox> {
-  return modelCache.get("voice:chatterbox-sessions", 870, load);
+  return modelCache.get("voice:chatterbox-sessions", 870, load, async (cb) => {
+    voices.clear();
+    readings.clear();
+    await cb.release();
+  });
+}
+
+/** `map[key]`, marked as the most recently used. */
+function touch<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const v = map.get(key);
+  if (v !== undefined) {
+    map.delete(key);
+    map.set(key, v);
+  }
+  return v;
+}
+
+/** Sets `map[key]` as the most recently used, dropping the least recently used beyond `kept`. */
+function keep<K, V>(map: Map<K, V>, key: K, value: V, kept: number) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > kept) map.delete(map.keys().next().value as K);
 }
 
 /** `start`..`end` of `file`, mono at `rate`, at most MAX_REFERENCE seconds. */
@@ -75,6 +99,8 @@ const voices = new Map<string, Promise<{ voice: ChatterboxVoice; own: boolean }>
 /** Lines read at their own pace, so one that must go faster is stretched rather than read again. */
 const readings = new Map<string, Float32Array>();
 const READINGS_KEPT = 48;
+/** Encoded voices kept, least recently used dropped first: a ready-made pair plus a dub's speakers. */
+const VOICES_KEPT = 16;
 
 /**
  * The voice to read `who`'s line in: their own from the file when `style` is OWN_VOICE and a source is given, else
@@ -84,7 +110,7 @@ function voiceFor(cb: Chatterbox, style: string, who: number | undefined, source
   const refs = style === OWN_VOICE && source ? refsOf(source, who) : [];
   const preset = (CHATTERBOX_VOICES as readonly string[]).includes(style) ? style : CHATTERBOX_VOICES[0];
   const key = refs.length ? `own:${source!.file}:${refs.map((r) => `${r.start}-${r.end}`).join(",")}` : `preset:${preset}`;
-  let v = voices.get(key);
+  let v = touch(voices, key);
   if (!v) {
     v = (async () => {
       let best: Float32Array | null = null;
@@ -100,8 +126,12 @@ function voiceFor(cb: Chatterbox, style: string, who: number | undefined, source
       const own = !!best?.length;
       return { voice: await cb.encode(own ? best! : cb.preset(preset)), own };
     })();
-    voices.set(key, v);
-    v.catch(() => voices.delete(key));
+    const made = v;
+    keep(voices, key, made, VOICES_KEPT);
+    // Only this attempt's entry: a newer one under the same key (after a release) stays.
+    made.catch(() => {
+      if (voices.get(key) === made) voices.delete(key);
+    });
   }
   return { key, voice: v };
 }
@@ -127,11 +157,10 @@ export async function speakChatterbox(
   const cb = await chatterbox();
   const v = voiceFor(cb, style, who, source);
   const key = `${v.key}|${lang}|${seed}|${text}`;
-  let natural = readings.get(key);
+  let natural = touch(readings, key);
   if (!natural) {
     natural = await cb.speak(text, lang, (await v.voice).voice, seed);
-    readings.set(key, natural);
-    if (readings.size > READINGS_KEPT) readings.delete(readings.keys().next().value!);
+    keep(readings, key, natural, READINGS_KEPT);
   }
   return stretch(natural, speed, cb.rate);
 }
