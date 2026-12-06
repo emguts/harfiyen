@@ -281,7 +281,7 @@ export class SohbetScene {
     const shadow = (on: boolean) => {
       if (on && picture) {
         ctx.shadowColor = "rgba(0, 0, 0, 0.3)";
-        ctx.shadowBlur = L.px * 0.5;
+        ctx.shadowBlur = Math.min(24, L.px * 0.5);
         ctx.shadowOffsetY = L.px * 0.1;
       } else {
         ctx.shadowColor = "transparent";
@@ -296,6 +296,12 @@ export class SohbetScene {
         ctx.shadowOffsetY = 0;
       } else shadow(false);
     };
+
+    // Clip bubbles cleanly below the top timestamp so fading bubbles never overlap the clock.
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, topSafe, W, H - topSafe);
+    ctx.clip();
 
     // Draw from the newest back until bubbles are off the top.
     for (let i = a; i >= 0; i--) {
@@ -435,6 +441,8 @@ export class SohbetScene {
         ctx.restore();
       }
     }
+
+    ctx.restore();
 
     // The time, small and centred at the top.
     const stamp = mmss(a >= 0 ? bs[a].start : t);

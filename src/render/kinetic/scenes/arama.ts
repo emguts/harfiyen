@@ -180,7 +180,7 @@ export class AramaScene {
     // The card, with its soft shadow and hairline.
     ctx.save();
     ctx.shadowColor = th.shadow;
-    ctx.shadowBlur = short * 0.06;
+    ctx.shadowBlur = Math.min(28, short * 0.06);
     ctx.shadowOffsetY = short * 0.014;
     ctx.fillStyle = backdrop === "stage" ? th.card : th.cardSeeThrough;
     ctx.beginPath();

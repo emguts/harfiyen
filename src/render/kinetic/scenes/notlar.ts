@@ -353,7 +353,7 @@ export class NotlarScene {
     const r = fr.u * 0.045;
     ctx.save();
     ctx.shadowColor = "rgba(0, 0, 0, 0.38)";
-    ctx.shadowBlur = fr.u * 0.07;
+    ctx.shadowBlur = Math.min(28, fr.u * 0.07);
     ctx.shadowOffsetY = fr.u * 0.022;
     ctx.fillStyle = look.card;
     ctx.beginPath();

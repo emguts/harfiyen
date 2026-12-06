@@ -217,7 +217,7 @@ export class KartScene {
       : stage
         ? "rgba(0, 0, 0, 0.45)"
         : "rgba(0, 0, 0, 0.5)";
-    ctx.shadowBlur = s * (stage ? 0.12 : 0.1);
+    ctx.shadowBlur = Math.min(32, s * (stage ? 0.12 : 0.1));
     ctx.shadowOffsetY = s * 0.035;
     ctx.fillStyle = grad;
     ctx.beginPath();

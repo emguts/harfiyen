@@ -493,7 +493,7 @@ export class BildirimScene {
     roundRect(ctx, x, top, w, h, r);
     ctx.fillStyle = colors.card;
     ctx.shadowColor = colors.shadow;
-    ctx.shadowBlur = L.px * (picture ? 1.1 : 0.8);
+    ctx.shadowBlur = Math.min(28, L.px * (picture ? 1.1 : 0.8));
     ctx.shadowOffsetY = L.px * 0.18;
     ctx.fill();
     ctx.shadowColor = "transparent";

@@ -435,7 +435,7 @@ export class CalarScene {
     // Frosted glass: a soft shadow, a faint tint over footage, the glass and its hairline.
     ctx.save();
     ctx.shadowColor = light ? "rgba(60, 40, 20, 0.16)" : "rgba(0, 0, 0, 0.3)";
-    ctx.shadowBlur = b * 0.7;
+    ctx.shadowBlur = Math.min(24, b * 0.7);
     ctx.shadowOffsetY = b * 0.18;
     ctx.beginPath();
     ctx.roundRect(x, y, w, h, radius);
@@ -623,7 +623,7 @@ export class CalarScene {
     ctx.scale(pop, pop);
     ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
     ctx.shadowColor = "rgba(0, 0, 0, 0.25)";
-    ctx.shadowBlur = u * 0.6;
+    ctx.shadowBlur = Math.min(20, u * 0.6);
     const head = (hx: number, hy: number) => {
       ctx.beginPath();
       ctx.ellipse(hx, hy, u * 1.05, u * 0.78, -0.42, 0, Math.PI * 2);

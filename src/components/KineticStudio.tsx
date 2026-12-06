@@ -27,13 +27,14 @@ const SAMPLE: Word[] = T.stylePicker.sample
   .split(" ")
   .map((text, i) => ({ text, start: SAMPLE_TIMES[i], end: SAMPLE_TIMES[i + 1] }));
 
-const FRAME = { w: 480, h: 270 };
+const FRAME = { w: 280, h: 158 };
 
 function KineticCard({
   id,
   label,
   selected,
   kinetic,
+  chatMode,
   backdrop,
   still,
   onPick,
@@ -42,15 +43,40 @@ function KineticCard({
   label: string;
   selected: boolean;
   kinetic: KineticSettings;
+  /** Only passed for the "sohbet" card so toggling bubble flow doesn't re-render the other 15 cards. */
+  chatMode?: KineticChatMode;
   /** What the stage goes over; all but "stage" are the still behind the card. */
   backdrop: KineticBackdrop;
   still: string | null;
   onPick: () => void;
 }) {
+  const cardRef = useRef<HTMLButtonElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const [visible, setVisible] = useState(false);
   const [fontTick, setFontTick] = useState(0);
 
   useEffect(() => {
+    const node = cardRef.current;
+    if (!node || visible) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "120px" },
+    );
+    io.observe(node);
+    return () => io.disconnect();
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible) return;
     let live = true;
     loadCaptionFont(kinetic.font, document.fonts)
       .then(() => live && setFontTick((n) => n + 1))
@@ -58,18 +84,19 @@ function KineticCard({
     return () => {
       live = false;
     };
-  }, [kinetic.font]);
+  }, [visible, kinetic.font]);
 
   useEffect(() => {
+    if (!visible) return;
     const c = canvas.current;
     if (!c) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     c.width = Math.round(c.clientWidth * dpr);
     c.height = Math.round(c.clientHeight * dpr);
     const g = c.getContext("2d");
     if (!g) return;
     g.clearRect(0, 0, c.width, c.height);
-    const r = new KineticRenderer(SAMPLE, { ...kinetic, on: true, style: id, backdrop }, FRAME.w, FRAME.h);
+    const r = new KineticRenderer(SAMPLE, { ...kinetic, on: true, style: id, chatMode, backdrop }, FRAME.w, FRAME.h);
     let live = true;
     // Some styles fetch their scene's code first.
     r.ready
@@ -85,10 +112,11 @@ function KineticCard({
       c.width = 0;
       c.height = 0;
     };
-  }, [id, kinetic.palette, kinetic.font, kinetic.chatMode, backdrop, fontTick]);
+  }, [visible, id, kinetic.palette, kinetic.font, chatMode, backdrop, fontTick]);
 
   return (
     <button
+      ref={cardRef}
       type="button"
       role="radio"
       aria-checked={selected}
@@ -165,6 +193,7 @@ export function KineticControls({
               label={T.kineticStyles[s.id].label}
               selected={kinetic.style === s.id}
               kinetic={kinetic}
+              chatMode={s.id === "sohbet" ? kinetic.chatMode : undefined}
               backdrop={backdrop}
               still={ground?.url ?? null}
               onPick={() => set({ style: s.id })}

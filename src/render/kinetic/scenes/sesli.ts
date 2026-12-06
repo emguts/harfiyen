@@ -419,7 +419,7 @@ export class SesliScene {
     }
     if (picture) {
       ctx.shadowColor = "rgba(0, 0, 0, 0.34)";
-      ctx.shadowBlur = L.u * 1.1;
+      ctx.shadowBlur = Math.min(28, L.u * 1.1);
       ctx.shadowOffsetY = L.u * 0.28;
     }
     bubblePath(ctx, L.bw, ml.h, L.radius);

@@ -159,6 +159,8 @@ export function useViewerLoop({
     let activeLoop = true;
     let raf = 0;
     let last = "";
+    /** Cap animated preview rendering at ~60 fps so 120/144/240 Hz monitors don't multiply GPU/Canvas2D work. */
+    let lastAnimDraw = 0;
     let anchorMedia = -1;
     let anchorWall = 0;
     let smoothT = 0;
@@ -173,7 +175,13 @@ export function useViewerLoop({
     const draw = () => {
       raf = 0;
       if (!activeLoop) return;
-      const dpr = window.devicePixelRatio || 1;
+      const animating = shouldAnimate();
+      const nowWall = performance.now();
+      if (animating && nowWall - lastAnimDraw < 15.5) {
+        raf = requestAnimationFrame(draw);
+        return;
+      }
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const fit = Math.min(1, (st.clientWidth * dpr) / frame.w, (st.clientHeight * dpr) / frame.h);
       const w = Math.max(2, Math.round(frame.w * fit));
       const h = Math.max(2, Math.round(frame.h * fit));
@@ -242,13 +250,14 @@ export function useViewerLoop({
       const waiting = !!activeVideo && drawn && activeVideo.readyState < 2;
       if (key !== last && !waiting) {
         last = key;
+        if (animating) lastAnimDraw = nowWall;
         compositor.resize(w, h);
         // Always: once the crop stops following, the frame goes back to where the crop is.
         compositor.setPlacement(place);
         compositor.render(aura ?? photoFrame ?? video, cap);
         if (activeVideo && activeVideo.readyState >= 2) drawn = true;
       }
-      if (shouldAnimate()) {
+      if (animating) {
         raf = requestAnimationFrame(draw);
       }
     };

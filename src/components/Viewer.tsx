@@ -302,13 +302,33 @@ export function Viewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [words, settings, frame, fontTick, settings.voiceEmphasis ? loudness : null, lang, speakers, !draft, useKinetic, frameFaces],
   );
+  // Preview kinetic at the player's actual size (capped at 540px short side, quantized to 90px steps)
+  // so 1080p/4K videos don't render & upload 8–33 MB OffscreenCanvases 60 times a second in preview.
+  // Export (render.worker.ts) always renders at full output resolution.
+  const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+  const frameShort = Math.min(frame.w, frame.h);
+  const previewFit =
+    stageSize.w > 0 && stageSize.h > 0
+      ? Math.min(1, (stageSize.w * dpr) / frame.w, (stageSize.h * dpr) / frame.h)
+      : 0.5;
+  const kineticShort = Math.min(
+    frameShort,
+    Math.max(360, Math.min(540, Math.ceil((frameShort * previewFit) / 90) * 90)),
+  );
+  const kineticFrame = useMemo(() => {
+    const scale = kineticShort / Math.max(1, frameShort);
+    return {
+      w: Math.max(2, Math.round((frame.w * scale) / 2) * 2),
+      h: Math.max(2, Math.round((frame.h * scale) / 2) * 2),
+    };
+  }, [frame.w, frame.h, frameShort, kineticShort]);
   const kinetic = useMemo<KineticRenderer | null>(
     () =>
       words.length && !draft && useKinetic && stageSettings && kineticCode
-        ? new kineticCode.KineticRenderer(words, stageSettings, frame.w, frame.h, loudness, lang, speakers)
+        ? new kineticCode.KineticRenderer(words, stageSettings, kineticFrame.w, kineticFrame.h, loudness, lang, speakers)
         : null,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [words, stageSettings, frame, fontTick, loudness, lang, speakers, !draft, useKinetic, kineticCode],
+    [words, stageSettings, kineticFrame, fontTick, loudness, lang, speakers, !draft, useKinetic, kineticCode],
   );
 
   // Release renderer GPU/OffscreenCanvas resources on replacement or true unmount (StrictMode-safe).
