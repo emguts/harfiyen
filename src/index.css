@@ -176,3 +176,19 @@
     }
   }
 }
+
+/*
+ * Transcript rows (CueRow). Long transcripts (1,000+ lines) keep every row in the DOM, so selection, find,
+ * scrolling to a line and the word handlers work as before, but rows off screen skip style, layout and paint.
+ * `auto` remembers a row's real height once it has been shown, so the scrollbar settles as the reader scrolls.
+ * Paint containment would clip a row's open menu (it hangs below the row), so a row with one open opts out.
+ */
+@layer components {
+  .cue-row {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 52px;
+  }
+  .cue-row:has([role="menu"]) {
+    content-visibility: visible;
+  }
+}

@@ -10,7 +10,7 @@ import { StatusBar } from "./components/StatusBar";
 import { UpdateToast } from "./components/UpdateToast";
 import { langProblem } from "./components/VideoLang";
 import { Viewer } from "./components/Viewer";
-import type { DecodingMethod, LangChoice } from "./engine";
+import type { DecodingMethod, LangChoice, Word } from "./engine";
 import { DEFAULT_LANG } from "./engine/languages";
 import { bleepRanges, censorWords } from "./lib/bleep";
 import { framing, type Crop } from "./lib/crop";
@@ -92,6 +92,8 @@ import type { DecodeOptions } from "./engine";
 import type { LogoLayer } from "./render/logoLayer";
 
 const NO_SHOTS: number[] = [];
+/** A stable empty transcript, so memos keyed on `words` hold while no job is open. */
+const EMPTY_WORDS: Word[] = [];
 
 export function App() {
   const {
@@ -279,7 +281,7 @@ export function App() {
         : NO_CUTS,
     [jumpCut, jumpCutUnavailable, job, span, dubSpans],
   );
-  const bleeps = useMemo(() => bleepRanges(job?.words ?? []), [job?.words]);
+  const bleeps = useMemo(() => bleepRanges(job?.words ?? EMPTY_WORDS), [job?.words]);
 
   const player = usePlayer(
     job?.file ?? null,
@@ -321,7 +323,7 @@ export function App() {
   } = useProjects(job, settings, crop, trim, jumpCut, faces, terms);
   const needsMedia = !!job && !job.file && !job.live && (!!current || !!job.imported);
 
-  const words = job?.words ?? [];
+  const words = job?.words ?? EMPTY_WORDS;
   const translation = job?.translation;
   const speakers = job?.speakers;
   const latestJobRef = useRef(job);

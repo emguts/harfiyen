@@ -177,7 +177,7 @@ export const CueRow = memo(
     };
     return (
       <li
-        className={`group/cue relative grid scroll-m-10 grid-cols-[52px_minmax(0,1fr)] items-baseline border-l-2 py-1.5 pr-3.5 pl-0 transition-[background,border-color] duration-150 ease-[ease] ${
+        className={`cue-row group/cue relative grid scroll-m-10 grid-cols-[52px_minmax(0,1fr)] items-baseline border-l-2 py-1.5 pr-3.5 pl-0 transition-[background,border-color] duration-150 ease-[ease] ${
           active >= 0 ? "border-cini bg-linear-to-r from-cini-wash to-transparent to-75%" : "border-transparent"
         }`}
         data-start={cue.start}
@@ -431,9 +431,11 @@ export const CueRow = memo(
     a.onToggleGap === b.onToggleGap &&
     a.onPaintStart === b.onPaintStart &&
     a.onPaintMove === b.onPaintMove &&
-    a.cue.first === b.cue.first &&
-    a.cue.start === b.cue.start &&
-    a.cue.end === b.cue.end &&
-    a.cue.words.length === b.cue.words.length &&
-    a.cue.words.every((w, i) => w === b.cue.words[i]),
+    // Same cue object (the cues were not rebuilt): skip the per-word walk.
+    (a.cue === b.cue ||
+      (a.cue.first === b.cue.first &&
+        a.cue.start === b.cue.start &&
+        a.cue.end === b.cue.end &&
+        a.cue.words.length === b.cue.words.length &&
+        a.cue.words.every((w, i) => w === b.cue.words[i]))),
 );

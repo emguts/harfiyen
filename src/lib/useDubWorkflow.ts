@@ -36,6 +36,9 @@ import type { Player } from "./usePlayer";
 import type { Job, TimeRange } from "./useTranscriber";
 import type { UndoEntry } from "./useUndoHistory";
 
+/** A stable empty word list, so memos keyed on `dubWords` hold while there is nothing to read. */
+const EMPTY_WORDS: Word[] = [];
+
 export type DoneDub = Extract<DubState, { status: "done" }>;
 
 const NO_VOICES: Voice[] = [];
@@ -156,12 +159,15 @@ export function useDubWorkflow({
   }, [isTts, words]);
 
   /** What the dub reads: the transcript in its own language, or the translation into the other. */
-  const dubWords =
-    voice.lang === sourceLang
-      ? words
-      : translation?.lang === voice.lang
-        ? translation.words
-        : [];
+  const dubWords = useMemo(
+    () =>
+      voice.lang === sourceLang
+        ? words
+        : translation?.lang === voice.lang
+          ? translation.words
+          : EMPTY_WORDS,
+    [voice.lang, sourceLang, words, translation],
+  );
 
   /** Where the dub must be over by: the trim's end, or the file's. */
   const dubEnd = trim?.end ?? fileDuration;

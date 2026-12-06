@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore, type ReactElement } from "react";
 import type { Word } from "../engine";
 import { buildCues, importedCues, READING_RULES, type Cue } from "../lib/cues";
 import { DEFAULT_JUMP_CUT, isFiller, isGapCut, isWordCut, wordGap, type JumpCut } from "../lib/cuts";
@@ -65,6 +65,17 @@ interface Props {
 }
 
 const NOOP_SUBSCRIBE = () => () => {};
+
+/**
+ * Brings row `el` into view. Rows off screen are laid out at an estimated height (content-visibility, see
+ * `.cue-row` in index.css) until they are first shown, so an instant jump far away is checked once more on the
+ * next frame, when the rows around the target have their real heights.
+ */
+function scrollToRow(el: Element | null | undefined, opts: ScrollIntoViewOptions) {
+  if (!el) return;
+  el.scrollIntoView(opts);
+  if (opts.behavior !== "smooth") requestAnimationFrame(() => el.isConnected && el.scrollIntoView(opts));
+}
 
 /** Index of the word being spoken at time t, or -1 (binary search). */
 function activeIndex(words: Word[], t: number): number {
@@ -141,6 +152,7 @@ export function Transcript({
   const cues = useMemo(() => importedCues(all) ?? buildCues(all, READING_RULES), [all]);
 
   const list = useRef<HTMLOListElement>(null);
+  const wordCount = words.length;
   const hasSelectionActions = !!(
     onToggleWords ||
     onToggleBleep ||
@@ -217,24 +229,112 @@ export function Transcript({
     return out;
   }, [cues, speakerNames]);
 
+  /**
+   * One row's element. Everything a row shows but the playhead is settled here, so the row list below is built
+   * once per edit / selection / find change and not on every active-word change during playback.
+   */
+  const renderRow = useCallback(
+    (i: number, activeAt: number): ReactElement => {
+      const c = cues[i];
+      const end = c.first + c.words.length;
+      const inSel = !!selection && selection[1] >= c.first && selection[0] < end;
+      let paintMarks = "";
+      if (paint && paint.max >= c.first && paint.min < end) {
+        let any = false;
+        let bits = "";
+        for (let k = 0; k < c.words.length; k++) {
+          const hitPaint = paint.indices.has(c.first + k);
+          if (hitPaint) any = true;
+          bits += hitPaint ? "1" : "0";
+        }
+        if (any) paintMarks = bits;
+      }
+      return (
+        <CueRow
+          key={c.first}
+          cue={c}
+          active={activeAt}
+          tentativeFrom={Math.min(c.words.length, Math.max(0, wordCount - c.first))}
+          marks={marks?.[i] ?? ""}
+          paintMarks={paintMarks}
+          paintCut={paintMarks && paint ? paint.target : null}
+          onSeek={onSeek}
+          onEdit={onEdit}
+          onRetime={onRetime}
+          onShift={onShift}
+          onMerge={i < cues.length - 1 ? onMergeLine : undefined}
+          now={now}
+          speakerNames={speakerNames}
+          turnEnd={turnEnds?.get(i)}
+          onSpeaker={onSpeaker}
+          jc={jumpCut}
+          firstGap={wordGap(all, c.first, spanStart)}
+          cutMode={cutMode}
+          selectedFrom={inSel ? selection[0] : -1}
+          selectedTo={inSel ? selection[1] : -1}
+          onWordClick={onWordClick}
+          onToggleWords={onToggleWords}
+          onToggleGap={onToggleGap}
+          onPaintStart={onPaintStart}
+          onPaintMove={onPaintMove}
+        />
+      );
+    },
+    [
+      cues,
+      all,
+      wordCount,
+      selection,
+      paint,
+      marks,
+      turnEnds,
+      onSeek,
+      onEdit,
+      onRetime,
+      onShift,
+      onMergeLine,
+      now,
+      speakerNames,
+      onSpeaker,
+      jumpCut,
+      spanStart,
+      cutMode,
+      onWordClick,
+      onToggleWords,
+      onToggleGap,
+      onPaintStart,
+      onPaintMove,
+    ],
+  );
+  // Every row with no active word. The element objects stay the same while only the playhead moves, so React
+  // skips those rows outright (not even CueRow's prop comparison runs).
+  const rows = useMemo(() => cues.map((_, i) => renderRow(i, -1)), [cues, renderRow]);
+
   const userScrolledAt = useRef(0);
 
   // Follow the playhead, unless the reader scrolled on their own recently.
   const activeCue = cueIndexForWord(cues, active);
+  // Swap in the active row; the previous active row gets its idle element back and re-renders once.
+  let body = rows;
+  if (activeCue >= 0) {
+    body = rows.slice();
+    body[activeCue] = renderRow(activeCue, active - cues[activeCue].first);
+  }
   useEffect(() => {
     if (activeCue < 0 || !playing || Date.now() - userScrolledAt.current < 4000) return;
-    list.current?.children[activeCue]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    scrollToRow(list.current?.children[activeCue], { block: "nearest", behavior: "smooth" });
   }, [activeCue, playing]);
 
   // Bring the current find hit into view.
   const hit = found?.matches[found.current]?.first ?? -1;
   const hitCue = cueIndexForWord(cues, hit);
   useEffect(() => {
-    if (hitCue >= 0) list.current?.children[hitCue]?.scrollIntoView({ block: "nearest" });
+    if (hitCue >= 0) scrollToRow(list.current?.children[hitCue], { block: "nearest" });
   }, [hitCue, hit]);
 
   // While decoding, keep the newest line in view if the reader is at the end.
   const nearEnd = useRef(true);
+  const hasRows = all.length > 0;
   useEffect(() => {
     const el = list.current?.closest("[data-scroll]");
     if (!el) return;
@@ -250,10 +350,10 @@ export function Transcript({
       el.removeEventListener("wheel", onUser);
       el.removeEventListener("touchmove", onUser);
     };
-  }, [all.length > 0]);
+  }, [hasRows]);
   useEffect(() => {
     if (running && !playing && nearEnd.current) {
-      list.current?.lastElementChild?.scrollIntoView({ block: "end" });
+      scrollToRow(list.current?.lastElementChild, { block: "end" });
     }
   }, [cues.length, running, playing]);
 
@@ -302,52 +402,7 @@ export function Transcript({
       )}
 
       <ol className="m-0 list-none p-0 pb-6" ref={list} lang={lang}>
-        {cues.map((c, i) => {
-          const end = c.first + c.words.length;
-          const selFrom = selection && selection[1] >= c.first && selection[0] < end ? selection[0] : -1;
-          const selTo = selection && selection[1] >= c.first && selection[0] < end ? selection[1] : -1;
-          let paintMarks = "";
-          if (paint && paint.max >= c.first && paint.min < end) {
-            let any = false;
-            let bits = "";
-            for (let k = 0; k < c.words.length; k++) {
-              const hitPaint = paint.indices.has(c.first + k);
-              if (hitPaint) any = true;
-              bits += hitPaint ? "1" : "0";
-            }
-            if (any) paintMarks = bits;
-          }
-          return (
-            <CueRow
-              key={c.first}
-              cue={c}
-              active={active >= c.first && active < end ? active - c.first : -1}
-              tentativeFrom={Math.min(c.words.length, Math.max(0, words.length - c.first))}
-              marks={marks?.[i] ?? ""}
-              paintMarks={paintMarks}
-              paintCut={paintMarks ? paint!.target : null}
-              onSeek={onSeek}
-              onEdit={onEdit}
-              onRetime={onRetime}
-              onShift={onShift}
-              onMerge={i < cues.length - 1 ? onMergeLine : undefined}
-              now={now}
-              speakerNames={speakerNames}
-              turnEnd={turnEnds?.get(i)}
-              onSpeaker={onSpeaker}
-              jc={jumpCut}
-              firstGap={wordGap(all, c.first, spanStart)}
-              cutMode={cutMode}
-              selectedFrom={selFrom}
-              selectedTo={selTo}
-              onWordClick={onWordClick}
-              onToggleWords={onToggleWords}
-              onToggleGap={onToggleGap}
-              onPaintStart={onPaintStart}
-              onPaintMove={onPaintMove}
-            />
-          );
-        })}
+        {body}
       </ol>
     </div>
   );

@@ -118,7 +118,7 @@ export class CaptionRenderer {
       (effect === "fill" && g.words.some((w) => t >= w.start && t < w.end));
     const live = moving ? Math.floor(t * LIVE_RATE) : -1;
     const key = `${this.id}|${gi}|${effect === "none" ? 0 : active}|${step}|${live}`;
-    if (this.cached?.key !== key) this.cached = this.draw(g, active, step / WORD_STEPS, t, key, this.tags[gi]);
+    if (this.cached?.key !== key) this.cached = this.draw(g, gi, active, step / WORD_STEPS, t, key, this.tags[gi]);
     const since = t - g.start;
     const scale = this.preset.pop && since < POP_IN ? 0.78 + 0.22 * easeOutBack(Math.max(0, since) / POP_IN) : 1;
     return { ...this.cached, scale };
@@ -156,7 +156,7 @@ export class CaptionRenderer {
    * grow: how far the active word has grown in, 0..1 (1 without wordIn); t: the time, for words that move;
    * speaker: whose name goes above the caption, or -1.
    */
-  private draw(g: Cue, active: number, grow: number, t: number, key: string, speaker: number): CaptionImage {
+  private draw(g: Cue, gi: number, active: number, grow: number, t: number, key: string, speaker: number): CaptionImage {
     const { s, W, H, preset } = this;
     const font = fontById(s.font);
     const upper = s.uppercase || (font.capsOnly && hasDottedI(this.lang));
@@ -352,7 +352,7 @@ export class CaptionRenderer {
     const position = groupPos(g.words) ?? s.position;
     const margin = position === "bottom" && s.bottomMargin !== undefined ? s.bottomMargin : baseMargin;
     const y0 = position === "top" ? H * baseMargin : position === "middle" ? (H - h) / 2 : H * (1 - margin) - h;
-    const y = this.awayFromFaces(g, y0, h, top, cw);
+    const y = this.awayFromFaces(g, gi, y0, h, top, cw);
     return {
       source: this.canvas,
       key,
@@ -369,17 +369,16 @@ export class CaptionRenderer {
   }
 
   /**
-   * The top of group `g`'s caption (`h` high, `cw` wide, the speaker's name `top` above it): `y0`, unless that
+   * The top of group `g`'s caption (`i` its index in `groups`, known from frame()) (`h` high, `cw` wide, the speaker's name `top` above it): `y0`, unless that
    * covers a face while it shows; then as near as it can be without (faces/avoid.ts). Decided on its first frame.
    * A caption that has to move stays where the ones before it went when that is clear too: the few before it are
    * placed again here, taken as the same size, so the answer does not hang on which frames were drawn first.
    */
-  private awayFromFaces(g: Cue, y0: number, h: number, top: number, cw: number): number {
+  private awayFromFaces(g: Cue, i: number, y0: number, h: number, top: number, cw: number): number {
     const { faces, W, H, s } = this;
     if (!faces || s.avoidFaces === false) return y0;
     const had = this.placed.get(g);
     if (had !== undefined) return had;
-    const i = this.groups.indexOf(g);
     // The whole block, the name included, stays as far from the edges as the style's own places (phone UI).
     const margin = H > W ? 0.16 : 0.08;
     let block: number | undefined;
