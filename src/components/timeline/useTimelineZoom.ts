@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { TimeRange } from "../../lib/useTranscriber";
 
 /** Shortest span the timeline zooms in to, seconds. */
@@ -24,7 +24,7 @@ export function clampView([a, b]: [number, number], b0: number, b1: number): [nu
 }
 
 /**
- * Wheel zoom/pan and playback paging for the timeline.
+ * Wheel zoom/pan, mouse drag-pan helpers, and playback paging for the timeline.
  * Paging runs its rAF loop only while media is actively playing (zero idle rAF).
  */
 export function useTimelineZoom({
@@ -47,6 +47,9 @@ export function useTimelineZoom({
   const [b0, b1] = spanOf(range, editing, total);
   const [zoomed, setZoomed] = useState<[number, number] | null>(null);
   const [v0, v1] = zoomed && !editing ? clampView(zoomed, b0, b1) : [b0, b1];
+  const fullSpan = Math.max(0.001, b1 - b0);
+  const canZoom = !live && !editing && fullSpan > MIN_VIEW + 0.05;
+  const zoomRatio = fullSpan / Math.max(0.001, v1 - v0);
 
   // A new span (a trim kept or edited, another file) starts unzoomed.
   useEffect(() => setZoomed(null), [b0, b1]);
@@ -90,9 +93,39 @@ export function useTimelineZoom({
     };
   }, [zoomed, media, b0, b1, editing, draggingRef]);
 
-  // Ctrl/⌘ + wheel zooms around the pointer; the wheel alone pans while zoomed.
+  // Ctrl/⌘ or Alt + wheel zooms around the pointer; the wheel alone pans while zoomed.
   const viewRef = useRef({ v0, v1, b0, b1, off: live || editing });
   viewRef.current = { v0, v1, b0, b1, off: live || editing };
+
+  const zoomBy = useCallback((factor: number, anchorTime?: number) => {
+    const { v0, v1, b0, b1, off } = viewRef.current;
+    if (off || b1 - b0 <= MIN_VIEW + 0.05) return;
+    const span = v1 - v0;
+    const len = Math.min(b1 - b0, Math.max(MIN_VIEW, span * factor));
+    if (len >= b1 - b0 - 1e-6) {
+      setZoomed(null);
+      return;
+    }
+    const at = anchorTime !== undefined ? Math.max(v0, Math.min(v1, anchorTime)) : (v0 + v1) / 2;
+    const k = span > 0 ? (at - v0) / span : 0.5;
+    setZoomed(clampView([at - k * len, at - k * len + len], b0, b1));
+  }, []);
+
+  const panBy = useCallback((deltaSec: number) => {
+    const { v0, v1, b0, b1, off } = viewRef.current;
+    if (off || v1 - v0 >= b1 - b0 - 1e-6) return;
+    setZoomed(clampView([v0 + deltaSec, v1 + deltaSec], b0, b1));
+  }, []);
+
+  const panTo = useCallback((startSec: number) => {
+    const { v0, v1, b0, b1, off } = viewRef.current;
+    if (off || v1 - v0 >= b1 - b0 - 1e-6) return;
+    const len = v1 - v0;
+    setZoomed(clampView([startSec, startSec + len], b0, b1));
+  }, []);
+
+  const resetZoom = useCallback(() => setZoomed(null), []);
+
   useEffect(() => {
     const el = box.current;
     if (!el) return;
@@ -102,16 +135,20 @@ export function useTimelineZoom({
       const r = el.getBoundingClientRect();
       if (!r.width) return;
       const span = v1 - v0;
-      if (e.ctrlKey || e.metaKey) {
+      const scale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? r.width : 1;
+      const dx = e.deltaX * scale;
+      const dy = e.deltaY * scale;
+      if (e.ctrlKey || e.metaKey || e.altKey) {
         e.preventDefault();
         const at = v0 + ((e.clientX - r.left) / r.width) * span;
-        const len = Math.min(b1 - b0, Math.max(MIN_VIEW, span * Math.exp(e.deltaY * 0.002)));
+        const len = Math.min(b1 - b0, Math.max(MIN_VIEW, span * Math.exp(dy * 0.002)));
         if (len >= b1 - b0 - 1e-6) return setZoomed(null);
         const k = (at - v0) / span;
         setZoomed(clampView([at - k * len, at - k * len + len], b0, b1));
       } else if (span < b1 - b0 - 1e-6) {
         e.preventDefault();
-        const d = ((Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY) / r.width) * span;
+        const raw = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+        const d = (raw / r.width) * span;
         setZoomed(clampView([v0 + d, v1 + d], b0, b1));
       }
     };
@@ -119,5 +156,5 @@ export function useTimelineZoom({
     return () => el.removeEventListener("wheel", onWheel);
   }, [box]);
 
-  return { b0, b1, v0, v1, zoomed, setZoomed };
+  return { b0, b1, v0, v1, zoomed, setZoomed, canZoom, zoomRatio, zoomBy, panBy, panTo, resetZoom };
 }
